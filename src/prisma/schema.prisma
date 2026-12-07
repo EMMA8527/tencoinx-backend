@@ -1,0 +1,1029 @@
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "linux-arm64-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "mongodb"
+  url      = env("DATABASE_URL")
+}
+
+enum UserType {
+  PERSONAL
+  BUSINESS
+}
+
+enum AccountStatus {
+  ACTIVE
+  SUSPENDED
+  FROZEN
+}
+
+enum KycStatus {
+  PENDING
+  VERIFIED
+  FAILED
+}
+
+enum SessionStatus {
+  ACTIVE
+  EXPIRED
+  REVOKED
+}
+
+enum SessionAuthMethod {
+  OTP
+  PIN
+}
+
+enum PaymentMethodType {
+  BANK_TRANSFER
+  MOBILE_MONEY
+  CARD
+  CRYPTO
+}
+
+enum BeneficiaryType {
+  BANK
+  MOBILE_MONEY
+  TCX_USER
+}
+
+enum AddressBookEntryType {
+  CRYPTO
+  FIAT_BANK_TRANSFER
+  FIAT_MOBILE_MONEY
+  TCX_USER
+}
+
+enum VirtualAccountStatus {
+  ACTIVE
+  FROZEN
+}
+
+enum GenericStatus {
+  ACTIVE
+  REMOVED
+}
+
+enum TransactionType {
+  DEPOSIT
+  WITHDRAW
+  SEND
+  RECEIVE
+  BUY_CRYPTO
+  SELL_CRYPTO
+}
+
+enum TransactionStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+enum TransactionMethod {
+  BANK_TRANSFER
+  MOBILE_MONEY
+  TCX_USER
+}
+
+enum NotificationType {
+  WITHDRAW
+  DEPOSIT_BANK_TRANSFER
+  MOBILE_MONEY_WITHDRAW
+  GENERAL
+  SYSTEM
+}
+
+model User {
+  id              String        @id @default(auto()) @map("_id") @db.ObjectId
+  uid             String        @unique
+  email           String        @unique
+  phone           String?
+  passwordHash    String?
+  firstName       String
+  lastName        String
+  otherName       String?
+  username        String?       @unique
+  userType        UserType      @default(PERSONAL)
+  accountStatus   AccountStatus @default(ACTIVE)
+  fundsLocked     Boolean       @default(false)
+  fingerprint     Boolean       @default(false)
+  twoFactorAuth   Boolean       @default(false)
+  twoFactorSecret String?
+  openXUserId     String?
+  walletRefId     String        @default(uuid())
+  pinHash         String?
+  pinCreatedAt    DateTime?
+  pinResetAt      DateTime?
+  deletedAt       DateTime?
+  createdAt       DateTime      @default(now())
+  lastActiveAt    DateTime?     @updatedAt
+
+  isTestUser Boolean? @default(false)
+
+  profile                 UserProfile?
+  kycHistories            KycHistory[]
+  devices                 UserDevice[]
+  sessions                UserSession[]
+  auditLogs               UserAuditLog[]
+  otps                    Otp[]
+  cryptoWallets           CryptoWallet[]
+  virtualAccounts         VirtualAccount[]
+  payoutAccounts          PayoutAccount[]
+  beneficiaries           Beneficiary[]            @relation("UserBeneficiaries")
+  receivedAsTcxUser       Beneficiary[]            @relation("TcxUserBeneficiary")
+  addressBooks            AddressBook[]
+  notifications           Notification[]
+  fiatBalanceHistories    FiatBalanceHistory[]
+  fiatTransactions        FiatTransaction[]
+  withdrawalRateLimits    WithdrawalRateLimit[]
+  cryptoWalletAssets      CryptoWalletAsset[]
+  cryptoTransactions      CryptoTransaction[]
+  cryptoTradeTransactions CryptoTradeTransaction[]
+  quidaxRampQuotes        QuidaxRampQuote[]
+
+  @@map("users")
+}
+
+model WithdrawalRateLimit {
+  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId        String   @db.ObjectId
+  kind          String
+  lastAttemptAt DateTime
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, kind])
+  @@map("withdrawal_rate_limits")
+}
+
+model UserProfile {
+  id String @id @default(auto()) @map("_id") @db.ObjectId
+
+  avatar          String?
+  gender          String?
+  dateOfBirth     String?
+  defaultCurrency String  @default("NGN")
+  currencyCode    String  @default("NGN")
+  countryCode     String  @default("NG")
+  state           String?
+  city            String?
+  address         String?
+  zipCode         String?
+  country         String?
+
+  kycLevel         Int       @default(0)
+  kycStatus        KycStatus @default(PENDING)
+  vipLevel         Int       @default(1)
+  tradingVolume30d String    @default("0")
+  totalDeposits    String    @default("0")
+  totalWithdrawals String    @default("0")
+
+  invitationCode             String?
+  profileUpdated             Boolean   @default(false)
+  phoneVerified              Boolean   @default(false)
+  selfieUrl                  String?
+  idVerificationMsg          String?
+  idVerificationUrl          String?
+  idVerificationIsProcessing Boolean   @default(false)
+  identityVerified           Boolean   @default(false)
+  identityVerifiedAt         DateTime?
+  identityType               String?
+  identityNumber             String?
+  ninVerified                Boolean   @default(false)
+  ninVerifiedAt              DateTime?
+  ninNumber                  String?
+  bvnVerified                Boolean   @default(false)
+  bvnVerifiedAt              DateTime?
+  bvnNumber                  String?
+  identityVerifiedName       String?
+  identityVerifiedPhone      String?
+  identityVerifiedDob        String?
+  notificationToken          String?
+  pushNotificationToken      String?
+
+  pushNotificationEnable        Boolean @default(false)
+  emailNotificationEnable       Boolean @default(true)
+  transactionNotificationEnable Boolean @default(true)
+  loginNotificationEnable       Boolean @default(true)
+  isUnderReview                 Boolean @default(false)
+  reviewMessage                 String?
+  payTermsAccepted              Boolean @default(false)
+  cardTermsAccepted             Boolean @default(false)
+
+  hasVirtualAccount     Boolean @default(false)
+  hasMobileMoneyAccount Boolean @default(false)
+
+  // Per-user feature switches; a missing value (older profiles) counts as enabled
+  fiatWithdrawalsEnabled   Boolean? @default(true)
+  cryptoWithdrawalsEnabled Boolean? @default(true)
+  fiatDepositsEnabled      Boolean? @default(true)
+  fiatSendEnabled          Boolean? @default(true)
+  cryptoDepositsEnabled    Boolean? @default(true)
+  tradingEnabled           Boolean? @default(true)
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime? @updatedAt
+
+  userId String @unique @db.ObjectId
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  kycTierId String?      @db.ObjectId
+  kycTier   kycTierRule? @relation(fields: [kycTierId], references: [id], onDelete: SetNull)
+
+  fiatCurrencyConfigId String?
+  fiatCurrencyConfig   FiatCurrencyConfig? @relation(fields: [fiatCurrencyConfigId], references: [id], onDelete: Cascade)
+
+  virtualAccountId String?         @unique @db.ObjectId
+  virtualAccount   VirtualAccount? @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_profiles")
+}
+
+model KycHistory {
+  id                  String    @id @default(auto()) @map("_id") @db.ObjectId
+  status              KycStatus
+  level               Int
+  provider            String
+  verificationType    String?
+  verificationStatus  String?
+  providerReferenceId String?
+
+  metaData  Json?
+  message   String?
+  createdAt DateTime @default(now())
+
+  userId String @db.ObjectId
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@map("kyc_histories")
+}
+
+model UserDevice {
+  id            String    @id @default(auto()) @map("_id") @db.ObjectId
+  deviceId      String    @unique
+  deviceName    String?
+  platform      String?
+  lastSeenAt    DateTime?
+  isCurrent     Boolean   @default(false)
+  isFirstDevice Boolean?  @default(false)
+  metaData      Json?
+  createdAt     DateTime? @default(now())
+
+  userId    String         @db.ObjectId
+  user      User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sessions  UserSession[]
+  auditLogs UserAuditLog[]
+
+  @@map("user_devices")
+}
+
+model UserSession {
+  id               String            @id @default(auto()) @map("_id") @db.ObjectId
+  deviceId         String?           @db.ObjectId
+  sessionTokenHash String
+  ipAddress        String?
+  userAgent        String?
+  platform         String?
+  status           SessionStatus     @default(ACTIVE)
+  authMethod       SessionAuthMethod @default(OTP)
+  createdAt        DateTime          @default(now())
+  expiresAt        DateTime?
+  lastActiveAt     DateTime?         @updatedAt
+
+  userId    String         @db.ObjectId
+  user      User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  device    UserDevice?    @relation(fields: [deviceId], references: [id])
+  auditLogs UserAuditLog[]
+
+  @@map("user_sessions")
+}
+
+model UserAuditLog {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  sessionId   String?  @db.ObjectId
+  deviceId    String?  @db.ObjectId
+  action      String
+  description String?
+  ipAddress   String?
+  meta        Json?
+  createdAt   DateTime @default(now())
+
+  userId  String       @db.ObjectId
+  user    User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  session UserSession? @relation(fields: [sessionId], references: [id])
+  device  UserDevice?  @relation(fields: [deviceId], references: [id])
+
+  @@index([userId, createdAt])
+  @@index([action, createdAt])
+  @@map("user_audit_logs")
+}
+
+model Otp {
+  id         String    @id @default(auto()) @map("_id") @db.ObjectId
+  email      String?
+  phone      String?
+  codeHash   String
+  purpose    String
+  expiresAt  DateTime?
+  verifiedAt DateTime?
+
+  userId String @db.ObjectId
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("otps")
+}
+
+model CryptoWallet {
+  id              String    @id @default(auto()) @map("_id") @db.ObjectId
+  refId           String
+  walletId        String
+  chain           String
+  name            String?
+  isEvmCompatible Boolean   @default(false)
+  protocol        String
+  address         String
+  memo            String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime? @updatedAt
+
+  userId             String              @db.ObjectId
+  user               User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  cryptoWalletAssets CryptoWalletAsset[]
+  cryptoTransactions CryptoTransaction[]
+
+  @@map("crypto_wallets")
+}
+
+model CryptoWalletAsset {
+  id              String    @id @default(auto()) @map("_id") @db.ObjectId
+  ticker          String
+  tokenName       String
+  tokenSymbol     String
+  chain           String
+  decimals        Int
+  isNative        Boolean   @default(false)
+  contractAddress String?
+  balance         String    @default("0.00")
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime? @updatedAt
+
+  userId         String       @db.ObjectId
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  cryptoWalletId String       @db.ObjectId
+  cryptoWallet   CryptoWallet @relation(fields: [cryptoWalletId], references: [id], onDelete: Cascade)
+
+  @@map("crypto_wallet_balances")
+}
+
+model VirtualAccount {
+  id             String               @id @default(auto()) @map("_id") @db.ObjectId
+  currencyCode   String
+  accountNumber  String
+  accountName    String?
+  bankName       String?
+  provider       String?
+  status         VirtualAccountStatus @default(ACTIVE)
+  balance        String               @default("0")
+  totalDeposits  String               @default("0")
+  createdAt      DateTime             @default(now())
+  lastActivityAt DateTime?            @updatedAt
+
+  metaData Json?
+
+  userId      String       @db.ObjectId
+  user        User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userProfile UserProfile?
+
+  @@map("virtual_accounts")
+}
+
+model PayoutAccount {
+  id            String            @id @default(auto()) @map("_id") @db.ObjectId
+  accountName   String
+  accountNumber String
+  bankName      String
+  bankCode      String?
+  phonePrefix   String?
+  currencyCode  String?
+  countryCode   String?
+  methodType    PaymentMethodType @default(BANK_TRANSFER)
+  isDefault     Boolean           @default(false)
+  isVerified    Boolean           @default(false)
+  status        GenericStatus     @default(ACTIVE)
+  createdAt     DateTime          @default(now())
+  updatedAt     DateTime?         @updatedAt
+
+  userId           String            @db.ObjectId
+  paymentMethodId  String            @db.ObjectId
+  user             User              @relation(fields: [userId], references: [id])
+  paymentMethod    PaymentMethod     @relation(fields: [paymentMethodId], references: [id])
+  fiatTransactions FiatTransaction[]
+
+  @@map("payout_accounts")
+}
+
+model PaymentMethod {
+  id          String            @id @default(auto()) @map("_id") @db.ObjectId
+  methodType  PaymentMethodType @default(BANK_TRANSFER)
+  displayName String?
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime?         @updatedAt
+
+  payoutAccounts PayoutAccount[]
+
+  @@map("payment_methods")
+}
+
+model Beneficiary {
+  id              String          @id @default(auto()) @map("_id") @db.ObjectId
+  nickname        String?
+  beneficiaryType BeneficiaryType
+  bankName        String?
+  bankCode        String?
+  accountNumber   String?
+  accountName     String?
+  momoNumber      String?
+  momoProvider    String?
+  tcxUsername     String?
+  currencyCode    String?
+  countryCode     String?
+  isVerified      Boolean         @default(false)
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime?       @updatedAt
+
+  userId    String  @db.ObjectId
+  tcxUserId String? @db.ObjectId
+
+  user    User  @relation("UserBeneficiaries", fields: [userId], references: [id], onDelete: Cascade)
+  tcxUser User? @relation("TcxUserBeneficiary", fields: [tcxUserId], references: [id])
+
+  addressBooks AddressBook[]
+
+  @@map("beneficiaries")
+}
+
+model AddressBook {
+  id            String               @id @default(auto()) @map("_id") @db.ObjectId
+  label         String
+  entryType     AddressBookEntryType
+  coin          String?
+  network       String?
+  walletAddress String?
+  memo          String?
+  isTrusted     Boolean              @default(false)
+  createdAt     DateTime             @default(now())
+  updatedAt     DateTime?            @updatedAt
+
+  userId        String  @db.ObjectId
+  beneficiaryId String? @db.ObjectId
+
+  user        User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  beneficiary Beneficiary? @relation(fields: [beneficiaryId], references: [id])
+
+  @@map("address_book")
+}
+
+model FiatCurrencyConfig {
+  id          String  @id @map("_id")
+  country     String
+  countryCode String
+  flag        String?
+
+  currencyName String
+  currencyCode String
+  symbol       String
+  phonePrefix  String?
+  lang         String
+
+  isActive Boolean @default(true)
+
+  depositEnabled  Boolean @default(true)
+  withdrawEnabled Boolean @default(true)
+
+  note String?
+
+  paymentMethods Json[]
+
+  minDeposit  Int
+  maxDeposit  Int
+  minWithdraw Int
+  maxWithdraw Int
+
+  modifiedBy String?
+
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime?         @updatedAt
+  kycTiers         kycTierRule[]
+  kycDocumentTypes KycDocumentType[]
+  userProfiles     UserProfile[]
+
+  @@map("fiat_currency_configs")
+}
+
+model kycTierRule {
+  id String @id @default(auto()) @map("_id") @db.ObjectId
+
+  level Int
+  title String
+
+  dailyLimitLocal   Float?
+  monthlyLimitLocal Float?
+
+  requirements  String[]
+  documentTypes String[]
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime? @updatedAt
+
+  fiatCurrencyConfigId String
+  fiatCurrencyConfig   FiatCurrencyConfig @relation(fields: [fiatCurrencyConfigId], references: [id], onDelete: Cascade)
+  userProfiles         UserProfile[]
+
+  @@unique([fiatCurrencyConfigId, level])
+  @@map("kyc_tiers")
+}
+
+model KycDocumentType {
+  id String @id @default(auto()) @map("_id") @db.ObjectId
+
+  type                   String
+  label                  String
+  description            String
+  requiresIdNumber       Boolean
+  requiresDocumentUpload Boolean
+  requiresBackImage      Boolean
+  estimatedMinutes       String
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime? @updatedAt
+
+  fiatCurrencyConfigId String
+  fiatCurrencyConfig   FiatCurrencyConfig @relation(fields: [fiatCurrencyConfigId], references: [id], onDelete: Cascade)
+
+  @@unique([fiatCurrencyConfigId, type])
+  @@map("kyc_document_types")
+}
+
+model CryptoTransaction {
+  id             String @id @default(auto()) @map("_id") @db.ObjectId
+  reference      String @unique
+  idempotencyKey String
+
+  tokenName       String
+  tokenSymbol     String
+  tokenTicker     String
+  blockchain      String
+  protocol        String
+  contractAddress String?
+  isNative        Boolean?
+  decimals        Int?
+
+  fromAddress String?
+  toAddress   String?
+  totalAmount String?
+  amount      String
+  hash        String?
+  note        String?
+
+  environment String?
+  network     String?
+  type        TransactionType?
+  status      String?
+
+  // Fee
+  totalFee    String?
+  networkFee  String?
+  platformFee String?
+
+  confirmation String?
+  confirmed    Boolean?
+  confirmedAt  DateTime?
+
+  transactionMetaData Json?
+  webhookMetaData     Json?
+
+  metaData Json?
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime? @updatedAt
+
+  userId String @db.ObjectId
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  cryptoWalletId String       @db.ObjectId
+  cryptoWallet   CryptoWallet @relation(fields: [cryptoWalletId], references: [id], onDelete: Cascade)
+
+  @@map("crypto_transactions")
+}
+
+model FiatTransaction {
+  id        String @id @default(auto()) @map("_id") @db.ObjectId
+  reference String @unique
+
+  type   TransactionType
+  status TransactionStatus @default(PENDING)
+  method TransactionMethod
+
+  amount      String
+  totalAmount String
+  fee         String @default("0.00")
+  appFee      String @default("0.00")
+  merchantFee String @default("0.00")
+  currency    String
+
+  transactionGroupId String?
+
+  // Payment processor
+  provider              String
+  providerTransactionId String
+  providerReference     String?
+  processorResponse     String?
+
+  // Transaction details
+  paymentType        String?
+  authorizationModel String?
+  narration          String?
+  description        String?
+
+  // Network
+  ipAddress         String?
+  deviceFingerprint String?
+
+  // Approval workflow
+  approverId       String? @db.ObjectId
+  requiresApproval Boolean @default(false)
+  approved         Boolean @default(true)
+  approvalMessage  String?
+
+  customer      Json?
+  paymentMethod Json?
+
+  counterpartyId    String? @db.ObjectId
+  counterpartyLabel String?
+  metaData          Json?
+
+  confirmed   Boolean?
+  confirmedAt DateTime?
+
+  createdAt DateTime  @default(now())
+  updateAt  DateTime? @updatedAt
+
+  // Relations
+  userId String @db.ObjectId
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  payoutAccountId String?        @db.ObjectId
+  payoutAccount   PayoutAccount? @relation(fields: [payoutAccountId], references: [id], onDelete: Cascade)
+  transactionId   String?        @db.ObjectId
+
+  @@map("fiat_transactions")
+}
+
+model FiatBalanceHistory {
+  id String @id @default(auto()) @map("_id") @db.ObjectId // Mongo DB
+
+  currency String // currency
+  name     String?
+
+  decimals Int?
+
+  transactionGroupId String?
+
+  amount        String
+  rawAmount     String?
+  beforeBalance String
+  afterBalance  String
+
+  transactionSource TransactionType
+  transactionId     String?         @db.ObjectId
+
+  description String?
+  metaData    Json?
+
+  createdAt DateTime @default(now())
+
+  // Relations
+  userId String @db.ObjectId
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("fiat_balance_histories")
+}
+
+model Notification {
+  id        String           @id @default(auto()) @map("_id") @db.ObjectId
+  type      NotificationType
+  title     String
+  body      String
+  read      Boolean          @default(false)
+  metaData  Json?
+  createdAt DateTime         @default(now())
+
+  userId String @db.ObjectId
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@map("notifications")
+}
+
+model Markets {
+  id String @id @default(auto()) @map("_id") @db.ObjectId
+
+  currency String?
+
+  isFiatPrice         Boolean @default(false)
+  isCryptoToFiatPrice Boolean @default(false)
+
+  data Json?
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime? @updatedAt
+
+  @@map("markets")
+}
+
+model PlatformSetting {
+  id  String @id @default(auto()) @map("_id") @db.ObjectId
+  key String @unique @default("default")
+
+  fiatWithdrawalsEnabled   Boolean  @default(true)
+  cryptoWithdrawalsEnabled Boolean  @default(true)
+  fiatDepositsEnabled      Boolean  @default(true)
+  // Optional because the existing settings record predates it; a missing value counts as enabled
+  fiatSendEnabled          Boolean? @default(true)
+  cryptoDepositsEnabled    Boolean  @default(true)
+  tradingEnabled           Boolean  @default(true)
+  cardsEnabled             Boolean  @default(false)
+  maintenanceMode          Boolean  @default(false)
+  maintenanceMessage       String   @default("")
+
+  // Transaction limits — buy, deposit, withdraw, send and card fund are in the
+  // user's local currency; sell, crypto send, convert and card withdraw are in USD.
+  // Deposits have no minimum.
+  cryptoBuyMin     Float @default(2500)
+  cryptoBuyMax     Float @default(5000000)
+  cryptoSellMin    Float @default(10)
+  cryptoSellMax    Float @default(50000)
+  cryptoSendMin    Float @default(1)
+  cryptoSendMax    Float @default(50000)
+  cryptoConvertMin Float @default(1)
+  cryptoConvertMax Float @default(100000)
+  fiatDepositMax   Float @default(5000000)
+  fiatWithdrawMin  Float @default(1000)
+  fiatWithdrawMax  Float @default(2000000)
+  fiatSendMin      Float @default(100)
+  fiatSendMax      Float @default(5000000)
+  cardFundMin      Float @default(500)
+  cardFundMax      Float @default(500000)
+  cardWithdrawMin  Float @default(5)
+  cardWithdrawMax  Float @default(5000)
+
+  // Fees — percentages of the transaction amount, charged on top of it
+  // Optional because the existing settings record predates it; a missing value counts as the default
+  fiatWithdrawFeePercent Float? @default(1.5)
+  // Platform fee on crypto buy and sell, as a percentage of the fiat amount
+  cryptoBuyFeePercent    Float? @default(0.5)
+  cryptoSellFeePercent   Float? @default(0.5)
+
+  // API keys — never returned by public endpoints
+  // FlutterWave
+  flutterWaveBaseUrl   String? @map("FLUTTERWAVE_BASE_URL")
+  flutterWaveSecretKey String? @map("FLUTTERWAVE_SECRET_KEY")
+
+  // OpenXSwitch
+  openxswitchApiKey    String? @map("OPENXSWITCH_API_KEY")
+  openxswitchAccountId String? @map("OPENXSWITCH_ACCOUNT_ID")
+
+  // Dojah
+  dojahWidgetId  String? @map("DOJAH_WIDGET_ID")
+  dojahAppId     String? @map("DOJAH_APP_ID")
+  dojahSecretKey String? @map("DOJAH_SECRET_KEY")
+  dojahBaseUrl   String? @map("DOJAH_BASE_URL")
+
+  // Yellow Card
+  yellowcardBaseUrl   String? @map("YELLOWCARD_BASE_URL")
+  yellowcardApiKey    String? @map("YELLOWCARD_API_KEY")
+  yellowcardSecretKey String? @map("YELLOWCARD_SECRET_KEY")
+
+  // Quidax Ramp
+  quidaxPrivateKey String? @map("QUIDAX_PRIVATE_KEY")
+
+  // Termii
+  termiiBaseUrl  String? @map("TERMII_BASE_URL")
+  termiiApiKey   String? @map("TERMII_API_KEY")
+  termiiSenderId String? @map("TERMII_SENDER_ID")
+
+  modifiedBy String?
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime? @updatedAt
+
+  @@map("platform_settings")
+}
+
+enum AdminStatus {
+  INVITED
+  ACTIVE
+  DISABLED
+}
+
+model AdminRole {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  name        String   @unique
+  description String?
+  // "<resource>:<action>" — resources: customers, team, settings, developer;
+  // actions: view, manage, invite (team only), or "*". A bare "*" grants everything.
+  permissions String[]
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime? @updatedAt
+
+  admins AdminUser[]
+
+  @@map("admin_roles")
+}
+
+model AdminUser {
+  id     String      @id @default(auto()) @map("_id") @db.ObjectId
+  email  String      @unique
+  name   String
+  status AdminStatus @default(INVITED)
+
+  invitedById    String?   @db.ObjectId
+  lastLoginAt    DateTime?
+  disabledAt     DateTime?
+  disabledReason String?
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime? @updatedAt
+
+  roleId String    @db.ObjectId
+  role   AdminRole @relation(fields: [roleId], references: [id])
+
+  @@map("admin_users")
+}
+
+/// Admin console activity: sign-ins and every create / update / delete (reads are not logged).
+model AdminAuditLog {
+  id          String  @id @default(auto()) @map("_id") @db.ObjectId
+  adminId     String? @db.ObjectId
+  adminName   String?
+  adminEmail  String?
+  action      String
+  resource    String
+  resourceId  String?
+  description String?
+  // success | failure | denied
+  result      String
+  metadata    Json?
+  ipAddress   String?
+  userAgent   String?
+
+  createdAt DateTime @default(now())
+
+  @@index([adminId, createdAt])
+  @@index([action, createdAt])
+  @@map("admin_audit_logs")
+}
+
+type TradeableAssetBlockchain {
+  // Chain slug used for wallets and the trade provider, e.g. "tron", "ethereum"
+  blockchain  String
+  displayName String
+  isActive    Boolean @default(true)
+}
+
+model TradeableAsset {
+  id          String  @id @default(auto()) @map("_id") @db.ObjectId
+  symbol      String  @unique
+  name        String
+  decimals    Int     @default(6)
+  logoUrl     String?
+  buyEnabled  Boolean @default(true)
+  sellEnabled Boolean @default(true)
+  sortOrder   Int     @default(0)
+
+  blockchains TradeableAssetBlockchain[]
+
+  modifiedBy String?
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime? @updatedAt
+
+  @@map("tradeable_assets")
+}
+
+/// USD → local currency rates synced from Yellow Card by the admin dashboard, one currency at a time; `sell` is the rate used across the app.
+model ExchangeRate {
+  id           String @id @default(auto()) @map("_id") @db.ObjectId
+  currency     String @unique // local currency code, e.g. "NGN"
+  baseCurrency String @default("USD")
+
+  // Local-currency units per 1 USD
+  buy  Float
+  sell Float
+
+  locale String?
+  rateId String?
+  source String  @default("YELLOWCARD")
+
+  providerUpdatedAt DateTime?
+  syncedAt          DateTime  @default(now())
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime? @updatedAt
+
+  @@map("exchange_rates")
+}
+
+model CryptoTradeTransaction {
+  id                        String  @id @default(auto()) @map("_id") @db.ObjectId
+  reference                 String  @unique
+  sequenceId                String?
+  provider                  String  @default("QUIDAX")
+  transactionId             String?
+  transactionGroupReference String?
+
+  type   TransactionType // BUY_CRYPTO or SELL_CRYPTO
+  status TransactionStatus @default(PENDING)
+
+  // Fiat side
+  fiatAmount     String
+  fiatCurrency   String
+  fee            String @default("0.00")
+  totalFeeUSD    String @default("0.00")
+  networkFee     String @default("0.00")
+  networkFeeUSD  String @default("0.00")
+  platformFee    String @default("0.00")
+  platformFeeUSD String @default("0.00")
+
+  // Crypto side
+  cryptoAmount      String
+  cryptoCurrency    String // token symbol, e.g. "USDT", "BTC"
+  cryptoNetwork     String // blockchain/network, e.g. "TRC20"
+  channelId         String?
+  networkId         String?
+  walletAddress     String? // target or refund address
+  settlementAddress String? // Provider settlement address (for sell)
+
+  // Rate information
+  rate           String? // local-currency units per 1 USD (e.g. 1600 NGN)
+  rateTicker     String?
+  cryptoUsdPrice String? // USD price per unit of crypto
+
+  // Counterparty / Bank details
+  paymentMethod  String? @default("BANK_TRANSFER")
+  bankInfo       Json?
+  settlementInfo Json?
+
+  // Payloads and responses from providers
+  fiatRequest    Json?
+  fiatResponse   Json?
+  cryptoRequest  Json?
+  cryptoResponse Json?
+  tradeResponse  Json?
+
+  metaData Json?
+
+  completed   Boolean   @default(false)
+  completedAt DateTime?
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime? @updatedAt
+
+  userId String @db.ObjectId
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("crypto_trade_transactions")
+}
+
+model QuidaxRampQuote {
+  id                    String          @id @default(auto()) @map("_id") @db.ObjectId
+  action                TransactionType
+  token                 String
+  network               String
+  currency              String
+  amount                String
+  walletAddress         String?
+  merchantReference     String          @unique
+  providerTransactionId String
+  providerReference     String
+  fromCurrency          String
+  toCurrency            String
+  fromAmount            String
+  toAmount              String
+  status                String
+  blockchainFee         String?
+  usedAt                DateTime?
+  createdAt             DateTime        @default(now())
+
+  userId String @db.ObjectId
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, action, token, network, currency, amount, createdAt])
+  @@map("quidax_ramp_quotes")
+}

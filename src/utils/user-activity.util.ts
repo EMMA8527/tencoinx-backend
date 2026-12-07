@@ -1,0 +1,44 @@
+import { Logger } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+
+/** Customer activity recorded in `user_audit_logs` (read by the admin dashboard). */
+export const USER_ACTIVITY = {
+  PHONE_VERIFIED: 'PHONE_VERIFIED',
+  KYC_VERIFIED: 'KYC_VERIFIED',
+  KYC_FAILED: 'KYC_FAILED',
+  VIRTUAL_ACCOUNT_CREATED: 'VIRTUAL_ACCOUNT_CREATED',
+  PAYOUT_ACCOUNT_ADDED: 'PAYOUT_ACCOUNT_ADDED',
+  CRYPTO_WALLET_CREATED: 'CRYPTO_WALLET_CREATED',
+  FIAT_DEPOSIT_RECEIVED: 'FIAT_DEPOSIT_RECEIVED',
+  CRYPTO_DEPOSIT_RECEIVED: 'CRYPTO_DEPOSIT_RECEIVED',
+  FIAT_WITHDRAWAL_REQUESTED: 'FIAT_WITHDRAWAL_REQUESTED',
+  FIAT_WITHDRAWAL_COMPLETED: 'FIAT_WITHDRAWAL_COMPLETED',
+  FIAT_WITHDRAWAL_FAILED: 'FIAT_WITHDRAWAL_FAILED',
+  FIAT_TRANSFER_SENT: 'FIAT_TRANSFER_SENT',
+  CRYPTO_WITHDRAWAL_REQUESTED: 'CRYPTO_WITHDRAWAL_REQUESTED',
+  CRYPTO_BUY_PLACED: 'CRYPTO_BUY_PLACED',
+  CRYPTO_SELL_PLACED: 'CRYPTO_SELL_PLACED',
+} as const;
+
+const logger = new Logger('UserActivity');
+
+/**
+ * Records a customer activity. Pass the transaction client when inside `$transaction`.
+ * Outside a transaction, failures are logged and never break the main flow.
+ */
+export async function logUserActivity(
+  db: Pick<Prisma.TransactionClient, 'userAuditLog'>,
+  data: {
+    userId: string;
+    action: (typeof USER_ACTIVITY)[keyof typeof USER_ACTIVITY];
+    description: string;
+    meta?: Prisma.InputJsonValue;
+    ipAddress?: string | null;
+  },
+) {
+  try {
+    await db.userAuditLog.create({ data });
+  } catch (error) {
+    logger.warn(`Failed to record ${data.action} for ${data.userId}: ${error?.message}`);
+  }
+}

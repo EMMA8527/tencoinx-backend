@@ -1,0 +1,181 @@
+import type { WalletTransactionRecord } from '../../../common/types/pay-delegates.types';
+import { PayTxStatus, PayTxType } from '../constants/pay.enums';
+
+export type HistoryIcon = 'deposit' | 'withdraw' | 'send' | 'receive';
+
+export type TransactionHistoryItem = {
+  id: string;
+  type: string;
+  reference: string;
+  icon: HistoryIcon;
+  title: string;
+  sub: string;
+  status: string;
+  statusLabel: string;
+  amountLocal: string;
+  totalAmount: string;
+  formattedAmount: string;
+  fee: string;
+  direction: 'credit' | 'debit';
+  currency: string;
+  symbol: string;
+  date: string;
+  time: string;
+  hasReceipt: boolean;
+};
+
+export function formatRelativeTime(date: Date): string {
+  const diffMs = Date.now() - date.getTime();
+  const mins = Math.floor(diffMs / 60_000);
+
+  if (mins < 1) return 'Just now';
+  if (mins === 1) return '1 min ago';
+  if (mins < 60) return `${mins} mins ago`;
+
+  const hours = Math.floor(mins / 60);
+  if (hours === 1) return '1 hour ago';
+  if (hours < 24) return `${hours} hours ago`;
+
+  const days = Math.floor(hours / 24);
+  if (days === 1) return 'Yesterday';
+  if (days < 7) return `${days} days ago`;
+
+  return date.toLocaleDateString('en-NG', {
+    day: 'numeric',
+    month: 'short',
+    year: date.getFullYear() !== new Date().getFullYear() ? 'numeric' : undefined,
+  });
+}
+
+function formatHandle(label?: string | null): string | null {
+  if (!label?.trim()) return null;
+  const trimmed = label.trim();
+  return trimmed.startsWith('@') ? trimmed : `@${trimmed}`;
+}
+
+function isRequestPayment(tx: WalletTransactionRecord): boolean {
+  const text = `${tx.description ?? ''}`.toLowerCase();
+  return text.includes('request');
+}
+
+function resolveTitle(tx: WalletTransactionRecord): string {
+  const handle = formatHandle(tx.counterpartyLabel);
+
+  switch (tx.type) {
+    case PayTxType.DEPOSIT:
+      return 'Deposit';
+    case PayTxType.WITHDRAW:
+      return 'Withdrawal';
+    case PayTxType.SEND:
+      return handle ? `Sent to ${handle}` : 'Transfer Sent';
+    case PayTxType.RECEIVE:
+      if (isRequestPayment(tx)) {
+        return handle ? `Request from ${handle}` : 'Payment Received';
+      }
+      return handle ? `Received from ${handle}` : 'Payment Received';
+    default:
+      return 'Transaction';
+  }
+}
+
+function resolveSubtitle(tx: WalletTransactionRecord): string {
+  switch (tx.method) {
+    case 'BANK_TRANSFER':
+      return tx.type === PayTxType.WITHDRAW
+        ? 'Via Bank Transfer'
+        : 'Via Bank Transfer';
+    case 'MOBILE_MONEY':
+      return tx.type === PayTxType.WITHDRAW ? 'To MoMo' : 'Via Mobile Money';
+    case 'TCX_USER':
+      if (tx.type === PayTxType.RECEIVE && isRequestPayment(tx)) {
+        return 'Payment Received';
+      }
+      return 'Fiat Transfer';
+    default:
+      return tx.description?.trim() || 'Wallet';
+  }
+}
+
+function resolveIcon(tx: WalletTransactionRecord): HistoryIcon {
+  switch (tx.type) {
+    case PayTxType.DEPOSIT:
+      return 'deposit';
+    case PayTxType.WITHDRAW:
+      return 'withdraw';
+    case PayTxType.SEND:
+      return 'send';
+    case PayTxType.RECEIVE:
+      return 'receive';
+    default:
+      return 'deposit';
+  }
+}
+
+function resolveDirection(tx: WalletTransactionRecord): 'credit' | 'debit' {
+  return tx.type === PayTxType.DEPOSIT || tx.type === PayTxType.RECEIVE
+    ? 'credit'
+    : 'debit';
+}
+
+function resolveStatusLabel(status: string): string {
+  switch (status) {
+    case PayTxStatus.COMPLETED:
+      return 'Completed';
+    case PayTxStatus.PROCESSING:
+      return 'Processing';
+    case PayTxStatus.PENDING:
+      return 'Pending';
+    case PayTxStatus.FAILED:
+      return 'Failed';
+    case PayTxStatus.CANCELLED:
+      return 'Cancelled';
+    default:
+      return status;
+  }
+}
+
+function formatSignedAmount(
+  amount: string,
+  symbol: string,
+  direction: 'credit' | 'debit',
+): string {
+  const value = parseFloat(amount);
+  const formatted = Number.isFinite(value)
+    ? value.toLocaleString('en-NG', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })
+    : amount;
+  const prefix = direction === 'credit' ? '+' : '-';
+  return `${prefix}${symbol}${formatted}`;
+}
+
+export function formatTransactionHistoryItem(
+  tx: WalletTransactionRecord,
+  symbol: string,
+): TransactionHistoryItem {
+  const createdAt =
+    tx.createdAt instanceof Date ? tx.createdAt : new Date(tx.createdAt);
+  const direction = resolveDirection(tx);
+
+  return {
+    id: tx.id,
+    type: tx.type,
+    reference: tx.reference,
+    icon: resolveIcon(tx),
+    title: resolveTitle(tx),
+    sub: resolveSubtitle(tx),
+    status: tx.status,
+    statusLabel: resolveStatusLabel(tx.status),
+    amountLocal: tx.amount,
+    totalAmount: tx.totalAmount,
+    fee: tx.fee,
+    formattedAmount: formatSignedAmount(tx.totalAmount, symbol, direction),
+    direction,
+    currency: tx.currency,
+    symbol,
+    date: createdAt.toISOString(),
+    time: formatRelativeTime(createdAt),
+    hasReceipt: tx.status === PayTxStatus.COMPLETED,
+  };
+}

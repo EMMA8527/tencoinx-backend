@@ -1,0 +1,105 @@
+import {
+  IsBoolean,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  Matches,
+  MaxLength,
+  MinLength,
+} from 'class-validator';
+import { Transform } from 'class-transformer';
+
+export class RequestPhoneNumberOTPDto {
+  @IsString()
+  @IsNotEmpty()
+  @Transform(({ value }): unknown => {
+    return typeof value === 'string' ? value.replace(/\s+/g, '') : value;
+  })
+  @Matches(/^[1-9][0-9]{7,14}$/, {
+    message:
+      'phoneNumber must contain 8 to 15 digits, including its country code',
+  })
+  phoneNumber: string;
+}
+
+export class VerifyPhoneNumberOTPDto {
+  @IsString()
+  @IsNotEmpty()
+  @MinLength(4)
+  @MaxLength(8)
+  code: string;
+}
+
+export class AddPayoutAccountDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(10)
+  bankCode: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(120)
+  bankName: string;
+
+  @IsString()
+  @Matches(/^\d{10}$/, {
+    message: 'accountNumber must be exactly 10 digits',
+  })
+  accountNumber: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(120)
+  accountName: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(10)
+  currency: string;
+
+  @IsOptional()
+  @IsBoolean()
+  isDefault?: boolean;
+}
+
+export class AddMobileMoneyDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(10)
+  network: string;
+
+  @IsString()
+  @Matches(/^\d{1,14}$/, {
+    message: 'phoneNumber must contain only digits, up to 14 characters',
+  })
+  phoneNumber: string;
+
+  @IsOptional()
+  @IsBoolean()
+  isDefault?: boolean;
+}
+
+export class UpdatePushNotificationTokenDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(512)
+  token: string;
+}
+
+export class UpdateNotificationSettingsDto {
+  @IsOptional()
+  @IsBoolean()
+  pushNotificationEnable?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  emailNotificationEnable?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  transactionNotificationEnable?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  loginNotificationEnable?: boolean;
+}

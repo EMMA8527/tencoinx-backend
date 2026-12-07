@@ -1,0 +1,318 @@
+import { AccountStatus, User, UserDevice, UserProfile, UserType } from '@prisma/client';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { Exclude, Expose, Type } from 'class-transformer';
+import { PROFILE_FEATURES } from 'src/services/platform-settings/platform-settings.service';
+
+@Exclude()
+export class UserProfileEntity {
+
+  @Expose()
+  @ApiProperty({ example: true })
+  phoneVerified: boolean
+
+  @Expose()
+  @ApiProperty({ example: 0 })
+  kycLevel: number;
+
+  @Expose()
+  @ApiProperty({ example: 'PENDING', enum: ['PENDING', 'VERIFIED', 'FAILED'] })
+  kycStatus: string;
+
+  @Expose()
+  @ApiProperty({ example: 0 })
+  vipLevel: number;
+
+  @Expose()
+  @ApiPropertyOptional({ example: 'NG', nullable: true })
+  countryCode: string | null;
+
+  @Expose()
+  @ApiPropertyOptional({ example: 'NGN', nullable: true })
+  currencyCode: string | null;
+
+  @Expose()
+  @ApiPropertyOptional({ example: 'Lagos', nullable: true })
+  state: string | null;
+
+  @Expose()
+  @ApiPropertyOptional({ nullable: true })
+  city: string | null;
+
+  @Expose()
+  @ApiPropertyOptional({ example: 'Nigeria', nullable: true })
+  country: string | null;
+
+  @Expose()
+  @ApiPropertyOptional({ nullable: true })
+  avatar: string | null;
+
+  @Expose()
+  @ApiPropertyOptional({ example: 'NGN', nullable: true })
+  defaultCurrency: string | null;
+
+  @Expose()
+  @ApiProperty({ example: null })
+  idVerificationMsg: string | null;
+
+  @Expose()
+  @ApiProperty({ example: false })
+  idVerificationIsProcessing: boolean;
+
+  @Expose()
+  @ApiProperty({ example: false })
+  identityVerified: boolean;
+
+  @Expose()
+  @ApiProperty({ example: new Date().toISOString(), nullable: true })
+  identityVerifiedAt: string | null;
+
+  @Expose()
+  @ApiProperty({ example: false })
+  profileUpdated: boolean;
+
+  @Expose()
+  @ApiProperty({ example: true })
+  pushNotificationEnable: boolean;
+
+  @Expose()
+  @ApiProperty({ example: true })
+  emailNotificationEnable: boolean;
+
+  @Expose()
+  @ApiProperty({ example: true })
+  transactionNotificationEnable: boolean;
+
+  @Expose()
+  @ApiProperty({ example: true })
+  loginNotificationEnable: boolean;
+
+  @Expose()
+  @ApiProperty({})
+  reviewMessage?: string;
+
+  @Expose()
+  @ApiProperty({ example: true })
+  fiatWithdrawalsEnabled: boolean;
+
+  @Expose()
+  @ApiProperty({ example: true })
+  cryptoWithdrawalsEnabled: boolean;
+
+  @Expose()
+  @ApiProperty({ example: true })
+  fiatDepositsEnabled: boolean;
+
+  @Expose()
+  @ApiProperty({ example: true })
+  fiatSendEnabled: boolean;
+
+  @Expose()
+  @ApiProperty({ example: true })
+  cryptoDepositsEnabled: boolean;
+
+  @Expose()
+  @ApiProperty({ example: true })
+  tradingEnabled: boolean;
+
+  static from(profile: UserProfile | null): UserProfileEntity | null {
+    if (!profile) {
+      return null;
+    }
+
+    const entity = Object.assign(new UserProfileEntity(), profile);
+    for (const feature of PROFILE_FEATURES) {
+      entity[feature] = profile[feature] !== false;
+    }
+    return entity;
+  }
+}
+
+@Exclude()
+export class UserDeviceEntity {
+
+  constructor(partial: Partial<UserDevice | UserDevice[]>) {
+    Object.assign(this, partial);
+  }
+
+  @Expose()
+  @ApiProperty({ example: true })
+  id: string;
+
+  @Expose()
+  @ApiProperty({ example: true })
+  deviceId: string;
+
+  @Expose()
+  @ApiProperty({ example: true })
+  deviceName: string;
+
+  @Expose()
+  @ApiProperty({ example: true })
+  platform: "ios" | "android";
+
+  @Expose()
+  @ApiProperty({ example: true })
+  lastSeenAt: string;
+
+  @Expose()
+  @ApiProperty({ example: true })
+  isCurrent: boolean;
+
+}
+
+
+/** Public user fields — no passwordHash, pinHash, or other secrets. */
+@Exclude()
+export class UserAuthEntity {
+  @Expose()
+  @ApiProperty({ example: '507f1f77bcf86cd799439011' })
+  id: string;
+
+  @Expose()
+  @ApiProperty({ example: 'TCX-8F3K2Q' })
+  uid: string;
+
+  @Expose()
+  @ApiProperty({ example: 'user@example.com' })
+  email: string;
+
+  @Expose()
+  @ApiPropertyOptional({ example: '+2348012345678', nullable: true })
+  phone: string | null;
+
+  @Expose()
+  @ApiProperty({ example: 'Jane' })
+  firstName: string;
+
+  @Expose()
+  @ApiProperty({ example: 'Doe' })
+  lastName: string;
+
+  @Expose()
+  @ApiPropertyOptional({ example: 'Mary', nullable: true })
+  otherName: string | null;
+
+  @Expose()
+  @ApiPropertyOptional({ example: 'janedoe', nullable: true })
+  username: string | null;
+
+  @Expose()
+  @ApiProperty({ enum: UserType, example: UserType.PERSONAL })
+  userType: UserType;
+
+  @Expose()
+  @ApiPropertyOptional({ type: String, format: 'date-time', nullable: true })
+  createdAt: Date | null;
+
+  static from(
+    data: Record<string, unknown>,
+  ): UserAuthEntity {
+    const entity = new UserAuthEntity();
+    entity.id = data.id as string;
+    entity.uid = data.uid as string;
+    entity.email = data.email as string;
+    entity.phone = (data.phone as string | null) ?? null;
+    entity.firstName = data.firstName as string;
+    entity.lastName = data.lastName as string;
+    entity.otherName = (data.otherName as string | null) ?? null;
+    entity.username = (data.username as string | null) ?? null;
+    entity.userType = data.userType as UserType;
+    entity.createdAt = (data.createdAt as Date | null) ?? null;
+    return entity;
+  }
+}
+
+@Exclude()
+export class UserSettingsEntity {
+  @Expose()
+  @ApiPropertyOptional({ example: '699bc0c8ff53144d759c474e', nullable: true })
+  dojah_widget_id: string | null;
+}
+
+/** Authenticated profile view (GET /user/me). */
+@Exclude()
+export class UserEntity extends UserAuthEntity {
+  @Expose()
+  @ApiProperty({ enum: AccountStatus, example: AccountStatus.ACTIVE })
+  accountStatus: AccountStatus;
+
+  @Expose()
+  @ApiProperty({ example: false })
+  fingerprint: boolean;
+
+  @Expose()
+  @ApiProperty({ example: false })
+  twoFactorAuth: boolean;
+
+  @Expose()
+  @ApiPropertyOptional({ type: String, format: 'date-time', nullable: true })
+  lastActiveAt: Date | null;
+
+  @Expose()
+  @Type(() => UserProfileEntity)
+  @ApiPropertyOptional({ type: UserProfileEntity, nullable: true })
+  profile: UserProfileEntity | null;
+
+  @Expose()
+  @ApiPropertyOptional({ type: UserDeviceEntity, nullable: true })
+  devices: UserDeviceEntity[] | null;
+
+  @Expose()
+  @Type(() => UserSettingsEntity)
+  @ApiPropertyOptional({ type: UserSettingsEntity, nullable: true })
+  settings?: UserSettingsEntity | null;
+
+  static fromMe(
+    data: User & { profile: UserProfile; devices: UserDevice[] },
+    settings?: UserSettingsEntity | null,
+  ): UserEntity {
+    const entity = Object.assign(new UserEntity(), UserAuthEntity.from(data));
+    entity.accountStatus = data.accountStatus as AccountStatus;
+    entity.fingerprint = data.fingerprint as boolean;
+    entity.twoFactorAuth = data.twoFactorAuth as boolean;
+    entity.lastActiveAt = data.lastActiveAt as Date | null;
+    entity.profile = UserProfileEntity.from(data?.profile);
+    entity.devices = data?.devices?.map(device => new UserDeviceEntity(device));
+    entity.settings = settings ?? null;
+    return entity;
+  }
+}
+
+@Exclude()
+export class AuthResultEntity {
+  @Expose()
+  @ApiProperty({
+    example: 'sess_abc123...',
+    description: 'Bearer token for authenticated requests',
+  })
+  accessToken: string;
+
+  @Expose()
+  @ApiProperty({ type: String, format: 'date-time' })
+  expiresAt: Date;
+
+  @Expose()
+  @Type(() => UserAuthEntity)
+  @ApiProperty({ type: UserAuthEntity })
+  user: UserAuthEntity;
+
+  constructor(accessToken: string, expiresAt: Date, user: UserAuthEntity) {
+    this.accessToken = accessToken;
+    this.expiresAt = expiresAt;
+    this.user = user;
+  }
+
+  static create(
+    accessToken: string,
+    expiresAt: Date,
+    user: User,
+  ): AuthResultEntity {
+    return new AuthResultEntity(
+      accessToken,
+      expiresAt,
+      UserAuthEntity.from(user),
+    );
+  }
+}
+
+export type AuthResult = AuthResultEntity;

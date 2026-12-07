@@ -1,0 +1,1066 @@
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import {
+  GenericStatus,
+  KycStatus,
+  PaymentMethodType,
+  VirtualAccountStatus,
+} from '@prisma/client';
+import { KYC_ID_TYPES } from '../kyc/constants/kyc.constants';
+import { asProfileTransactionClient, PayoutAccountRecord } from 'src/common/types/payout-account-delegate.types';
+import { API_MESSAGES } from '../../common/constants/api-messages';
+import { PrismaService } from '../../prisma/prisma.service';
+import { FlutterWaveService } from '../../services/flutterwave/flutterwave.service';
+import { OtpService } from '../../services/otp/otp.service';
+import { TermiiService } from '../../services/termii/termii.service';
+import { normalizePhoneNumber } from '../../utils/phone.util';
+import { formatUserName } from '../../utils/user-name.util';
+import {
+  DEFAULT_MOBILE_MONEY_PROVIDERS,
+  PLATFORM_PAYMENT_METHOD_SLUGS,
+  PlatformPaymentMethodSlug,
+} from './constants/payment.constants';
+import {
+  AddPayoutAccountDto,
+  AddMobileMoneyDto,
+  RequestPhoneNumberOTPDto,
+  UpdateNotificationSettingsDto,
+  UpdatePushNotificationTokenDto,
+  VerifyPhoneNumberOTPDto,
+} from './dto/profile.dto';
+import { CreateNotificationDto } from '../pay/dto/pay.dto';
+import { PayNotificationType } from '../pay/constants/pay.enums';
+import { NOTIFICATION_TYPE_LABELS } from '../pay/constants/pay.constants';
+import { NotificationService } from 'src/services/notification/notification.service';
+import { AuthRequest } from 'src/common/types/guards.types';
+import { MobileMoneyEntity, PayoutAccountEntity } from '../pay/entity/payout-account.entity';
+import { logUserActivity, USER_ACTIVITY } from 'src/utils/user-activity.util';
+
+type UserPaymentContext = {
+  countryCode: string;
+  currencyCode: string;
+  phonePrefix: string;
+  supportedMethods: PlatformPaymentMethodSlug[];
+  hasVirtualAccount: boolean;
+  hasMobileMoneyAccount: boolean;
+};
+
+@Injectable()
+export class ProfileService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly flutterWave: FlutterWaveService,
+    private readonly termii: TermiiService,
+    private readonly otpService: OtpService,
+    private readonly notifications: NotificationService,
+  ) { }
+
+  async setupPayment(req: AuthRequest) {
+    const userId = req.user.id;
+    const ctx = await this.getUserPaymentContext(userId);
+
+    if (!this.supportsVirtualAccount(ctx) && !this.supportsMobileMoney(ctx)) {
+      throw new BadRequestException(
+        'Virtual account and mobile money are not available in your country'
+      )
+    }
+
+    if (this.supportsVirtualAccount(ctx)) {
+      await this.createVirtualAccount(req);
+    }
+    if (
+      this.supportsMobileMoney(ctx) &&
+      this.flutterWave.hasMobileMoneyRail(ctx.countryCode)
+    ) {
+      await this.createMobileMoney(req);
+    }
+
+    return {};
+  }
+
+  async createVirtualAccount(req: AuthRequest) {
+    const user = req.user;
+    const userId = user.id
+    const ctx = await this.getUserPaymentContext(userId);
+
+    if (ctx.hasVirtualAccount) {
+      console.error("Virtual Account already exists")
+      return {}
+    }
+
+    if (!this.supportsVirtualAccount(ctx)) {
+      throw new BadRequestException(
+        'Virtual accounts are not supported in your country via FlutterWave',
+      );
+    }
+
+    const existing = await this.prisma.virtualAccount.findFirst({
+      where: {
+        userId,
+        status: VirtualAccountStatus.ACTIVE,
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    if (existing) {
+      return {
+        message: 'Virtual account already exists',
+        data: this.toVirtualAccountResponse(existing),
+      };
+    }
+
+    const profile = user.profile;
+    const isNigeria = ctx.countryCode === 'NG';
+    let bvn: string | undefined;
+    let nin: string | undefined;
+
+    if (isNigeria && profile?.identityNumber) {
+      const identityNumber = profile.identityNumber.trim();
+      if (/^\d{11}$/.test(identityNumber)) {
+        if (profile.identityType?.toUpperCase() === KYC_ID_TYPES.BVN) {
+          bvn = identityNumber;
+        } else {
+          nin = identityNumber;
+        }
+      }
+    }
+
+    const firstName = user.firstName;
+    const lastName = [user.otherName, user.lastName].filter(Boolean).join(' ');
+    const phoneNumber = normalizePhoneNumber(user.phone!);
+
+    const flutterWaveAccount = await this.flutterWave.createVirtualAccount({
+      email: user.email,
+      firstName,
+      lastName,
+      phoneNumber,
+      countryCode: ctx.countryCode,
+      currency: ctx.currencyCode,
+      txRef: `tcx-va-${userId}-${Date.now()}`,
+      narration: 'TenCoinX virtual collection account',
+      bvn,
+      nin,
+    });
+
+    await this.prisma.$transaction(async (tx) => {
+
+      const virtualAccount = await this.prisma.virtualAccount.create({
+        data: {
+          userId,
+          currencyCode: ctx.currencyCode,
+          accountNumber: flutterWaveAccount.accountNumber,
+          accountName: flutterWaveAccount.accountName,
+          bankName: flutterWaveAccount.bankName,
+          provider: 'flutterWave',
+          status: VirtualAccountStatus.ACTIVE,
+          lastActivityAt: new Date(),
+          metaData: flutterWaveAccount.metaData,
+        },
+      });
+
+      await tx.userProfile.update({
+        where: { userId },
+        data: {
+          hasVirtualAccount: true,
+          virtualAccountId: virtualAccount.id!
+        },
+      });
+
+      await logUserActivity(tx, {
+        userId,
+        action: USER_ACTIVITY.VIRTUAL_ACCOUNT_CREATED,
+        description: `${virtualAccount.currencyCode} virtual account created (${virtualAccount.bankName ?? 'bank'} ${virtualAccount.accountNumber})`,
+      });
+
+    })
+
+    return {
+      message: 'Virtual account created successfully',
+    };
+  }
+
+  async requestPhoneNumberOTP(
+    userId: string,
+    payload: RequestPhoneNumberOTPDto,
+  ) {
+    const phoneNumber = payload?.phoneNumber?.replaceAll("+", "");
+
+    const phoneTaken = await this.prisma.user.findFirst({
+      where: {
+        phone: phoneNumber,
+        id: { not: userId },
+      },
+      select: { id: true },
+    });
+
+    if (phoneTaken) {
+      throw new ConflictException(
+        'This phone number is already linked to another account',
+      );
+    }
+
+    const code = await this.otpService.issuePhoneVerificationCode(
+      userId,
+      phoneNumber,
+    );
+
+    await this.termii.sendVerificationCode(phoneNumber, code);
+
+    await this.prisma.user.update({
+      where: { id: userId },
+      data: {
+        phone: phoneNumber
+      }
+    })
+
+    return {
+      message: API_MESSAGES.PHONE_OTP_SENT,
+    };
+  }
+
+
+  async verifyPhoneNumber(userId: string, payload: VerifyPhoneNumberOTPDto) {
+    const code = payload.code.trim();
+    const otp = await this.otpService.verifyPhoneVerificationCode(userId, code);
+
+    if (!otp?.phone) {
+      throw new BadRequestException(API_MESSAGES.INVALID_VERIFICATION_CODE);
+    }
+
+    const phoneNumber = otp.phone.replace(/\D/g, '');
+    const now = new Date();
+
+    const profile = await this.prisma.userProfile.findUnique({
+      where: { userId },
+      select: { kycLevel: true, countryCode: true, fiatCurrencyConfigId: true },
+    });
+
+    if (!profile) {
+      throw new NotFoundException('User profile not found');
+    }
+
+    const kycTier = await this.prisma.kycTierRule.findFirst({
+      where: {
+        fiatCurrencyConfigId: profile?.fiatCurrencyConfigId!,
+        level: 1,
+      }
+    })
+
+    if (!kycTier) {
+      throw new NotFoundException('KYC tier not found');
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.user.update({
+        where: { id: userId },
+        data: {
+          phone: phoneNumber,
+          lastActiveAt: now,
+        },
+      });
+
+      await tx.userProfile.update({
+        where: { userId },
+        data: {
+          phoneVerified: true,
+          kycLevel: Math.max(profile.kycLevel, 1),
+          identityVerifiedPhone: phoneNumber,
+          kycTierId: kycTier.id,
+          updatedAt: now,
+        },
+      });
+
+      await tx.kycHistory.create({
+        data: {
+          userId,
+          status: KycStatus.VERIFIED,
+          level: Math.max(profile.kycLevel, 1),
+          provider: 'INTERNAL',
+          verificationType: 'PHONE',
+          verificationStatus: 'COMPLETED',
+          message: 'Phone number verified successfully',
+        },
+      });
+
+      await logUserActivity(tx, {
+        userId,
+        action: USER_ACTIVITY.PHONE_VERIFIED,
+        description: `Phone number ${phoneNumber} verified`,
+      });
+    });
+
+    await this.otpService.markVerified(otp.id);
+    await this.otpService.clearUnverifiedPhoneVerificationCodes(userId);
+
+    return {
+      message: API_MESSAGES.PHONE_VERIFIED,
+    };
+  }
+
+  async getPayoutAccounts(userId: string): Promise<{ data: PayoutAccountEntity[] }> {
+    const payoutAccounts = await this.prisma.payoutAccount.findMany({
+      where: {
+        userId,
+        status: GenericStatus.ACTIVE,
+      },
+      orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }],
+      include: {
+        paymentMethod: true,
+      },
+    });
+
+    return {
+      data: payoutAccounts.map((account) => this.toPayoutAccountEntity(account)),
+    };
+  }
+
+  async addBackAccount(
+    userId: string,
+    dto: AddPayoutAccountDto,
+  ): Promise<{ data: PayoutAccountEntity }> {
+    const ctx = await this.getUserPaymentContext(userId);
+
+    if (!ctx.supportedMethods.includes('bank_transfer')) {
+      throw new BadRequestException(
+        'Bank transfer is not supported in your country',
+      );
+    }
+
+    const accountNumber = dto.accountNumber.trim();
+    const bankCode = dto.bankCode.trim();
+    const bankName = dto.bankName.trim();
+    const accountName = dto.accountName.trim();
+    const currency = dto.currency.trim().toUpperCase() || ctx.currencyCode;
+    const paymentMethodType = PaymentMethodType.BANK_TRANSFER;
+
+    const resolved = await this.flutterWave.resolveAccount(
+      accountNumber,
+      bankCode,
+    );
+
+    const verifiedAccountName = resolved.accountName;
+
+    if (!this.namesLikelyMatch(accountName, verifiedAccountName)) {
+      throw new BadRequestException({
+        message: 'Account name does not match the name on bank records',
+        providedName: accountName,
+        resolvedAccountName: verifiedAccountName,
+      });
+    }
+
+    const existing = await this.prisma.payoutAccount.findFirst({
+      where: {
+        userId,
+        status: GenericStatus.ACTIVE,
+        accountNumber,
+        bankCode,
+      },
+      select: { id: true },
+    });
+
+    if (existing) {
+      throw new BadRequestException(
+        'This bank account is already linked to your profile',
+      );
+    }
+
+    const shouldBeDefault =
+      dto.isDefault ??
+      (await this.prisma.payoutAccount.count({
+        where: { userId, status: GenericStatus.ACTIVE },
+      }) === 0);
+
+    const now = new Date();
+
+    const payoutAccount = await this.prisma.$transaction(async (tx) => {
+      const profileTx = asProfileTransactionClient(tx);
+
+      if (shouldBeDefault) {
+        await profileTx.payoutAccount.updateMany({
+          where: { userId, status: GenericStatus.ACTIVE, isDefault: true },
+          data: { isDefault: false, updatedAt: now },
+        });
+      }
+
+      let paymentMethod = await profileTx.paymentMethod.findFirst({
+        where: {
+          methodType: paymentMethodType,
+        },
+      });
+
+      if (!paymentMethod) {
+        paymentMethod = await profileTx.paymentMethod.create({
+          data: {
+            methodType: paymentMethodType,
+            displayName: 'Bank Account',
+          },
+        });
+      }
+
+      const created = await profileTx.payoutAccount.create({
+        data: {
+          userId,
+          paymentMethodId: paymentMethod.id,
+          methodType: paymentMethodType,
+          accountName: verifiedAccountName,
+          accountNumber: resolved.accountNumber,
+          bankName: bankName,
+          bankCode,
+          currencyCode: currency,
+          countryCode: ctx.countryCode,
+          isDefault: shouldBeDefault,
+          isVerified: true,
+          status: GenericStatus.ACTIVE,
+          updatedAt: now,
+        },
+        include: {
+          paymentMethod: true,
+        },
+      });
+
+      await logUserActivity(tx, {
+        userId,
+        action: USER_ACTIVITY.PAYOUT_ACCOUNT_ADDED,
+        description: `Bank account added: ${created.bankName} ${created.accountNumber}`,
+      });
+
+      return created;
+    });
+
+    return {
+      data: this.toPayoutAccountEntity(payoutAccount),
+    };
+  }
+
+  async createMobileMoney(
+    req: AuthRequest,
+  ): Promise<{ message: string; data?: any }> {
+    const { user } = req;
+    const userId = user.id;
+    const ctx = await this.getUserPaymentContext(userId);
+
+    if (ctx.hasMobileMoneyAccount) {
+      console.error("Mobile money account already exists")
+      return {
+        message: 'Mobile money account already exists',
+      }
+    }
+
+    if (!ctx.supportedMethods.includes('mobile_money')) {
+      throw new BadRequestException(
+        'Mobile money is not supported in your country',
+      );
+    }
+
+    if (!this.flutterWave.hasMobileMoneyRail(ctx.countryCode)) {
+      throw new BadRequestException(
+        'Mobile money is not supported in your country via FlutterWave',
+      );
+    }
+
+    const existing = await this.findActiveMobileMoneyAccount(userId);
+    if (existing) {
+      await this.markMobileMoneyProvisioned(userId);
+      return {
+        message: 'Mobile money account already exists',
+        data: this.toMobileMoneyEntity(existing),
+      };
+    }
+
+    const network =
+      DEFAULT_MOBILE_MONEY_PROVIDERS[ctx.countryCode];
+    if (!network) {
+      throw new BadRequestException(
+        'No default mobile money provider is configured for your country',
+      );
+    }
+
+    // TODO - Call FlutterWave to Create Mobile Money - similar to what you did with virtual accounts
+    // This is different from AddMobileMoney
+    // Create a new Model(network, phoneNumber, countryCode, ....) to store Mobile Money Account 
+    // Check how i did virtual account linking to a user profile - function - createVirtualAccount
+    // Unlike virtual accounts, FlutterWave has no endpoint that mints a mobile money
+    // wallet — the wallet is the subscriber's own MSISDN. Provisioning therefore means
+    // confirming the network is live on FlutterWave, then storing the account.
+    const providerCode = this.flutterWave.resolveMobileMoneyBankCode(
+      ctx.countryCode,
+      network,
+    );
+    await this.assertNetworkLiveOnFlutterWave(ctx.countryCode, network);
+
+    const data = await this.linkMobileMoneyAccount(userId, ctx, {
+      phoneNumber: user.phone!,
+      network,
+      accountName: formatUserName(user),
+      currency: ctx.currencyCode,
+      providerCode,
+    });
+
+    return {
+      message: 'Mobile money account created successfully',
+      data,
+    };
+  }
+
+  /**
+   * Best-effort confirmation that the network is enabled on the FlutterWave account.
+   * The static rail table stays authoritative — a provider outage or missing API
+   * credentials must not block provisioning.
+   */
+  private async assertNetworkLiveOnFlutterWave(
+    countryCode: string,
+    network: string,
+  ): Promise<void> {
+
+    let networks: { network?: string; name?: string }[];
+    try {
+      networks = await this.flutterWave.listMobileMoneyNetworks(countryCode);
+    } catch {
+      return;
+    }
+
+    if (!Array.isArray(networks) || networks.length === 0) {
+      return;
+    }
+
+    const wanted = network.replace(/[\s-]+/g, '').toUpperCase();
+    const known = networks.some((entry) =>
+      [entry?.network, entry?.name]
+        .filter((value): value is string => typeof value === 'string')
+        .some((value) => {
+          const candidate = value.replace(/[\s-]+/g, '').toUpperCase();
+          return candidate.includes(wanted) || wanted.includes(candidate);
+        }),
+    );
+
+    if (!known) {
+      throw new BadRequestException(
+        `${network} is not enabled for mobile money in your country`,
+      );
+    }
+  }
+
+  async addMobileMoney(
+    userId: string,
+    dto: AddMobileMoneyDto,
+  ): Promise<{ data: MobileMoneyEntity }> {
+    const ctx = await this.getUserPaymentContext(userId);
+
+    if (!ctx.supportedMethods.includes('mobile_money')) {
+      throw new BadRequestException(
+        'Mobile money is not supported in your country',
+      );
+    }
+
+    if (!this.flutterWave.hasMobileMoneyRail(ctx.countryCode)) {
+      throw new BadRequestException(
+        'Mobile money is not supported in your country via FlutterWave',
+      );
+    }
+
+    const network = dto.network.trim();
+    const providerCode = this.flutterWave.resolveMobileMoneyBankCode(
+      ctx.countryCode,
+      network,
+    );
+
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { firstName: true, lastName: true, otherName: true },
+    });
+
+    if (!user) {
+      throw new NotFoundException('User not found');
+    }
+
+    const data = await this.linkMobileMoneyAccount(userId, ctx, {
+      phoneNumber: dto.phoneNumber.trim(),
+      network,
+      accountName: formatUserName(user),
+      currency: ctx.currencyCode,
+      isDefault: dto.isDefault,
+      providerCode,
+    });
+
+    return { data };
+  }
+
+  private async linkMobileMoneyAccount(
+    userId: string,
+    ctx: UserPaymentContext,
+    input: {
+      phoneNumber: string;
+      network: string;
+      currency?: string;
+      accountName: string;
+      isDefault?: boolean;
+      /** FlutterWave `account_bank` code for the network, resolved by the caller. */
+      providerCode?: string;
+    },
+  ): Promise<MobileMoneyEntity> {
+    const network = input.network.trim();
+    const currency = input.currency?.trim().toUpperCase() || ctx.currencyCode;
+    const paymentMethodType = PaymentMethodType.MOBILE_MONEY;
+    const normalizedPhone = this.normalizeMobileMoneyPhone(
+      input.phoneNumber,
+      ctx.phonePrefix,
+    );
+
+    const existing = await this.prisma.payoutAccount.findFirst({
+      where: {
+        userId,
+        status: GenericStatus.ACTIVE,
+        methodType: PaymentMethodType.MOBILE_MONEY,
+        accountNumber: normalizedPhone,
+        bankName: network,
+        phonePrefix: ctx.phonePrefix
+      },
+      select: { id: true },
+    });
+
+    if (existing) {
+      throw new BadRequestException(
+        'This mobile money account is already linked to your profile',
+      );
+    }
+
+    const shouldBeDefault =
+      input.isDefault ??
+      (await this.prisma.payoutAccount.count({
+        where: { userId, status: GenericStatus.ACTIVE },
+      }) === 0);
+
+    const now = new Date();
+
+    const mobileMoney = await this.prisma.$transaction(async (tx) => {
+      const profileTx = asProfileTransactionClient(tx);
+
+      if (shouldBeDefault) {
+        await profileTx.payoutAccount.updateMany({
+          where: { userId, status: GenericStatus.ACTIVE, isDefault: true },
+          data: { isDefault: false, updatedAt: now },
+        });
+      }
+
+      let paymentMethod = await profileTx.paymentMethod.findFirst({
+        where: {
+          methodType: paymentMethodType,
+        },
+      });
+
+      if (!paymentMethod) {
+        paymentMethod = await profileTx.paymentMethod.create({
+          data: {
+            methodType: paymentMethodType,
+            displayName: 'Mobile Money',
+          },
+        });
+      }
+
+      const created = await profileTx.payoutAccount.create({
+        data: {
+          userId,
+          paymentMethodId: paymentMethod.id,
+          methodType: paymentMethodType,
+          accountName: input.accountName.trim() || network,
+          accountNumber: normalizedPhone,
+          bankName: network,
+          bankCode: input.providerCode ?? null,
+          phonePrefix: ctx.phonePrefix,
+          currencyCode: currency,
+          countryCode: ctx.countryCode,
+          isDefault: shouldBeDefault,
+          isVerified: true,
+          status: GenericStatus.ACTIVE,
+          updatedAt: now,
+        },
+        include: {
+          paymentMethod: true,
+        },
+      });
+
+      await profileTx.userProfile.update({
+        where: { userId },
+        data: { hasMobileMoneyAccount: true, updatedAt: now },
+      });
+
+      await logUserActivity(tx, {
+        userId,
+        action: USER_ACTIVITY.PAYOUT_ACCOUNT_ADDED,
+        description: `Mobile money added: ${created.bankName} ${created.accountNumber}`,
+      });
+
+      return created;
+    });
+
+    return this.toMobileMoneyEntity(mobileMoney);
+  }
+
+  /** Backfills the profile flag when a mobile money account exists but the flag was never set. */
+  private async markMobileMoneyProvisioned(userId: string): Promise<void> {
+    await this.prisma.userProfile.update({
+      where: { userId },
+      data: { hasMobileMoneyAccount: true, updatedAt: new Date() },
+    });
+  }
+
+  private async findActiveMobileMoneyAccount(userId: string) {
+    return this.prisma.payoutAccount.findFirst({
+      where: {
+        userId,
+        status: GenericStatus.ACTIVE,
+        methodType: PaymentMethodType.MOBILE_MONEY,
+      },
+      orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }],
+      include: {
+        paymentMethod: true,
+      },
+    });
+  }
+
+  async deletePayoutAccount(
+    userId: string,
+    payoutAccountId: string,
+  ): Promise<Record<string, never>> {
+    const payoutAccount = await this.prisma.payoutAccount.findFirst({
+      where: {
+        id: payoutAccountId,
+        userId,
+        status: GenericStatus.ACTIVE,
+      },
+      select: {
+        id: true,
+        paymentMethodId: true,
+      },
+    });
+
+    if (!payoutAccount) {
+      throw new NotFoundException('Payout account not found');
+    }
+
+    const activePayoutMethods = await this.prisma.payoutAccount.count({
+      where: {
+        userId,
+        status: GenericStatus.ACTIVE,
+      },
+    });
+
+    if (activePayoutMethods <= 1) {
+      throw new BadRequestException(
+        'Cannot delete your only active payout method',
+      );
+    }
+
+    const now = new Date();
+
+    await this.prisma.$transaction(async (tx) => {
+      const profileTx = asProfileTransactionClient(tx);
+
+      await profileTx.payoutAccount.update({
+        where: { id: payoutAccount.id },
+        data: {
+          status: GenericStatus.REMOVED,
+          isDefault: false,
+          updatedAt: now,
+        },
+      });
+
+      const nextDefault = await profileTx.payoutAccount.findFirst({
+        where: {
+          userId,
+          status: GenericStatus.ACTIVE,
+          id: { not: payoutAccount.id },
+        },
+        orderBy: { createdAt: 'desc' },
+        select: { id: true },
+      });
+
+      if (nextDefault) {
+        await profileTx.payoutAccount.update({
+          where: { id: nextDefault.id },
+          data: { isDefault: true, updatedAt: now },
+        });
+      }
+    });
+
+    return {};
+  }
+
+  async upsertPushNotificationToken(
+    userId: string,
+    dto: UpdatePushNotificationTokenDto,
+  ): Promise<Record<string, never>> {
+    const token = dto.token.trim();
+    const now = new Date();
+
+    const profile = await this.prisma.userProfile.findUnique({
+      where: { userId },
+      select: { id: true },
+    });
+
+    if (!profile) {
+      throw new NotFoundException('User profile not found');
+    }
+
+    await this.prisma.userProfile.update({
+      where: { userId },
+      data: {
+        pushNotificationToken: token,
+        updatedAt: now,
+      },
+    });
+
+    return {};
+  }
+
+  async updateNotificationSettings(
+    userId: string,
+    dto: UpdateNotificationSettingsDto,
+  ): Promise<Record<string, never>> {
+    const profile = await this.prisma.userProfile.findUnique({
+      where: { userId },
+      select: { id: true },
+    });
+
+    if (!profile) {
+      throw new NotFoundException('User profile not found');
+    }
+
+    await this.prisma.userProfile.update({
+      where: { userId },
+      data: {
+        ...(dto.pushNotificationEnable !== undefined && {
+          pushNotificationEnable: dto.pushNotificationEnable,
+        }),
+        ...(dto.emailNotificationEnable !== undefined && {
+          emailNotificationEnable: dto.emailNotificationEnable,
+        }),
+        ...(dto.transactionNotificationEnable !== undefined && {
+          transactionNotificationEnable: dto.transactionNotificationEnable,
+        }),
+        ...(dto.loginNotificationEnable !== undefined && {
+          loginNotificationEnable: dto.loginNotificationEnable,
+        }),
+        updatedAt: new Date(),
+      },
+    });
+
+    return {};
+  }
+
+  async getNotificationTypes() {
+    return {
+      data: Object.entries(NOTIFICATION_TYPE_LABELS).map(([value, label]) => ({
+        value,
+        label,
+      })),
+    };
+  }
+
+  async listNotifications(userId: string) {
+    const notifications = await this.prisma.notification.findMany({
+      where: { userId },
+      orderBy: { createdAt: 'desc' },
+      take: 50,
+    });
+
+    return { data: notifications };
+  }
+
+  async createNotification(userId: string, dto: CreateNotificationDto) {
+    const notification = await this.notifications.dispatch({
+      userId,
+      type: dto.type as PayNotificationType,
+      title: dto.title,
+      body: dto.body,
+      channel:
+        dto.type === PayNotificationType.SYSTEM ? 'system' : 'transaction',
+    });
+
+    return {
+      message: 'Notification created',
+      data: notification,
+    };
+  }
+
+  private toPayoutAccountEntity(account: PayoutAccountRecord): PayoutAccountEntity {
+    return new PayoutAccountEntity({
+      id: account.id,
+      bankName: account.bankName,
+      accountName: account.accountName,
+      accountNumber: account.accountNumber,
+      phonePrefix: account.phonePrefix ?? '+234',
+      paymentMethod:
+        (account.methodType as PaymentMethodType | undefined) ??
+        (account.paymentMethod?.methodType as PaymentMethodType | undefined) ??
+        PaymentMethodType.BANK_TRANSFER,
+      paymentMethodId: account.paymentMethodId,
+      isDefault: account.isDefault,
+      createdAt: account.createdAt,
+    });
+  }
+
+  private toVirtualAccountResponse(account: {
+    id: string;
+    userId: string;
+    currencyCode: string;
+    accountNumber: string;
+    accountName: string | null;
+    bankName: string | null;
+    provider: string | null;
+    status: VirtualAccountStatus;
+    createdAt: Date | null;
+    lastActivityAt: Date | null;
+  }) {
+    return {
+      id: account.id,
+      userId: account.userId,
+      currencyCode: account.currencyCode,
+      accountNumber: account.accountNumber,
+      accountName: account.accountName,
+      bankName: account.bankName,
+      provider: account.provider,
+      status: account.status,
+      createdAt: account.createdAt,
+      lastActivityAt: account.lastActivityAt,
+    };
+  }
+
+  private toMobileMoneyEntity(account: PayoutAccountRecord): MobileMoneyEntity {
+    return new MobileMoneyEntity({
+      id: account.id,
+      bankName: account.bankName,
+      accountName: account.accountName,
+      accountNumber: account.accountNumber,
+      phonePrefix: account.phonePrefix ?? '+234',
+      paymentMethod:
+        (account.methodType as PaymentMethodType | undefined) ??
+        (account.paymentMethod?.methodType as PaymentMethodType | undefined) ??
+        PaymentMethodType.MOBILE_MONEY,
+      paymentMethodId: account.paymentMethodId,
+      isDefault: account.isDefault,
+      createdAt: account.createdAt,
+    });
+  }
+
+  private async getUserPaymentContext(userId: string): Promise<UserPaymentContext> {
+    const profile = await this.prisma.userProfile.findUnique({
+      where: { userId },
+      select: {
+        countryCode: true,
+        currencyCode: true,
+        defaultCurrency: true,
+        hasMobileMoneyAccount: true,
+        hasVirtualAccount: true,
+      },
+    });
+
+    if (!profile) {
+      throw new NotFoundException('User profile not found');
+    }
+
+    const countryCode = profile.countryCode.trim().toUpperCase();
+    const currencyCode = profile.currencyCode || profile.defaultCurrency;
+
+    const fiatConfig = await this.prisma.fiatCurrencyConfig.findFirst({
+      where: {
+        countryCode,
+        isActive: true,
+      },
+      select: {
+        paymentMethods: true,
+        phonePrefix: true,
+        currencyCode: true,
+      },
+    });
+
+    if (!fiatConfig) {
+      throw new BadRequestException(
+        'Fiat currency is not configured for your country',
+      );
+    }
+
+    return {
+      countryCode,
+      currencyCode: fiatConfig.currencyCode || currencyCode,
+      phonePrefix: fiatConfig.phonePrefix ?? '+234',
+      supportedMethods: this.parsePaymentMethods(fiatConfig.paymentMethods),
+      hasVirtualAccount: profile.hasVirtualAccount,
+      hasMobileMoneyAccount: profile.hasMobileMoneyAccount
+    };
+  }
+  //look a way to update the model so that the contstants of supported  country is in the database
+  private parsePaymentMethods(
+    raw: unknown,
+  ): PlatformPaymentMethodSlug[] {
+    if (!Array.isArray(raw)) {
+      return [];
+    }
+
+    return raw.filter(
+      (method): method is PlatformPaymentMethodSlug =>
+        typeof method === 'string' &&
+        PLATFORM_PAYMENT_METHOD_SLUGS.includes(
+          method as PlatformPaymentMethodSlug,
+        ),
+    );
+  }
+
+  private supportsVirtualAccount(ctx: UserPaymentContext): boolean {
+    return ctx.supportedMethods.includes('bank_transfer');
+  }
+
+  private supportsMobileMoney(ctx: UserPaymentContext): boolean {
+    return ctx.supportedMethods.includes('mobile_money');
+  }
+
+  private normalizeMobileMoneyPhone(
+    phone: string,
+    phonePrefix: string,
+  ): string {
+    const digits = phone.replace(/\D/g, '');
+    const prefixDigits = phonePrefix.replace(/\D/g, '');
+
+    if (digits.startsWith(prefixDigits)) {
+      return digits;
+    }
+
+    if (digits.startsWith('0')) {
+      return `${prefixDigits}${digits.slice(1)}`;
+    }
+
+    return `${prefixDigits}${digits}`;
+  }
+
+  private namesLikelyMatch(providedName: string, verifiedName: string): boolean {
+    const normalize = (value: string) =>
+      value
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .split(/\s+/)
+        .filter(Boolean)
+        .sort()
+        .join(' ');
+
+    const provided = normalize(providedName);
+    const verified = normalize(verifiedName);
+
+    if (!provided || !verified) {
+      return true;
+    }
+
+    if (provided === verified) {
+      return true;
+    }
+
+    const providedParts = new Set(provided.split(' '));
+    const verifiedParts = verified.split(' ');
+    const overlap = verifiedParts.filter((part) => providedParts.has(part));
+
+    return overlap.length >= 2 || overlap.length === verifiedParts.length;
+  }
+}
