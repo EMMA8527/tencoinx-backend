@@ -5,11 +5,13 @@ import {
   Injectable,
   UnauthorizedException,
 } from '@nestjs/common';
-import { verifySecret } from '../../utils/crypto.util';
+import { PinAttemptService } from '../security/pin-attempts.service';
 import { AuthRequest } from '../types/guards.types';
 
 @Injectable()
 export class UserPinGuard implements CanActivate {
+  constructor(private readonly pinAttempts: PinAttemptService) {}
+
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const request = context.switchToHttp().getRequest<AuthRequest>();
     const body: unknown = request.body;
@@ -33,7 +35,13 @@ export class UserPinGuard implements CanActivate {
       );
     }
 
-    const valid = await verifySecret(pin, user.pinHash);
+    // The money-PIN lockout (B20): five wrong PINs lock money actions for 15 minutes. Its own counter, which PIN sign-in
+    // failures (reachable by anyone who knows the userId) never touch.
+    const valid = await this.pinAttempts.verifyForMoney(
+      user.id,
+      pin,
+      user.pinHash,
+    );
     if (!valid) {
       throw new UnauthorizedException('Incorrect transaction PIN');
     }

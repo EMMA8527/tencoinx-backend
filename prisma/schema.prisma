@@ -108,29 +108,32 @@ enum NotificationType {
 }
 
 model User {
-  id              String        @id @default(uuid(7)) @db.Uuid
-  uid             String        @unique
-  email           String        @unique
-  phone           String?
-  passwordHash    String?       @map("password_hash")
-  firstName       String        @map("first_name")
-  lastName        String        @map("last_name")
-  otherName       String?       @map("other_name")
-  username        String?       @unique
-  userType        UserType      @default(PERSONAL) @map("user_type")
-  accountStatus   AccountStatus @default(ACTIVE) @map("account_status")
-  fundsLocked     Boolean       @default(false) @map("funds_locked")
-  fingerprint     Boolean       @default(false)
-  twoFactorAuth   Boolean       @default(false) @map("two_factor_auth")
-  twoFactorSecret String?       @map("two_factor_secret")
-  openXUserId     String?       @map("open_x_user_id")
-  walletRefId     String        @unique @default(uuid()) @map("wallet_ref_id")
-  pinHash         String?       @map("pin_hash")
-  pinCreatedAt    DateTime?     @map("pin_created_at") @db.Timestamptz
-  pinResetAt      DateTime?     @map("pin_reset_at") @db.Timestamptz
-  deletedAt       DateTime?     @map("deleted_at") @db.Timestamptz
-  createdAt       DateTime      @default(now()) @map("created_at") @db.Timestamptz
-  lastActiveAt    DateTime?     @updatedAt @map("last_active_at") @db.Timestamptz
+  id                String        @id @default(uuid(7)) @db.Uuid
+  uid               String        @unique
+  email             String        @unique
+  phone             String?
+  passwordHash      String?       @map("password_hash")
+  firstName         String        @map("first_name")
+  lastName          String        @map("last_name")
+  otherName         String?       @map("other_name")
+  username          String?       @unique
+  userType          UserType      @default(PERSONAL) @map("user_type")
+  accountStatus     AccountStatus @default(ACTIVE) @map("account_status")
+  fundsLocked       Boolean       @default(false) @map("funds_locked")
+  fingerprint       Boolean       @default(false)
+  twoFactorAuth     Boolean       @default(false) @map("two_factor_auth")
+  twoFactorSecret   String?       @map("two_factor_secret")
+  openXUserId       String?       @map("open_x_user_id")
+  walletRefId       String        @unique @default(uuid()) @map("wallet_ref_id")
+  pinHash           String?       @map("pin_hash")
+  pinCreatedAt      DateTime?     @map("pin_created_at") @db.Timestamptz
+  pinResetAt        DateTime?     @map("pin_reset_at") @db.Timestamptz
+  // B20: set after PIN_SIGNIN_HARD_LOCK_FAILURES wrong PINs at /auth/signin/pin within 24h. Held in Postgres so it
+  // survives a Redis flush. Cleared only by a password + email-code sign-in or a PIN reset.
+  pinSignInLockedAt DateTime?     @map("pin_sign_in_locked_at") @db.Timestamptz
+  deletedAt         DateTime?     @map("deleted_at") @db.Timestamptz
+  createdAt         DateTime      @default(now()) @map("created_at") @db.Timestamptz
+  lastActiveAt      DateTime?     @updatedAt @map("last_active_at") @db.Timestamptz
 
   isTestUser Boolean @default(false) @map("is_test_user")
 
@@ -292,6 +295,11 @@ model UserDevice {
   metaData      Json?     @map("meta_data")
   createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz
 
+  // FCM registration token. Unique: a phone handed to another customer must stop receiving the first one's pushes.
+  // Cleared when FCM reports it unregistered or invalid.
+  pushToken          String?   @unique @map("push_token")
+  pushTokenUpdatedAt DateTime? @map("push_token_updated_at") @db.Timestamptz
+
   userId    String         @map("user_id") @db.Uuid
   user      User           @relation(fields: [userId], references: [id], onDelete: Cascade)
   sessions  UserSession[]
@@ -355,6 +363,8 @@ model Otp {
   expiresAt  DateTime? @map("expires_at") @db.Timestamptz
   verifiedAt DateTime? @map("verified_at") @db.Timestamptz
   createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  // Checks made against this code, claimed before each check. At OTP_MAX_ATTEMPTS the code is dead: request a new one.
+  attempts   Int       @default(0)
 
   userId String @map("user_id") @db.Uuid
   user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -657,6 +667,13 @@ model CryptoTransaction {
 
   metaData Json? @map("meta_data")
 
+  // Withdrawal reconciliation (B35). Rows are scanned when due; every inconclusive look pushes the next one out
+  // (exponential, capped). needsReview takes a row out of the scan for good: a person must settle it.
+  reconcileAttempts Int      @default(0) @map("reconcile_attempts")
+  nextReconcileAt   DateTime @default(now()) @map("next_reconcile_at") @db.Timestamptz
+  needsReview       Boolean  @default(false) @map("needs_review")
+  reviewReason      String?  @map("review_reason")
+
   createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz
   updatedAt DateTime? @updatedAt @map("updated_at") @db.Timestamptz
 
@@ -672,6 +689,8 @@ model CryptoTransaction {
   @@index([hash])
   @@index([type, createdAt])
   @@index([createdAt])
+  // The reconciliation job's scan of open withdrawals that are due (B35).
+  @@index([type, status, needsReview, nextReconcileAt, id])
   @@map("crypto_transactions")
 }
 
@@ -698,6 +717,9 @@ model FiatTransaction {
   providerTransactionId String? @map("provider_transaction_id")
   providerReference     String? @map("provider_reference")
   processorResponse     String? @map("processor_response")
+  // Payouts: the Flutterwave key mode and account the payout was sent with (flutterwave-account.ts). The reconciler
+  // never takes "no record" as final when today's keys point somewhere else.
+  providerAccount       String? @map("provider_account")
 
   // Transaction details
   paymentType        String? @map("payment_type")
@@ -727,6 +749,13 @@ model FiatTransaction {
   confirmed   Boolean?
   confirmedAt DateTime? @map("confirmed_at") @db.Timestamptz
 
+  // Withdrawal reconciliation (B35). Rows are scanned when due; every inconclusive look pushes the next one out
+  // (exponential, capped). needsReview takes a row out of the scan for good: a person must settle it.
+  reconcileAttempts Int      @default(0) @map("reconcile_attempts")
+  nextReconcileAt   DateTime @default(now()) @map("next_reconcile_at") @db.Timestamptz
+  needsReview       Boolean  @default(false) @map("needs_review")
+  reviewReason      String?  @map("review_reason")
+
   createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz
   updatedAt DateTime? @updatedAt @map("updated_at") @db.Timestamptz
 
@@ -748,6 +777,8 @@ model FiatTransaction {
   @@index([type, createdAt])
   @@index([status, createdAt])
   @@index([createdAt])
+  // The reconciliation job's scan of open withdrawals that are due (B35).
+  @@index([type, status, needsReview, nextReconcileAt, id])
   @@map("fiat_transactions")
 }
 
@@ -797,6 +828,9 @@ model Notification {
   read      Boolean          @default(false)
   metaData  Json?            @map("meta_data")
   createdAt DateTime         @default(now()) @map("created_at") @db.Timestamptz
+  // "<event>:<record id>" for notifications built from an event, so a retried queue job never writes a second row.
+  // Null for notifications written directly (POST /profile/notifications).
+  dedupeKey String?          @unique @map("dedupe_key")
 
   userId String @map("user_id") @db.Uuid
   user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)

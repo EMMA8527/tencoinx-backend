@@ -38,12 +38,11 @@ import {
   VerifySigninDto,
 } from './dto/auth.dto';
 import type { ClientContext } from '../../utils/request-context.util';
-import {
-  signInSessionExpiry,
-} from '../../utils/session.util';
+import { signInSessionExpiry } from '../../utils/session.util';
 import { formatUserName } from '../../utils/user-name.util';
 
 import { OtpService } from '../../services/otp/otp.service';
+import { PinAttemptService } from '../../common/security/pin-attempts.service';
 const MAX_UID_ATTEMPTS = 5;
 
 export type { AuthResult };
@@ -56,17 +55,19 @@ export class AuthenticationService {
     private readonly prisma: PrismaService,
     private readonly otpService: OtpService,
     private readonly mailService: MailService,
-  ) { }
+    private readonly pinAttempts: PinAttemptService,
+  ) {}
 
   async signup(
     dto: SignupDto,
     context: ClientContext,
   ): Promise<{ message: string; user: UserAuthEntity }> {
-    const email = dto.email
+    const email = dto.email;
     const username = dto.username;
-    const phone = dto?.phone?.replaceAll("+", "");
+    const phone = dto?.phone?.replaceAll('+', '');
 
-    const { currencyCode, country, countryCode } = await this.resolveCountryCode(dto.country_id);
+    const { currencyCode, country, countryCode } =
+      await this.resolveCountryCode(dto.country_id);
 
     const existing = await this.prisma.user.findFirst({
       where: {
@@ -109,15 +110,15 @@ export class AuthenticationService {
               countryCode,
               currencyCode,
               defaultCurrency: currencyCode,
-              state: "--",
+              state: '--',
               invitationCode: dto.invitationCode ?? null,
-              fiatCurrencyConfigId: dto.country_id
+              fiatCurrencyConfigId: dto.country_id,
             },
           },
         },
         include: {
-          profile: true
-        }
+          profile: true,
+        },
       });
 
       await tx.userAuditLog.create({
@@ -206,7 +207,12 @@ export class AuthenticationService {
 
     // if test user skip otp
     if (user.isTestUser) {
-      return this.completeSignin(user, context, 'USER_SIGNIN', SessionAuthMethod.OTP);
+      return this.completeSignin(
+        user,
+        context,
+        'USER_SIGNIN',
+        SessionAuthMethod.OTP,
+      );
     }
 
     const otp = await this.otpService.verifySignInCode(user.id, dto.code);
@@ -215,8 +221,15 @@ export class AuthenticationService {
     }
 
     await this.otpService.markVerified(otp.id);
+    // Password + email code is the proof that unlocks PIN sign-in (B20).
+    await this.pinAttempts.clearSignInLock(user.id);
 
-    return this.completeSignin(user, context, 'USER_SIGNIN', SessionAuthMethod.OTP);
+    return this.completeSignin(
+      user,
+      context,
+      'USER_SIGNIN',
+      SessionAuthMethod.OTP,
+    );
   }
 
   private async validateSigninCredentials(
@@ -252,7 +265,7 @@ export class AuthenticationService {
     context: ClientContext,
   ): Promise<AuthResult> {
     const user = await this.prisma.user.findUnique({
-      where: { id: dto.userId }
+      where: { id: dto.userId },
     });
 
     if (!user?.pinHash) {
@@ -263,12 +276,25 @@ export class AuthenticationService {
       throw new UnauthorizedException(API_MESSAGES.ACCOUNT_DELETED);
     }
 
-    const pinValid = await verifySecret(dto.pin, user.pinHash);
+    // The PIN sign-in counter and hard lock (B20), separate from the money-PIN check.
+    const pinValid = await this.pinAttempts.verifyForSignIn(
+      {
+        id: user.id,
+        pinHash: user.pinHash,
+        pinSignInLockedAt: user.pinSignInLockedAt,
+      },
+      dto.pin,
+    );
     if (!pinValid) {
       throw new UnauthorizedException(API_MESSAGES.INVALID_CREDENTIALS);
     }
 
-    return this.completeSignin(user, context, 'USER_SIGNIN_PIN', SessionAuthMethod.PIN);
+    return this.completeSignin(
+      user,
+      context,
+      'USER_SIGNIN_PIN',
+      SessionAuthMethod.PIN,
+    );
   }
 
   async forgotPassword(
@@ -338,7 +364,10 @@ export class AuthenticationService {
       throw new BadRequestException(API_MESSAGES.INVALID_VERIFICATION_CODE);
     }
 
-    const otp = await this.otpService.verifyPasswordResetCode(user.id, dto.code);
+    const otp = await this.otpService.verifyPasswordResetCode(
+      user.id,
+      dto.code,
+    );
     if (!otp) {
       throw new BadRequestException(API_MESSAGES.INVALID_VERIFICATION_CODE);
     }
@@ -422,7 +451,7 @@ export class AuthenticationService {
     } = {},
   ): Promise<AuthResult> {
     const accessToken = createSessionToken();
-    const authMethod = options.authMethod
+    const authMethod = options.authMethod;
     const now = new Date();
     const expiresAt = signInSessionExpiry(now);
 
@@ -436,7 +465,6 @@ export class AuthenticationService {
       let deviceRecordId: string | undefined;
 
       if (options.deviceId) {
-
         // Check if this is the first device for the user. If so, 12 hours withdrawal restrictions will be lifted for this device. Otherwise
         const isFirstDevice = deviceCount == 0;
 
@@ -460,7 +488,7 @@ export class AuthenticationService {
             userId: user.id,
             lastSeenAt: now,
             isCurrent: true,
-            isFirstDevice
+            isFirstDevice,
           },
           update: {
             deviceName: options.deviceName,
@@ -471,7 +499,6 @@ export class AuthenticationService {
         });
 
         deviceRecordId = device.id;
-
       }
 
       await tx.userSession.create({
@@ -514,7 +541,7 @@ export class AuthenticationService {
       select: {
         country: true,
         countryCode: true,
-        currencyCode: true
+        currencyCode: true,
       },
     });
 
@@ -526,6 +553,6 @@ export class AuthenticationService {
       country: countryObject.country,
       countryCode: countryObject.countryCode,
       currencyCode: countryObject.currencyCode,
-    }
+    };
   }
 }

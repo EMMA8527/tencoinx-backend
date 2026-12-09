@@ -142,6 +142,9 @@ const flw = {
   payoutCalls: [],
   directTransferCalls: [],
   nextTransferId: 70_000,
+  listCalls: [], // { reference, from, to } of each GET /transfers?reference=&from=&to=
+  listMode: 'normal', // normal | error | ignore-filter
+  onReject: null, // runs before a refusal is answered
 };
 
 function jsonResponse(status, body) {
@@ -161,6 +164,16 @@ async function flutterwaveFetch(url, init) {
     const data = flw.transfers.get(match[1]);
     return data ? jsonResponse(200, { status: 'success', data }) : jsonResponse(404, { status: 'error', message: 'Transfer not found' });
   }
+  if (route === '/transfers' && (init?.method ?? 'GET') === 'GET') {
+    flw.listCalls.push({ reference: url.searchParams.get('reference'), from: url.searchParams.get('from'), to: url.searchParams.get('to') });
+    if (flw.listMode === 'error') return new Response('<html>503</html>', { status: 503 });
+    const all = [...flw.transfers.values()];
+    // 'ignore-filter': Flutterwave answers with other transfers, as if the reference filter were not applied.
+    const data = flw.listMode === 'ignore-filter'
+      ? all.filter((t) => !String(t.reference).startsWith(url.searchParams.get('reference')))
+      : all.filter((t) => String(t.reference).startsWith(url.searchParams.get('reference')));
+    return jsonResponse(200, { status: 'success', message: 'Transfers fetched', meta: { page_info: { total: data.length, current_page: 1, total_pages: 1 } }, data });
+  }
   if (route === '/transfers' && init?.method === 'POST') {
     const body = JSON.parse(init.body);
     flw.payoutCalls.push(body);
@@ -168,6 +181,7 @@ async function flutterwaveFetch(url, init) {
       throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
     }
     if (flw.payoutMode === 'reject') {
+      if (flw.onReject) await flw.onReject();
       return jsonResponse(400, { status: 'error', message: 'Insufficient funds in your payout balance', data: null });
     }
     if (flw.payoutMode === 'gateway') {
@@ -206,7 +220,44 @@ globalThis.fetch = async (input, init) => {
 const ROOT = path.resolve(__dirname, '../..');
 const dist = (file) => require(path.join(ROOT, 'dist', file));
 
+// Redis: the dev server on 56379 (NOTES.md), database 15 and a prefix of our own, flushed at the start of each run.
+const E2E_REDIS_URL = 'redis://127.0.0.1:56379/15';
+const E2E_REDIS_PREFIX = 'tcx-e2e:';
+Object.assign(process.env, {
+  REDIS_URL: E2E_REDIS_URL,
+  REDIS_KEY_PREFIX: E2E_REDIS_PREFIX,
+  QUEUE_PROCESSORS_ENABLED: '1',
+  QUEUE_BACKOFF_MS: '200',
+  // Wide budgets for the run; the throttle checks tighten them for their own requests.
+  THROTTLE_DEFAULT_PER_MINUTE: '100000',
+  THROTTLE_AUTH_PER_IP_PER_MINUTE: '100000',
+  PIN_MAX_CONCURRENT_CHECKS: '1000',
+  // The repeatable job must not fire on its own mid-run: the checks call the reconciler directly.
+  RECONCILE_INTERVAL_MINUTES: '1440',
+  RECONCILE_STALE_MINUTES: '15',
+  RECONCILE_NOT_FOUND_AFTER_HOURS: '24',
+});
+for (const name of ['FIREBASE_PROJECT_ID', 'FIREBASE_CLIENT_EMAIL', 'FIREBASE_PRIVATE_KEY']) delete process.env[name];
+const IORedis = require('ioredis');
+const redis = new IORedis(E2E_REDIS_URL, { maxRetriesPerRequest: 1 });
+
+/** Deletes this run's keys matching `pattern` (after the prefix). SCAN, so it never blocks the server. */
+async function deleteRedisKeys(pattern) {
+  let cursor = '0';
+  do {
+    const [next, keys] = await redis.scan(cursor, 'MATCH', `${E2E_REDIS_PREFIX}${pattern}`, 'COUNT', 500);
+    if (keys.length) await redis.del(...keys);
+    cursor = next;
+  } while (cursor !== '0');
+}
+
+/** Clears the 2-minute withdrawal limits, PIN lockouts and rate-limit counters (what the old WithdrawalRateLimit table reset did, and more). */
+async function resetLimits() {
+  await Promise.all([deleteRedisKeys('withdraw-limit:*'), deleteRedisKeys('pin:*'), deleteRedisKeys('throttle:*')]);
+}
+
 const { NestFactory } = require('@nestjs/core');
+const { getQueueToken } = require('@nestjs/bull');
 const { Prisma } = require('@prisma/client');
 const { AppModule } = dist('app.module');
 const { configureApp } = dist('app.setup');
@@ -221,6 +272,11 @@ const { NotificationService } = dist('services/notification/notification.service
 const { CountryPaymentConfigService } = dist('services/country-payment/country-payment-config.service');
 const { UserPinGuard } = dist('common/guards/pin.guard');
 const { WithdrawalRateLimitService } = dist('common/interceptor/withdrawal-rate-limit.service');
+const { PushService } = dist('services/notification/push.service');
+const { WithdrawalReconcilerService, reconcileBackoffMs } = dist('modules/reconciliation/withdrawal-reconciler.service');
+const { NotificationListener } = dist('services/notification/notification.listener');
+const { ReconcileConsumer } = dist('queue/reconcile.consumer');
+const Bull = require('bull');
 
 let app;
 let prisma;
@@ -228,9 +284,10 @@ let baseUrl;
 
 const signInCodes = new Map(); // email -> code
 const smsCodes = new Map(); // phone -> code
-const oxs = { withdrawCalls: [], withdrawMode: 'accept', withdrawDelayMs: 0 };
+const oxs = { withdrawCalls: [], withdrawMode: 'accept', withdrawDelayMs: 0, ledger: [], balances: [], listCalls: [], listMode: 'normal' };
 const quidax = { initiateCalls: 0, confirmedRefs: [] };
-const cryptoDepositNotices = []; // NotificationService.notifyDepositCrypto inputs
+const notifyEvents = []; // every NotificationService.notify event, in order
+const fcm = { sent: [], deadTokens: new Set(), failAll: false }; // the FCM stub (PushService.messaging)
 let dojahEntity = null;
 
 /**
@@ -246,7 +303,7 @@ async function withPatched(obj, key, replacement, run) {
     obj[key] = original;
   }
 }
-const allowEveryWithdrawal = async () => ({ allowed: true, resetAt: Date.now() });
+const allowEveryWithdrawal = async () => ({ allowed: true, lease: { key: 'e2e', token: 'e2e', release: async () => undefined, extend: async () => true } });
 
 /** A promise gate: the first `parties` callers wait until all of them have arrived (or timeoutMs passes). */
 function barrier(parties, timeoutMs = 3_000) {
@@ -264,6 +321,50 @@ function barrier(parties, timeoutMs = 3_000) {
   };
 }
 
+/** Polls until check() is truthy (returns its value) or timeoutMs passes (returns the last value). */
+async function waitFor(checkFn, timeoutMs = 8_000, everyMs = 50) {
+  const deadline = Date.now() + timeoutMs;
+  let value;
+  while (Date.now() < deadline) {
+    value = await checkFn();
+    if (value) return value;
+    await sleep(everyMs);
+  }
+  return value;
+}
+
+/** Waits until the notification queue has nothing waiting, running or scheduled for retry. */
+async function notificationQueueIdle(timeoutMs = 8_000) {
+  const queue = app.get(getQueueToken('notification-queue'), { strict: false });
+  return waitFor(async () => {
+    const counts = await queue.getJobCounts();
+    return counts.waiting + counts.active + counts.delayed === 0;
+  }, timeoutMs);
+}
+
+/** Test-only database seam: every insert into fiat_balance_histories fails, so a transaction that posts to the ledger rolls back. */
+async function createFailingLedgerTrigger() {
+  await prisma.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION e2e_fail_ledger() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'e2e: ledger insert refused'; END $$`);
+  await prisma.$executeRawUnsafe('CREATE TRIGGER e2e_fail_ledger_insert BEFORE INSERT ON fiat_balance_histories FOR EACH ROW EXECUTE FUNCTION e2e_fail_ledger()');
+}
+async function dropFailingLedgerTrigger() {
+  await prisma.$executeRawUnsafe('DROP TRIGGER IF EXISTS e2e_fail_ledger_insert ON fiat_balance_histories');
+  await prisma.$executeRawUnsafe('DROP FUNCTION IF EXISTS e2e_fail_ledger()');
+}
+
+/**
+ * Test-only database seam: a transaction that inserts a fiat row described `e2e-commit-fails` fails at COMMIT (a deferred
+ * constraint trigger), after every statement in it has run. Proves nothing is announced from inside a transaction.
+ */
+async function createFailingCommitTrigger() {
+  await prisma.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION e2e_fail_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'e2e: commit refused'; END $$`);
+  await prisma.$executeRawUnsafe(`CREATE CONSTRAINT TRIGGER e2e_fail_commit AFTER INSERT ON fiat_transactions DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.description = 'e2e-commit-fails') EXECUTE FUNCTION e2e_fail_commit()`);
+}
+async function dropFailingCommitTrigger() {
+  await prisma.$executeRawUnsafe('DROP TRIGGER IF EXISTS e2e_fail_commit ON fiat_transactions');
+  await prisma.$executeRawUnsafe('DROP FUNCTION IF EXISTS e2e_fail_commit()');
+}
+
 async function boot() {
   app = await NestFactory.create(AppModule, { rawBody: true, logger: new CaptureLogger() });
   configureApp(app);
@@ -279,11 +380,21 @@ async function boot() {
 
   app.get(TermiiService).sendVerificationCode = async (phone, code) => { smsCodes.set(phone, code); };
 
-  // Counted, then delivered as usual. Stubbed on the class: NotificationModule is imported by several modules.
-  const realNotifyDepositCrypto = NotificationService.prototype.notifyDepositCrypto;
-  NotificationService.prototype.notifyDepositCrypto = function notifyDepositCrypto(input) {
-    cryptoDepositNotices.push(input);
-    return realNotifyDepositCrypto.call(this, input);
+  // Recorded, then emitted as usual. Patched on the class: the seam every producer goes through.
+  const realNotify = NotificationService.prototype.notify;
+  NotificationService.prototype.notify = function notify(event) {
+    notifyEvents.push(event);
+    return realNotify.call(this, event);
+  };
+
+  // FCM stubbed at the messaging instance (no credentials in the run, so push starts disabled).
+  app.get(PushService).messaging = {
+    send: async (message) => {
+      if (fcm.deadTokens.has(message.token)) throw Object.assign(new Error('Requested entity was not found.'), { code: 'messaging/registration-token-not-registered' });
+      if (fcm.failAll) throw Object.assign(new Error('internal'), { code: 'messaging/internal-error' });
+      fcm.sent.push(message);
+      return `projects/e2e/messages/${fcm.sent.length}`;
+    },
   };
 
   const dojah = app.get(DojahService);
@@ -323,6 +434,19 @@ async function boot() {
     };
     return realWithdraw(payload);
   };
+
+  // The reconciler's lookups. They return the response's `data` unchecked, as the real ones do; the parsing is the app's.
+  lib.getTransaction = async (transactionId) => {
+    const found = oxs.ledger.find((t) => t.id === transactionId);
+    if (!found) throw { status: 404, message: { message: 'Transaction not found', success: false } };
+    return found;
+  };
+  lib.listOutgoingTransactionsByRef = async ({ walletId, refId }) => {
+    oxs.listCalls.push(refId);
+    if (oxs.listMode === 'error') throw { status: undefined, message: 'timeout of 30000ms exceeded' };
+    return oxs.ledger.filter((t) => t.walletId === walletId && t.refId === refId && t.txType === 'outgoing');
+  };
+  lib.getWalletTokenBalances = async ({ walletId }) => oxs.balances.filter((b) => b.walletId === walletId);
 
   const qdx = app.get(QuidaxService);
   const rampTransaction = ({ amount, currency, token, merchantReference }, side) => ({
@@ -533,8 +657,11 @@ async function deposit(email, amount, { status = 'successful', currency = 'NGN' 
 // The checks
 // ---------------------------------------------------------------------------------------------------------------------
 async function main() {
+  await redis.flushdb();
   await boot();
   await dropSlowInsertTrigger(); // in case an earlier run died inside the wallet-lock check
+  await dropFailingLedgerTrigger();
+  await dropFailingCommitTrigger();
   await resetDatabase();
   await seed();
   // The cache is filled at startup, before the seed: without this it holds the previous run's countries, or none.
@@ -651,7 +778,7 @@ async function main() {
   let payout;
   await section('Fiat withdrawals: debit first, then pay out', async () => {
     payout = await addPayoutAccount(alice.userId);
-    await prisma.withdrawalRateLimit.deleteMany();
+    await resetLimits();
     flw.payoutMode = 'accept';
     const before = await balanceOf(alice.userId);
     const ok = await api('POST', '/pay/withdraw', { token: alice.token, body: { amount: '2000', payoutAccountId: payout.id, pin: PIN } });
@@ -682,7 +809,7 @@ async function main() {
   });
 
   await section('Fiat withdrawal: rejection refunds once, timeout stays PROCESSING', async () => {
-    await prisma.withdrawalRateLimit.deleteMany();
+    await resetLimits();
     flw.payoutMode = 'reject';
     const before = await balanceOf(alice.userId);
     const rejected = await api('POST', '/pay/withdraw', { token: alice.token, body: { amount: '1500', payoutAccountId: payout.id, pin: PIN } });
@@ -690,13 +817,13 @@ async function main() {
     check('a definite refusal is reported to the customer (400)', rejected.status === 400, rejected);
     check('the refused withdrawal is FAILED and refunded exactly once', rejectedRow.status === 'FAILED' && (await prisma.fiatBalanceHistory.count({ where: { transactionId: rejectedRow.id } })) === 2 && (await balanceOf(alice.userId)).equals(before), { status: rejectedRow.status, balance: String(await balanceOf(alice.userId)) });
 
-    await prisma.withdrawalRateLimit.deleteMany();
+    await resetLimits();
     flw.payoutMode = 'timeout';
     const timedOut = await api('POST', '/pay/withdraw', { token: alice.token, body: { amount: '1500', payoutAccountId: payout.id, pin: PIN } });
     const timedOutRow = await prisma.fiatTransaction.findFirst({ where: { userId: alice.userId, type: 'WITHDRAW' }, orderBy: { createdAt: 'desc' } });
     check('a provider timeout answers 201 and stays PROCESSING with the money held', timedOut.status === 201 && timedOutRow.status === 'PROCESSING' && (await balanceOf(alice.userId)).equals(before.minus('1522.50')), { timedOut, status: timedOutRow.status });
 
-    await prisma.withdrawalRateLimit.deleteMany();
+    await resetLimits();
     flw.payoutMode = 'gateway';
     const gateway = await api('POST', '/pay/withdraw', { token: alice.token, body: { amount: '1000', payoutAccountId: payout.id, pin: PIN } });
     const gatewayRow = await prisma.fiatTransaction.findFirst({ where: { userId: alice.userId, type: 'WITHDRAW' }, orderBy: { createdAt: 'desc' } });
@@ -705,7 +832,7 @@ async function main() {
     // 408, 409 and 425 do not prove Flutterwave refused the payout, even with its own { status: 'error' } body.
     flw.payoutMode = 'status';
     for (const httpStatus of [408, 409, 425]) {
-      await prisma.withdrawalRateLimit.deleteMany();
+      await resetLimits();
       flw.payoutStatus = httpStatus;
       const heldBefore = await balanceOf(alice.userId);
       const unclear = await api('POST', '/pay/withdraw', { token: alice.token, body: { amount: '1000', payoutAccountId: payout.id, pin: PIN } });
@@ -724,7 +851,7 @@ async function main() {
   });
 
   await section('20 parallel withdrawals never overdraw', async () => {
-    await prisma.withdrawalRateLimit.deleteMany();
+    await resetLimits();
     flw.payoutMode = 'accept';
     const balance = await balanceOf(alice.userId);
     const each = new Prisma.Decimal(balance).dividedBy(8).toDecimalPlaces(0, Prisma.Decimal.ROUND_DOWN);
@@ -734,6 +861,7 @@ async function main() {
     check('no 500s', statuses.every((s) => s < 500), statuses);
     check('the balance never goes negative', !(await balanceOf(alice.userId)).isNegative(), String(await balanceOf(alice.userId)));
     check('at most what the balance covers was accepted (fee included)', accepted <= 7, { accepted, each: String(each) });
+    check('the 2-minute limit is atomic: exactly 1 of 20 parallel withdrawals passes, 19 get 429', accepted === 1 && statuses.filter((st) => st === 429).length === 19, statuses);
     const ledger = await ledgerViolations();
     check('ledger chains are intact after parallel withdrawals', ledger.problems.length === 0, ledger.problems.slice(0, 5));
   });
@@ -781,12 +909,12 @@ async function main() {
     flw.payoutMode = 'accept';
     const callsBefore = flw.directTransferCalls.length;
 
-    await prisma.withdrawalRateLimit.deleteMany();
+    await resetLimits();
     const fractional = await api('POST', '/pay/withdraw', { token: carol.token, body: { amount: '100.50', payoutAccountId: momo.id, pin: PIN } });
     const fractionalRows = await prisma.fiatTransaction.count({ where: { userId: carol.userId, type: 'WITHDRAW' } });
     check('a fractional mobile money withdrawal is refused (400), nothing debited or sent', fractional.status === 400 && /whole amount/i.test(fractional.body.message) && fractionalRows === 0 && (await balanceOf(carol.userId, 'GHS')).equals(1000) && flw.directTransferCalls.length === callsBefore, { fractional, fractionalRows, calls: flw.directTransferCalls.length - callsBefore });
 
-    await prisma.withdrawalRateLimit.deleteMany();
+    await resetLimits();
     const whole = await api('POST', '/pay/withdraw', { token: carol.token, body: { amount: '100', payoutAccountId: momo.id, pin: PIN } });
     const wholeRow = await prisma.fiatTransaction.findFirst({ where: { userId: carol.userId, type: 'WITHDRAW' } });
     const paid = flw.directTransferCalls.at(-1)?.payment_instruction?.amount?.value;
@@ -824,13 +952,13 @@ async function main() {
     await prisma.cryptoWalletAsset.create({ data: { userId: alice.userId, cryptoWalletId: wallet.id, ticker: 'USDT-tron', tokenName: 'Tether', tokenSymbol: 'USDT', chain: 'tron', decimals: 6, balance: '100', balanceAsOf: new Date('2026-01-01T00:00:00Z') } });
     const withdraw = (amount, idempotencyKey = randomUUID()) => api('POST', '/crypto/withdraw', { token: alice.token, body: { idempotencyKey, token: 'USDT', chain: 'tron', address: 'TDestination', amount, pin: PIN } });
     for (const bad of ['-1', '0', 'abc', '', '1e400', 'NaN', '0.0000001', '101']) {
-      await prisma.withdrawalRateLimit.deleteMany();
+      await resetLimits();
       const response = await withdraw(bad);
       check(`crypto amount "${bad}" is refused cleanly`, response.status === 400 || response.status === 422, response);
     }
     check('no bad amount reached the provider', oxs.withdrawCalls.length === 0, oxs.withdrawCalls.length);
 
-    await prisma.withdrawalRateLimit.deleteMany();
+    await resetLimits();
     oxs.withdrawDelayMs = 100;
     const key = randomUUID();
     const same = await Promise.all(Array.from({ length: 10 }, () => withdraw('10', key)));
@@ -847,7 +975,7 @@ async function main() {
 
     // The 2-minute rate limiter is bypassed: it would let one request through and hide a missing pending-withdrawal hold.
     const heldBefore = await pendingHeld();
-    const parallel = await withPatched(WithdrawalRateLimitService.prototype, 'canWithdraw', allowEveryWithdrawal, () => Promise.all(Array.from({ length: 20 }, () => withdraw('20'))));
+    const parallel = await withPatched(WithdrawalRateLimitService.prototype, 'claim', allowEveryWithdrawal, () => Promise.all(Array.from({ length: 20 }, () => withdraw('20'))));
     const heldAfter = await pendingHeld();
     check('with 100 available and 10 already held, 20 parallel withdrawals of 20: exactly 4 accepted, 90 held', heldBefore.equals(10) && accepted(parallel) === 4 && heldAfter.equals(90) && parallel.every((r) => r.status < 500), { heldBefore: String(heldBefore), accepted: accepted(parallel), held: String(heldAfter), statuses: parallel.map((r) => r.status) });
 
@@ -857,7 +985,7 @@ async function main() {
     await createSlowInsertTrigger(0.1);
     let simultaneous;
     try {
-      simultaneous = await withPatched(WithdrawalRateLimitService.prototype, 'canWithdraw', allowEveryWithdrawal, () =>
+      simultaneous = await withPatched(WithdrawalRateLimitService.prototype, 'claim', allowEveryWithdrawal, () =>
         withPatched(UserPinGuard.prototype, 'canActivate', async () => true, () => Promise.all(Array.from({ length: 20 }, () => withdraw('20')))));
     } finally {
       await dropSlowInsertTrigger();
@@ -866,24 +994,24 @@ async function main() {
     check('20 withdrawals meeting at the balance check: the wallet lock lets exactly 5 through, 190 held, no 500', accepted(simultaneous) === 5 && heldLocked.equals(190) && simultaneous.every((r) => r.status < 500), { accepted: accepted(simultaneous), held: String(heldLocked), statuses: simultaneous.map((r) => r.status) });
 
     await prisma.cryptoWalletAsset.updateMany({ where: { cryptoWalletId: wallet.id }, data: { balance: '1000' } });
-    await prisma.withdrawalRateLimit.deleteMany();
+    await resetLimits();
     oxs.withdrawMode = 'reject';
     const refusedKey = randomUUID();
     const refused = await withdraw('5', refusedKey);
     const refusedRow = await prisma.cryptoTransaction.findFirst({ where: { userId: alice.userId }, orderBy: { createdAt: 'desc' } });
     check('a provider refusal is shown, recorded as failed, and frees the key', refused.status === 400 && refusedRow.status === 'failed' && refusedRow.idempotencyKey === null, { refused, status: refusedRow.status });
-    await prisma.withdrawalRateLimit.deleteMany();
+    await resetLimits();
     oxs.withdrawMode = 'accept';
     const retried = await withdraw('5', refusedKey);
     check('the customer can retry with the same key after a refusal', retried.status === 201 || retried.status === 200, retried);
 
-    await prisma.withdrawalRateLimit.deleteMany();
+    await resetLimits();
     oxs.withdrawMode = 'timeout';
     const unclear = await withdraw('5');
     const unclearRow = await prisma.cryptoTransaction.findFirst({ where: { userId: alice.userId }, orderBy: { createdAt: 'desc' } });
     check('an unclear provider answer leaves the withdrawal pending, amount held', (unclear.status === 201 || unclear.status === 200) && unclearRow.status === 'pending', { unclear, status: unclearRow.status });
 
-    await prisma.withdrawalRateLimit.deleteMany();
+    await resetLimits();
     oxs.withdrawMode = 'config-fails';
     const notSent = await withdraw('5');
     const notSentRow = await prisma.cryptoTransaction.findFirst({ where: { userId: alice.userId }, orderBy: { createdAt: 'desc' } });
@@ -895,11 +1023,11 @@ async function main() {
     check('alice signs in on a second device', secondDevice.status === 200 && (await prisma.userDevice.count({ where: { userId: alice.userId } })) === 2, secondDevice);
     const rowsBefore = await prisma.cryptoTransaction.count({ where: { userId: alice.userId } });
     const callsBefore = oxs.withdrawCalls.length;
-    await prisma.withdrawalRateLimit.deleteMany();
+    await resetLimits();
     const newDeviceCrypto = await api('POST', '/crypto/withdraw', { token: secondDevice.token, userAgent: 'TencoinX/2.1 (Android 15; Pixel 9) e2e-second-device', body: { idempotencyKey: randomUUID(), token: 'USDT', chain: 'tron', address: 'TDestination', amount: '5', pin: PIN } });
     const newDeviceSend = await api('POST', '/pay/send', { token: secondDevice.token, userAgent: 'TencoinX/2.1 (Android 15; Pixel 9) e2e-second-device', body: { receiverId: bob.userId, amount: '10', pin: PIN } });
     check('the new device is refused a crypto withdrawal and a send (403), nothing recorded or sent', newDeviceCrypto.status === 403 && newDeviceSend.status === 403 && (await prisma.cryptoTransaction.count({ where: { userId: alice.userId } })) === rowsBefore && oxs.withdrawCalls.length === callsBefore, { newDeviceCrypto, newDeviceSend });
-    await prisma.withdrawalRateLimit.deleteMany();
+    await resetLimits();
     const firstDevice = await withdraw('5');
     check('the first device can still withdraw', firstDevice.status === 201 || firstDevice.status === 200, firstDevice);
   });
@@ -941,7 +1069,8 @@ async function main() {
     const sequentialReplay = await openxswitchWebhook(event());
     const depositReference = deposits[0]?.reference;
     const auditRows = await prisma.userAuditLog.count({ where: { userId: alice.userId, action: 'CRYPTO_DEPOSIT_RECEIVED', meta: { path: ['reference'], equals: depositReference } } });
-    const notices = cryptoDepositNotices.filter((n) => n.reference === depositReference).length;
+    const depositRow = await prisma.cryptoTransaction.findFirst({ where: { reference: depositReference }, select: { id: true } });
+    const notices = notifyEvents.filter((n) => n.kind === 'crypto.deposit.credited' && n.cryptoTransactionId === depositRow?.id).length;
     check('a success replayed 3 times writes one audit row and sends one notification', sequentialReplay.status === 200 && sequentialReplay.body.message === 'Webhook already processed' && auditRows === 1 && notices === 1, { sequentialReplay: sequentialReplay.body, auditRows, notices });
     const asset = await prisma.cryptoWalletAsset.findFirst({ where: { cryptoWalletId: wallet.id } });
     check('the balance is the success event\'s snapshot; the late pending did not restore an older one', asset.balance.equals('1025.5'), String(asset.balance));
@@ -1084,6 +1213,510 @@ async function main() {
     check('crypto history with an unknown type is a 400, not a 500', badType.status === 400, badType);
   });
 
+  await section('Notifications: queued after commit, in-app row and FCM push (D-005)', async () => {
+    const deviceOf = async (userId) => prisma.userDevice.findFirst({ where: { userId, sessions: { some: { status: 'ACTIVE' } } }, orderBy: { createdAt: 'asc' } });
+    const aliceDevice = await deviceOf(alice.userId);
+    const tokenA = 'e2e-fcm-token-a';
+
+    const posted = await api('POST', '/profile/push-notification-token', { token: alice.token, body: { token: tokenA } });
+    const afterPost = await prisma.userDevice.findUnique({ where: { id: aliceDevice.id } });
+    const aliceProfile = await prisma.userProfile.findUnique({ where: { userId: alice.userId } });
+    check('POST push-notification-token stores the token on the caller\'s session device (and the profile copy)', posted.status === 200 && afterPost.pushToken === tokenA && afterPost.pushTokenUpdatedAt && aliceProfile.pushNotificationToken === tokenA, { posted, device: afterPost.pushToken });
+    const bobPut = await api('PUT', '/profile/push-notification-token', { token: bob.token, body: { token: tokenA } });
+    const aliceLost = await prisma.userDevice.findUnique({ where: { id: aliceDevice.id } });
+    const bobDevice = await deviceOf(bob.userId);
+    const aliceProfileLost = await prisma.userProfile.findUnique({ where: { userId: alice.userId } });
+    check('PUT still works, and a token registered by another account moves off the old device', bobPut.status === 200 && bobDevice.pushToken === tokenA && aliceLost.pushToken === null && aliceProfileLost.pushNotificationToken === null, { bobPut, alice: aliceLost.pushToken, bob: bobDevice.pushToken });
+    await api('POST', '/profile/push-notification-token', { token: alice.token, body: { token: tokenA } });
+    const empty = await api('POST', '/profile/push-notification-token', { token: alice.token, body: { token: '' } });
+    check('an empty token is refused', empty.status === 400 || empty.status === 422, empty);
+    check('one startup warning says push is disabled without Firebase credentials', capturedLogs.filter((l) => l.includes('Push notifications are disabled')).length === 1);
+
+    await prisma.userProfile.update({ where: { userId: alice.userId }, data: { pushNotificationEnable: true, transactionNotificationEnable: true } });
+
+    // A send whose ledger write fails rolls back, and nothing is announced.
+    const eventsBefore = notifyEvents.length;
+    const queue = app.get(getQueueToken('notification-queue'), { strict: false });
+    const countsBefore = await queue.getJobCounts();
+    await createFailingLedgerTrigger();
+    let rolledBack;
+    try {
+      rolledBack = await api('POST', '/pay/send', { token: alice.token, body: { receiverId: bob.userId, amount: '10', pin: PIN, note: 'e2e-rolled-back' } });
+    } finally {
+      await dropFailingLedgerTrigger();
+    }
+    await sleep(300);
+    const countsAfter = await queue.getJobCounts();
+    const rolledRows = await prisma.fiatTransaction.count({ where: { description: 'e2e-rolled-back' } });
+    check('a rolled-back send writes nothing and enqueues no notification', rolledBack.status >= 400 && rolledRows === 0 && notifyEvents.length === eventsBefore && countsAfter.waiting + countsAfter.active + countsAfter.completed + countsAfter.failed === countsBefore.waiting + countsBefore.active + countsBefore.completed + countsBefore.failed, { status: rolledBack.status, rolledRows, events: notifyEvents.length - eventsBefore });
+
+    // m8: the same, but the send's transaction fails only at COMMIT, after every statement in it ran. An announcement made
+    // from inside the transaction would already be out; one made after the commit never happens.
+    const eventsBeforeCommit = notifyEvents.length;
+    const countsBeforeCommit = await queue.getJobCounts();
+    await createFailingCommitTrigger();
+    let commitFailed;
+    try {
+      commitFailed = await api('POST', '/pay/send', { token: alice.token, body: { receiverId: bob.userId, amount: '10', pin: PIN, note: 'e2e-commit-fails' } });
+    } finally {
+      await dropFailingCommitTrigger();
+    }
+    await sleep(300);
+    const countsAfterCommit = await queue.getJobCounts();
+    const jobsOf = (c) => c.waiting + c.active + c.completed + c.failed + c.delayed;
+    const commitRows = await prisma.fiatTransaction.count({ where: { description: 'e2e-commit-fails' } });
+    check('a send whose COMMIT fails announces nothing: no event, no job (nothing is emitted inside the transaction)', commitFailed.status >= 400 && commitRows === 0 && notifyEvents.length === eventsBeforeCommit && jobsOf(countsAfterCommit) === jobsOf(countsBeforeCommit), { status: commitFailed.status, commitRows, events: notifyEvents.slice(eventsBeforeCommit) });
+
+    // A deposit: one in-app row with the same text as before, one push to the registered device.
+    const sentBefore = fcm.sent.length;
+    const dep = await deposit(alice.email, 1_234);
+    const depTx = await prisma.fiatTransaction.findUnique({ where: { reference: dep.reference } });
+    const dedupeKey = `deposit.credited:${depTx.id}`;
+    const inApp = await waitFor(() => prisma.notification.findUnique({ where: { dedupeKey } }));
+    await notificationQueueIdle();
+    const pushes = fcm.sent.slice(sentBefore).filter((m) => m.token === tokenA);
+    check('a deposit writes one in-app row with the existing title and body', inApp && inApp.userId === alice.userId && inApp.type === 'DEPOSIT_BANK_TRANSFER' && inApp.title === 'Deposit received' && /^Your bank deposit of 1,?234(\.00)? NGN has been credited\.$/.test(inApp.body), inApp && { type: inApp.type, title: inApp.title, body: inApp.body });
+    check('and one FCM push to the device, with no balance or name in it', pushes.length === 1 && pushes[0].notification.title === 'Deposit received' && !/balance|alice/i.test(JSON.stringify(pushes[0])) && Object.keys(pushes[0].data).sort().join() === 'event,reference', pushes);
+    const depEvent = notifyEvents.find((e) => e.fiatTransactionId === depTx.id);
+    check('the event (and so the job payload) holds ids only', depEvent && Object.keys(depEvent).sort().join() === 'fiatTransactionId,kind,userId', depEvent);
+    const replayed = await flutterwaveWebhook({ event: 'charge.completed', data: { id: dep.id } });
+    await notificationQueueIdle();
+    check('a replayed deposit webhook adds no second notification', replayed.status === 200 && (await prisma.notification.count({ where: { userId: alice.userId, title: 'Deposit received', body: inApp.body } })) === 1);
+
+    // Sends notify both sides.
+    const send = await api('POST', '/pay/send', { token: alice.token, body: { receiverId: bob.userId, amount: '25', pin: PIN } });
+    await notificationQueueIdle();
+    const sentNote = await prisma.notification.findFirst({ where: { userId: alice.userId, title: 'Transfer sent' }, orderBy: { createdAt: 'desc' } });
+    const receivedNote = await prisma.notification.findFirst({ where: { userId: bob.userId, title: 'Money received' }, orderBy: { createdAt: 'desc' } });
+    check('a send gives the sender and the recipient one in-app row each', send.status === 201 && sentNote?.body === 'You sent 25.00 NGN to @bob_e2e.' && receivedNote?.body === 'You received 25.00 NGN from @alice_e2e.', { send: send.status, sentNote: sentNote?.body, receivedNote: receivedNote?.body });
+
+    // FCM down: the job retries with backoff; the in-app row is written once.
+    fcm.failAll = true;
+    const flaky = await deposit(alice.email, 111);
+    const flakyTx = await prisma.fiatTransaction.findUnique({ where: { reference: flaky.reference } });
+    const flakyKey = `deposit.credited:${flakyTx.id}`;
+    const retrying = await waitFor(async () => (await queue.getJob(flakyKey))?.attemptsMade >= 1);
+    const job = await queue.getJob(flakyKey);
+    check('the queued job carries ids only', job && Object.keys(job.data).sort().join() === 'fiatTransactionId,kind,userId', job?.data);
+    fcm.failAll = false;
+    await notificationQueueIdle(15_000);
+    const flakyPushes = fcm.sent.filter((m) => m.token === tokenA && m.data.reference === flaky.reference).length;
+    check('an FCM outage is retried: one push in the end, one in-app row', retrying && flakyPushes === 1 && (await prisma.notification.count({ where: { dedupeKey: flakyKey } })) === 1, { retrying, flakyPushes });
+
+    // A token FCM no longer knows is cleared from the device (and the profile copy).
+    fcm.deadTokens.add(tokenA);
+    await deposit(alice.email, 222);
+    const cleared = await waitFor(async () => (await prisma.userDevice.findUnique({ where: { id: aliceDevice.id } })).pushToken === null);
+    await notificationQueueIdle();
+    const profileCleared = (await prisma.userProfile.findUnique({ where: { userId: alice.userId } })).pushNotificationToken === null;
+    check('an invalid FCM token is cleared from the device and the profile', cleared && profileCleared, { cleared, profileCleared });
+
+    // The customer's transaction-notification switch still applies.
+    await prisma.userProfile.update({ where: { userId: alice.userId }, data: { transactionNotificationEnable: false } });
+    const muted = await deposit(alice.email, 333);
+    const mutedTx = await prisma.fiatTransaction.findUnique({ where: { reference: muted.reference } });
+    await sleep(200);
+    await notificationQueueIdle();
+    check('with transaction notifications off, no row and no push', (await prisma.notification.count({ where: { dedupeKey: `deposit.credited:${mutedTx.id}` } })) === 0 && !fcm.sent.some((m) => m.data.reference === muted.reference));
+    await prisma.userProfile.update({ where: { userId: alice.userId }, data: { transactionNotificationEnable: true } });
+
+    // m11: push goes only to devices with a live session. Bob signs in on a second phone, registers it, then signs out there.
+    const tokenLive = 'e2e-fcm-token-bob-live';
+    const tokenSignedOut = 'e2e-fcm-token-bob-signed-out';
+    await api('POST', '/profile/push-notification-token', { token: bob.token, body: { token: tokenLive } });
+    const secondPhone = await signIn(bob.email, 'TencoinX/2.1 (Android 15; Pixel 9) e2e-bob-second-phone');
+    const registered = await api('POST', '/profile/push-notification-token', { token: secondPhone.token, userAgent: 'TencoinX/2.1 (Android 15; Pixel 9) e2e-bob-second-phone', body: { token: tokenSignedOut } });
+    const signedOut = await api('POST', '/user/logout', { token: secondPhone.token, userAgent: 'TencoinX/2.1 (Android 15; Pixel 9) e2e-bob-second-phone' });
+    const signedOutDevice = await prisma.userDevice.findFirst({ where: { userId: bob.userId, pushToken: tokenSignedOut } });
+    await prisma.userProfile.update({ where: { userId: bob.userId }, data: { pushNotificationEnable: true, transactionNotificationEnable: true } });
+    const sentBeforeBob = fcm.sent.length;
+    const toBob = await api('POST', '/pay/send', { token: alice.token, body: { receiverId: bob.userId, amount: '5', pin: PIN } });
+    await notificationQueueIdle();
+    const bobPushes = fcm.sent.slice(sentBeforeBob).filter((m) => m.data.event === 'receive.completed');
+    check('push reaches the signed-in phone and never the signed-out one (devices need a live session)', registered.status === 200 && signedOut.status < 300 && signedOutDevice && toBob.status === 201 && bobPushes.some((m) => m.token === tokenLive) && !bobPushes.some((m) => m.token === tokenSignedOut), { registered: registered.status, signedOut: signedOut.status, device: Boolean(signedOutDevice), tokens: bobPushes.map((m) => m.token) });
+  });
+
+  await section('Reconciliation of stuck withdrawals (B35)', async () => {
+    const reconciler = app.get(WithdrawalReconcilerService, { strict: false });
+    const frank = await signUpAndIn('frank_e2e', 'ng_ngn');
+    await deposit(frank.email, 100_000);
+    const frankPayout = await addPayoutAccount(frank.userId);
+    const entries = (row) => prisma.fiatBalanceHistory.count({ where: { transactionId: row.id } });
+    // Ages a row and makes it due now (nextReconcileAt defaults to the creation time).
+    const age = (row, ms) => prisma.fiatTransaction.update({ where: { id: row.id }, data: { createdAt: new Date(Date.now() - ms), nextReconcileAt: new Date(Date.now() - ms) } });
+    const due = (row) => prisma.fiatTransaction.update({ where: { id: row.id }, data: { nextReconcileAt: new Date(Date.now() - 1000) } });
+    const MIN = 60_000;
+    const HOUR = 60 * MIN;
+    const stuck = async (amount) => {
+      await resetLimits();
+      flw.payoutMode = 'timeout';
+      const response = await api('POST', '/pay/withdraw', { token: frank.token, body: { amount: String(amount), payoutAccountId: frankPayout.id, pin: PIN } });
+      flw.payoutMode = 'accept';
+      const row = await prisma.fiatTransaction.findFirst({ where: { userId: frank.userId, type: 'WITHDRAW' }, orderBy: { createdAt: 'desc' } });
+      if (response.status !== 201 || row.status !== 'PROCESSING' || row.providerTransactionId) throw new Error(`could not make a stuck withdrawal: ${util.inspect(response.body)}`);
+      return row;
+    };
+
+    const paid = await stuck(1000);
+    const refused = await stuck(2000);
+    await age(paid, 20 * MIN);
+    await age(refused, 20 * MIN);
+    flw.transfers.set('91001', { id: 91001, reference: `${paid.reference}_PMCKDU_1`, amount: 1000, currency: 'NGN', status: 'SUCCESSFUL', complete_message: 'Approved', requires_approval: 0, is_approved: 1 });
+    flw.transfers.set('91002', { id: 91002, reference: refused.reference, amount: 2000, currency: 'NGN', status: 'FAILED', complete_message: 'DISBURSE FAILED: Account not found', requires_approval: 0, is_approved: 1 });
+    const balanceBefore = await balanceOf(frank.userId);
+    const first = await reconciler.runOnce();
+    const paidAfter = await prisma.fiatTransaction.findUnique({ where: { id: paid.id } });
+    const refusedAfter = await prisma.fiatTransaction.findUnique({ where: { id: refused.id } });
+    check('a stuck PROCESSING withdrawal the provider paid is completed (by reference, sandbox suffix allowed)', first.ran && paidAfter.status === 'COMPLETED' && paidAfter.providerTransactionId === '91001' && (await entries(paid)) === 1, { first, status: paidAfter.status });
+    check('a stuck PROCESSING withdrawal the provider failed is FAILED and refunded once', refusedAfter.status === 'FAILED' && (await entries(refused)) === 2 && (await balanceOf(frank.userId)).equals(balanceBefore.plus(2030)), { status: refusedAfter.status, entries: await entries(refused) });
+    await notificationQueueIdle();
+    check('the customer is told: completed and failed events after the commit', notifyEvents.some((e) => e.kind === 'withdraw.completed' && e.fiatTransactionId === paid.id) && notifyEvents.some((e) => e.kind === 'withdraw.failed' && e.fiatTransactionId === refused.id) && (await prisma.notification.count({ where: { dedupeKey: { in: [`withdraw.completed:${paid.id}`, `withdraw.failed:${refused.id}`] } } })) === 2);
+    check('reconcile logs carry the withdrawal id and the action', capturedLogs.some((l) => l.includes(`withdrawal=${refused.id} action=refunded`)));
+
+    const again = await reconciler.runOnce();
+    check('a second run changes nothing (no second refund)', (await entries(refused)) === 2 && (await entries(paid)) === 1, again);
+
+    // Unclear answers: the row is left exactly as it was, however old.
+    const unclear = await stuck(1500);
+    await age(unclear, 30 * HOUR);
+    flw.listMode = 'error';
+    await reconciler.runOnce();
+    const afterError = await prisma.fiatTransaction.findUnique({ where: { id: unclear.id } });
+    flw.listMode = 'ignore-filter';
+    await due(unclear);
+    await reconciler.runOnce();
+    const afterIgnored = await prisma.fiatTransaction.findUnique({ where: { id: unclear.id } });
+    flw.listMode = 'normal';
+    check('a lookup error leaves the row alone', afterError.status === 'PROCESSING' && afterError.confirmedAt === null && (await entries(unclear)) === 1, afterError.status);
+    check('a list that ignores the reference filter is unclear, not "never received"', afterIgnored.status === 'PROCESSING' && (await entries(unclear)) === 1, afterIgnored.status);
+
+    // Not found: only refunded once it is old enough to be sure Flutterwave never received it.
+    const young = unclear;
+    await age(young, 2 * HOUR);
+    await reconciler.runOnce();
+    const youngAfter = await prisma.fiatTransaction.findUnique({ where: { id: young.id } });
+    check('"no such transfer" for a 2-hour-old withdrawal leaves it PROCESSING', youngAfter.status === 'PROCESSING' && (await entries(young)) === 1, youngAfter.status);
+
+    // A definite refusal, then a database error while refunding it: the request fails, the money stays held.
+    flw.payoutMode = 'reject';
+    flw.onReject = createFailingLedgerTrigger;
+    await resetLimits();
+    let refusedThenBroken;
+    try {
+      refusedThenBroken = await api('POST', '/pay/withdraw', { token: frank.token, body: { amount: '3000', payoutAccountId: frankPayout.id, pin: PIN } });
+    } finally {
+      flw.onReject = null;
+      flw.payoutMode = 'accept';
+      await dropFailingLedgerTrigger();
+    }
+    const brokenRow = await prisma.fiatTransaction.findFirst({ where: { userId: frank.userId, type: 'WITHDRAW' }, orderBy: { createdAt: 'desc' } });
+    check('a refusal followed by a DB error leaves the withdrawal PROCESSING with the money held', refusedThenBroken.status >= 500 && brokenRow.status === 'PROCESSING' && (await entries(brokenRow)) === 1, { status: refusedThenBroken.status, row: brokenRow.status });
+    await age(brokenRow, 25 * HOUR);
+    await age(young, 10 * MIN); // out of the way: not stale
+    // RECONCILE_REFUND_ON_NOT_FOUND is off by default: "no record" goes to a person, and the row leaves the scan.
+    delete process.env.RECONCILE_REFUND_ON_NOT_FOUND;
+    await reconciler.runOnce();
+    const flaggedOff = await prisma.fiatTransaction.findUnique({ where: { id: brokenRow.id } });
+    check('refund-on-none OFF (the default): a day-old bank payout with no record is flagged for a person, not refunded', flaggedOff.status === 'PROCESSING' && flaggedOff.needsReview === true && flaggedOff.reviewReason === 'no-record-refund-disabled' && (await entries(brokenRow)) === 1, { status: flaggedOff.status, needsReview: flaggedOff.needsReview, reason: flaggedOff.reviewReason });
+    // A person (or the flag) clears it; with the flag ON the same row is refunded.
+    await prisma.fiatTransaction.update({ where: { id: brokenRow.id }, data: { needsReview: false, reviewReason: null } });
+    process.env.RECONCILE_REFUND_ON_NOT_FOUND = 'true';
+    const beforeRefund = await balanceOf(frank.userId);
+    // Two overlapping unlocked runs (and two locked ones) still refund once.
+    const [runA, runB] = await Promise.all([reconciler.runOnce(), reconciler.runOnce()]);
+    const [unlockedA, unlockedB] = await Promise.all([reconciler.reconcileAll(new Date()), reconciler.reconcileAll(new Date())]);
+    const brokenAfter = await prisma.fiatTransaction.findUnique({ where: { id: brokenRow.id } });
+    check('the run lock lets one of two overlapping runs through', [runA, runB].filter((r) => r.ran).length === 1, [runA, runB]);
+    delete process.env.RECONCILE_REFUND_ON_NOT_FOUND;
+    check('refund-on-none ON: after 24h with no transfer on record, the refused withdrawal is refunded exactly once, even by overlapping runs', brokenAfter.status === 'FAILED' && (await entries(brokenRow)) === 2 && (await balanceOf(frank.userId)).equals(beforeRefund.plus(3045)), { status: brokenAfter.status, entries: await entries(brokenRow), unlockedA, unlockedB });
+    const ledger = await ledgerViolations();
+    check('ledger chains are intact after reconciliation', ledger.problems.length === 0, ledger.problems.slice(0, 5));
+
+    // Crypto: a pending OpenXSwitch withdrawal whose answer was lost.
+    await prisma.cryptoWalletAsset.updateMany({ where: { cryptoWalletId: wallet.id }, data: { balance: '1000', balanceAsOf: new Date('2026-01-01T00:00:00Z') } });
+    const cryptoStuck = async () => {
+      await resetLimits();
+      oxs.withdrawMode = 'timeout';
+      const response = await api('POST', '/crypto/withdraw', { token: alice.token, body: { idempotencyKey: randomUUID(), token: 'USDT', chain: 'tron', address: 'TDestination', amount: '5', pin: PIN } });
+      oxs.withdrawMode = 'accept';
+      const row = await prisma.cryptoTransaction.findFirst({ where: { userId: alice.userId, type: 'WITHDRAW' }, orderBy: { createdAt: 'desc' } });
+      if (response.status >= 300 || row.status !== 'pending') throw new Error(`could not make a stuck crypto withdrawal: ${util.inspect(response.body)}`);
+      return row;
+    };
+    const sentRow = await cryptoStuck();
+    check('the withdrawal request carries our reference as refId', oxs.withdrawCalls.at(-1)?.refId === sentRow.reference, oxs.withdrawCalls.at(-1));
+    const lostRow = await cryptoStuck();
+    await prisma.cryptoTransaction.update({ where: { id: sentRow.id }, data: { createdAt: new Date(Date.now() - 20 * MIN) } });
+    await prisma.cryptoTransaction.update({ where: { id: lostRow.id }, data: { createdAt: new Date(Date.now() - 25 * HOUR) } });
+    const balanceTime = new Date().toISOString();
+    oxs.ledger.push({ id: 'oxs-tx-reconciled', refId: sentRow.reference, idempotencyKey: sentRow.id, walletId: 'oxs-wallet-alice', txType: 'outgoing', status: 'success', tokenSymbol: 'USDT', tokenName: 'Tether', isNative: false, decimals: 6, blockchain: 'tron', amount: { formatted: '5', raw: '5000000' }, totalAmount: { formatted: '5', raw: '5000000' }, totalFee: { formatted: '1', raw: '1000000' }, txHash: '0xreconciled', confirmation: '20', confirmed: true, confirmedAt: balanceTime });
+    oxs.balances.push({ walletId: 'oxs-wallet-alice', token: { symbol: 'USDT', blockchain: 'tron', decimals: 6 }, amount: { formatted: '995', raw: '995000000' }, environment: 'test', createdAt: balanceTime, updatedAt: balanceTime });
+    oxs.listMode = 'normal';
+    await reconciler.runOnce();
+    const sentAfter = await prisma.cryptoTransaction.findUnique({ where: { id: sentRow.id } });
+    const lostAfter = await prisma.cryptoTransaction.findUnique({ where: { id: lostRow.id } });
+    const asset = await prisma.cryptoWalletAsset.findFirst({ where: { cryptoWalletId: wallet.id, tokenSymbol: 'USDT' } });
+    check('a pending crypto withdrawal OpenXSwitch completed is reconciled: success, its id and hash, the fresh balance', sentAfter.status === 'success' && sentAfter.providerTransactionId === 'oxs-tx-reconciled' && sentAfter.hash === '0xreconciled' && asset.balance.equals(995), { status: sentAfter.status, provider: sentAfter.providerTransactionId, balance: String(asset.balance) });
+    check('a day-old pending crypto withdrawal OpenXSwitch never received is failed, its key released', lostAfter.status === 'failed' && lostAfter.idempotencyKey === null, { status: lostAfter.status });
+    check('the customer hears about both', notifyEvents.some((e) => e.kind === 'crypto.withdraw.completed' && e.cryptoTransactionId === sentRow.id) && notifyEvents.some((e) => e.kind === 'crypto.withdraw.failed' && e.cryptoTransactionId === lostRow.id));
+  });
+
+  await section('Reconciliation safety: review flags, account fingerprint, backoff, slot release (B35 review)', async () => {
+    const reconciler = app.get(WithdrawalReconcilerService, { strict: false });
+    const henry = await signUpAndIn('henry_e2e', 'ng_ngn');
+    await deposit(henry.email, 200_000);
+    const henryPayout = await addPayoutAccount(henry.userId);
+    const entries = (row) => prisma.fiatBalanceHistory.count({ where: { transactionId: row.id } });
+    const reload = (row) => prisma.fiatTransaction.findUnique({ where: { id: row.id } });
+    const age = (row, ms) => prisma.fiatTransaction.update({ where: { id: row.id }, data: { createdAt: new Date(Date.now() - ms), nextReconcileAt: new Date(Date.now() - ms) } });
+    const MIN = 60_000;
+    const HOUR = 60 * MIN;
+    const stuck = async (amount) => {
+      await resetLimits();
+      flw.payoutMode = 'timeout';
+      const response = await api('POST', '/pay/withdraw', { token: henry.token, body: { amount: String(amount), payoutAccountId: henryPayout.id, pin: PIN } });
+      flw.payoutMode = 'accept';
+      const row = await prisma.fiatTransaction.findFirst({ where: { userId: henry.userId, type: 'WITHDRAW' }, orderBy: { createdAt: 'desc' } });
+      if (response.status !== 201 || row.status !== 'PROCESSING' || row.providerTransactionId) throw new Error(`could not make a stuck withdrawal: ${util.inspect(response.body)}`);
+      return row;
+    };
+    const transfer = (id, reference, amount, status) => flw.transfers.set(String(id), { id, reference, amount, currency: 'NGN', status, complete_message: status, requires_approval: 0, is_approved: 1 });
+
+    // m12: a withdrawal the handler refuses gives its 2-minute slot back.
+    await resetLimits();
+    const refusedByHandler = await api('POST', '/pay/withdraw', { token: henry.token, body: { amount: '1000', payoutAccountId: randomUUID(), pin: PIN } });
+    flw.payoutMode = 'accept';
+    const nextWithdrawal = await api('POST', '/pay/withdraw', { token: henry.token, body: { amount: '1000', payoutAccountId: henryPayout.id, pin: PIN } });
+    check('a withdrawal the handler refuses gives its 2-minute slot back: the next one is accepted, not 429', refusedByHandler.status >= 400 && refusedByHandler.status < 500 && refusedByHandler.status !== 429 && nextWithdrawal.status === 201, { refused: refusedByHandler.status, next: nextWithdrawal.status });
+
+    // Every payout row records the Flutterwave account it was sent with.
+    const onRow = await stuck(1200);
+    check('a payout records the Flutterwave key mode and account fingerprint it was sent with', /^test:[0-9a-f]{16}$/.test(onRow.providerAccount ?? ''), onRow.providerAccount);
+
+    // Refund-on-none ON: refunded once; the lookup sends an explicit window.
+    process.env.RECONCILE_REFUND_ON_NOT_FOUND = 'true';
+    await age(onRow, 25 * HOUR);
+    const balanceBeforeOn = await balanceOf(henry.userId);
+    flw.listCalls.length = 0;
+    await reconciler.runOnce();
+    const onAfter = await reload(onRow);
+    check('refund-on-none ON: a day-old bank payout Flutterwave has no record of is refunded once', onAfter.status === 'FAILED' && (await entries(onRow)) === 2 && (await balanceOf(henry.userId)).equals(balanceBeforeOn.plus(onRow.totalAmount)), { status: onAfter.status });
+    const call = flw.listCalls.find((c) => c.reference === onRow.reference);
+    const dayOf = (d) => d.toISOString().slice(0, 10);
+    check('the reference lookup always sends an explicit from/to window, a day either side', call && call.from === dayOf(new Date(onAfter.createdAt.getTime() - 24 * HOUR)) && call.to === dayOf(new Date(Date.now() + 24 * HOUR)), call);
+
+    // Fingerprint mismatch: today's keys point somewhere else, so "none" is not final.
+    const moved = await stuck(1300);
+    await prisma.fiatTransaction.update({ where: { id: moved.id }, data: { providerAccount: 'live:00000000deadbeef' } });
+    await age(moved, 25 * HOUR);
+    await reconciler.runOnce();
+    const movedAfter = await reload(moved);
+    check('refund-on-none ON but the payout was sent with other keys: flagged provider-account-changed, not refunded', movedAfter.status === 'PROCESSING' && movedAfter.needsReview && movedAfter.reviewReason === 'provider-account-changed' && (await entries(moved)) === 1, { status: movedAfter.status, reason: movedAfter.reviewReason });
+
+    // m1: mobile money "no record" is never taken as final, even with the flag on.
+    const momo = await stuck(1400);
+    await prisma.fiatTransaction.update({ where: { id: momo.id }, data: { method: 'MOBILE_MONEY' } });
+    await age(momo, 25 * HOUR);
+    await reconciler.runOnce();
+    const momoAfter = await reload(momo);
+    check('mobile money with no record (flag ON) is flagged for a person, never refunded', momoAfter.status === 'PROCESSING' && momoAfter.needsReview && momoAfter.reviewReason === 'no-record-not-a-bank-transfer' && (await entries(momo)) === 1, { status: momoAfter.status, reason: momoAfter.reviewReason });
+    check('a flagged row is logged once and then left out of the scan', capturedLogs.filter((l) => l.includes(`withdrawal=${momo.id} action=needs-review`)).length === 1 && (await reconciler.runOnce(), capturedLogs.filter((l) => l.includes(`withdrawal=${momo.id} action=`)).length === 1));
+    delete process.env.RECONCILE_REFUND_ON_NOT_FOUND;
+
+    // m9: on the transfer-id path the transfer's reference must be ours, by the same rule as everywhere else.
+    const foreign = await stuck(1500);
+    await prisma.fiatTransaction.update({ where: { id: foreign.id }, data: { providerTransactionId: '92001' } });
+    transfer(92001, 'WDR-SOMEONE-ELSE-0001', 1500, 'FAILED');
+    const loose = await stuck(1600);
+    await prisma.fiatTransaction.update({ where: { id: loose.id }, data: { providerTransactionId: '92002' } });
+    transfer(92002, `${loose.reference}_PMCKDU_x1`, 1600, 'FAILED');
+    await age(foreign, 20 * MIN);
+    await age(loose, 20 * MIN);
+    await reconciler.runOnce();
+    const foreignAfter = await reload(foreign);
+    const looseAfter = await reload(loose);
+    check('a transfer id naming another reference never settles the row: flagged for a person', foreignAfter.status === 'PROCESSING' && (await entries(foreign)) === 1 && foreignAfter.reviewReason === 'transfer-id-points-at-another-reference', { status: foreignAfter.status, reason: foreignAfter.reviewReason });
+    check('a sandbox suffix without digits (<ref>_PMCKDU_x1) is not ours on the transfer-id path either', looseAfter.status === 'PROCESSING' && (await entries(loose)) === 1 && looseAfter.needsReview, { status: looseAfter.status, reason: looseAfter.reviewReason });
+
+    // Backoff: an inconclusive row is not looked at again before nextReconcileAt.
+    const slow = await stuck(1700);
+    await age(slow, 20 * MIN);
+    flw.listMode = 'error';
+    const lookups = () => flw.listCalls.filter((c) => c.reference === slow.reference).length;
+    await reconciler.runOnce();
+    flw.listMode = 'normal';
+    const slowAfter = await reload(slow);
+    const looksAfterFirst = lookups();
+    await reconciler.runOnce();
+    const slowAgain = await reload(slow);
+    check('an unclear row backs off: attempts=1 and nextReconcileAt about 5 minutes out', slowAfter.reconcileAttempts === 1 && slowAfter.nextReconcileAt.getTime() > Date.now() + 4 * MIN && slowAfter.nextReconcileAt.getTime() <= Date.now() + 5 * MIN, { attempts: slowAfter.reconcileAttempts, next: slowAfter.nextReconcileAt });
+    check('and a run before nextReconcileAt does not look at it again', looksAfterFirst === 1 && lookups() === 1 && slowAgain.reconcileAttempts === 1, { looksAfterFirst, looks: lookups(), attempts: slowAgain.reconcileAttempts });
+    await prisma.fiatTransaction.update({ where: { id: slow.id }, data: { nextReconcileAt: new Date(Date.now() - 1000) } });
+    await reconciler.runOnce();
+    const slowYoung = await reload(slow);
+    check('once due it is looked at again; a young "no record" is next due by its 24h mark at the latest', lookups() === 2 && slowYoung.reconcileAttempts === 2 && slowYoung.nextReconcileAt.getTime() <= slowYoung.createdAt.getTime() + 24 * HOUR, { looks: lookups(), attempts: slowYoung.reconcileAttempts });
+    const schedule = Array.from({ length: 10 }, (_, i) => reconcileBackoffMs(i + 1, 5 * MIN, 6 * HOUR) / MIN);
+    check('backoff doubles from 5 minutes and is capped at 6 hours, even for absurd attempt counts', schedule.join() === '5,10,20,40,80,160,320,360,360,360' && reconcileBackoffMs(1e9, 5 * MIN, 6 * HOUR) === 6 * HOUR, schedule);
+    await age(slow, 5 * MIN); // out of the way for later runs
+
+    // Crypto: "none" only counts after 24h, and a list holding only someone else's transaction is never "none".
+    await prisma.cryptoWalletAsset.updateMany({ where: { cryptoWalletId: wallet.id }, data: { balance: '1000', balanceAsOf: new Date('2026-01-01T00:00:00Z') } });
+    const cryptoStuck = async () => {
+      await resetLimits();
+      oxs.withdrawMode = 'timeout';
+      const response = await api('POST', '/crypto/withdraw', { token: alice.token, body: { idempotencyKey: randomUUID(), token: 'USDT', chain: 'tron', address: 'TDestination', amount: '5', pin: PIN } });
+      oxs.withdrawMode = 'accept';
+      const row = await prisma.cryptoTransaction.findFirst({ where: { userId: alice.userId, type: 'WITHDRAW' }, orderBy: { createdAt: 'desc' } });
+      if (response.status >= 300 || row.status !== 'pending') throw new Error(`could not make a stuck crypto withdrawal: ${util.inspect(response.body)}`);
+      return row;
+    };
+    const ageCrypto = (row, ms) => prisma.cryptoTransaction.update({ where: { id: row.id }, data: { createdAt: new Date(Date.now() - ms), nextReconcileAt: new Date(Date.now() - ms) } });
+    const youngCrypto = await cryptoStuck();
+    const notOurs = await cryptoStuck();
+    await ageCrypto(youngCrypto, 2 * HOUR);
+    await ageCrypto(notOurs, 25 * HOUR);
+    oxs.ledger.push({ id: 'oxs-tx-foreign', refId: notOurs.reference, idempotencyKey: randomUUID(), walletId: 'oxs-wallet-alice', txType: 'outgoing', status: 'failed', tokenSymbol: 'USDT', tokenName: 'Tether', isNative: false, decimals: 6, blockchain: 'tron', amount: { formatted: '5', raw: '5000000' }, totalAmount: { formatted: '5', raw: '5000000' }, totalFee: { formatted: '1', raw: '1000000' }, txHash: null, confirmation: '0', confirmed: false, confirmedAt: null });
+    await reconciler.runOnce();
+    const youngCryptoAfter = await prisma.cryptoTransaction.findUnique({ where: { id: youngCrypto.id } });
+    const notOursAfter = await prisma.cryptoTransaction.findUnique({ where: { id: notOurs.id } });
+    check('a 2-hour-old pending crypto withdrawal OpenXSwitch has no record of stays pending (24h rule)', youngCryptoAfter.status === 'pending' && youngCryptoAfter.idempotencyKey !== null, youngCryptoAfter.status);
+    check('a day-old one whose list holds only a transaction with another idempotencyKey stays pending (not ours, not "none")', notOursAfter.status === 'pending' && notOursAfter.providerTransactionId === null && notOursAfter.idempotencyKey !== null && (await prisma.cryptoTransaction.count({ where: { providerTransactionId: 'oxs-tx-foreign' } })) === 0, { status: notOursAfter.status, provider: notOursAfter.providerTransactionId });
+    check('that list is read as unclear (only ours counts, by idempotencyKey): backed off, never taken as settled', notOursAfter.reconcileAttempts === 1 && notOursAfter.nextReconcileAt.getTime() > Date.now() && capturedLogs.some((l) => l.includes(`crypto withdrawal=${notOurs.id} action=left-unclear reason=1-listed-0-ours`)) && !capturedLogs.some((l) => l.includes(`crypto withdrawal=${notOurs.id} action=already-closed`)), { attempts: notOursAfter.reconcileAttempts, logs: capturedLogs.filter((l) => l.includes(notOurs.id)).slice(0, 3) });
+    // Out of the way for later runs.
+    await prisma.cryptoTransaction.updateMany({ where: { id: { in: [youngCrypto.id, notOurs.id] } }, data: { needsReview: true, reviewReason: 'e2e-parked' } });
+    await prisma.fiatTransaction.updateMany({ where: { userId: henry.userId, type: 'WITHDRAW', status: 'PROCESSING' }, data: { needsReview: true, reviewReason: 'e2e-parked' } });
+    const ledger = await ledgerViolations();
+    check('ledger chains are intact after the safety checks', ledger.problems.length === 0, ledger.problems.slice(0, 5));
+  });
+
+  await section('A dead queue Redis never hangs money requests or boot (MEDIUM 5)', async () => {
+    const listener = app.get(NotificationListener, { strict: false });
+    const consumer = app.get(ReconcileConsumer, { strict: false });
+    const liveQueue = listener.queue;
+    const liveReconcileQueue = consumer.queue;
+    // Bull queues on a port nothing listens on: their calls wait for a connection that never comes, as in an outage.
+    const deadQueue = new Bull('notification-queue', 'redis://127.0.0.1:1', { prefix: 'tcx-e2e:dead' });
+    const deadReconcileQueue = new Bull('reconcile-queue', 'redis://127.0.0.1:1', { prefix: 'tcx-e2e:dead' });
+    for (const q of [deadQueue, deadReconcileQueue]) q.on('error', () => undefined);
+    listener.queue = deadQueue;
+    consumer.queue = deadReconcileQueue;
+    const timed = async (run) => { const t0 = Date.now(); const result = await run(); return { result, ms: Date.now() - t0 }; };
+    try {
+      const bootStart = Date.now();
+      const booted = consumer.onApplicationBootstrap();
+      const bootMs = Date.now() - bootStart;
+      check('reconcile scheduling never blocks boot: onApplicationBootstrap returns at once, even with Redis down', booted === undefined && bootMs < 100, { bootMs });
+
+      await resetLimits();
+      flw.payoutMode = 'accept';
+      const dep = await timed(() => deposit(alice.email, 700));
+      const snd = await timed(() => api('POST', '/pay/send', { token: alice.token, body: { receiverId: bob.userId, amount: '3', pin: PIN } }));
+      const wdr = await timed(() => api('POST', '/pay/withdraw', { token: alice.token, body: { amount: '1000', payoutAccountId: payout.id, pin: PIN } }));
+      check('with the queue Redis down, a deposit webhook, a send and a withdrawal each answer within 4s', dep.result.response.status === 200 && snd.result.status === 201 && wdr.result.status === 201 && [dep, snd, wdr].every((r) => r.ms < 4_000), { deposit: [dep.result.response.status, dep.ms], send: [snd.result.status, snd.ms], withdraw: [wdr.result.status, wdr.ms] });
+      const timeouts = capturedLogs.filter((l) => l.includes('notification enqueue timed out'));
+      check('each stalled enqueue is logged with its kind and record id, and no personal data', timeouts.length >= 3 && timeouts.every((l) => /kind=[\w.]+ record=[0-9a-f-]{36}/.test(l) && !/@e2e\.tencoinx\.test/.test(l)), timeouts.slice(0, 4));
+    } finally {
+      listener.queue = liveQueue;
+      consumer.queue = liveReconcileQueue;
+      await Promise.race([Promise.all([deadQueue.close(), deadReconcileQueue.close()]).catch(() => undefined), sleep(1_000)]);
+    }
+  });
+
+  await section('Rate limits: per IP, per identity, PIN lockout (B20, B27)', async () => {
+    await resetLimits();
+    const grace = await signUpAndIn('grace_e2e', 'ng_ngn');
+    await resetLimits();
+
+    const logins = [];
+    for (let i = 0; i < 11; i += 1) logins.push((await api('POST', '/auth/signin', { body: { email: grace.email, password: 'Wrong-password-1' } })).status);
+    check('the 11th sign-in for one account from one address within 15 minutes is 429', logins.slice(0, 10).every((st) => st === 401 || st === 400) && logins[10] === 429, logins);
+    const otherAccount = await api('POST', '/auth/signin', { body: { email: alice.email, password: 'Wrong-password-1' } });
+    check('another account from the same address is not blocked by it', otherAccount.status !== 429, otherAccount.status);
+
+    const otps = [];
+    for (let i = 0; i < 6; i += 1) otps.push((await api('POST', '/auth/forgot-password', { body: { email: grace.email.toUpperCase() } })).status);
+    check('the 6th code request for one account is 429 (case does not make a new account)', otps.slice(0, 5).every((st) => st < 300) && otps[5] === 429, otps);
+
+    const pins = [];
+    for (let i = 0; i < 6; i += 1) pins.push((await api('POST', '/pay/send', { token: grace.token, body: { receiverId: bob.userId, amount: '1', pin: '0000' } })).status);
+    const rightPinLocked = await api('POST', '/pay/send', { token: grace.token, body: { receiverId: bob.userId, amount: '1', pin: PIN } });
+    check('after 5 wrong PINs the PIN is locked: 429, even with the right PIN', pins.slice(0, 5).every((st) => st === 401) && pins[5] === 429 && rightPinLocked.status === 429 && /incorrect PIN/i.test(rightPinLocked.body.message), { pins, right: rightPinLocked.status });
+    const pinSignins = [];
+    for (let i = 0; i < 11; i += 1) pinSignins.push((await api('POST', '/auth/signin/pin', { body: { userId: grace.userId, pin: '0000' } })).status);
+    check('PIN sign-in for one account is throttled (429)', pinSignins.includes(429) && pinSignins.every((st) => st < 500), pinSignins);
+
+    process.env.PIN_MAX_CONCURRENT_CHECKS = '3';
+    await resetLimits();
+    const burst = await Promise.all(Array.from({ length: 30 }, () => api('POST', '/pay/send', { token: grace.token, body: { receiverId: bob.userId, amount: '1', pin: '0000' } })));
+    process.env.PIN_MAX_CONCURRENT_CHECKS = '1000';
+    const checked = burst.filter((r) => r.status === 401).length;
+    check('30 parallel wrong PINs: at most 5 - 1 + 3 are checked, the rest 429, no 500', checked <= 7 && burst.every((r) => r.status === 401 || r.status === 429), { checked, statuses: burst.map((r) => r.status) });
+
+    await resetLimits();
+    process.env.THROTTLE_DEFAULT_PER_MINUTE = '5';
+    const health = [];
+    for (let i = 0; i < 6; i += 1) health.push((await api('GET', '/status-check')).status);
+    process.env.THROTTLE_DEFAULT_PER_MINUTE = '100000';
+    check('the global per-IP budget answers 429 past its limit', health.slice(0, 5).every((st) => st === 200) && health[5] === 429, health);
+    const throttleKeys = await redis.keys(`${E2E_REDIS_PREFIX}throttle:*`);
+    check('throttle counters live in Redis', throttleKeys.length > 0, throttleKeys.length);
+    await resetLimits();
+  });
+
+  await section('PIN sign-in lockout: separate from the money PIN, hard lock in Postgres; OTP attempts (B20)', async () => {
+    await resetLimits();
+    const ivy = await signUpAndIn('ivy_e2e', 'ng_ngn');
+    await deposit(ivy.email, 5_000);
+    await resetLimits();
+    const pinSignIn = (pin) => api('POST', '/auth/signin/pin', { body: { userId: ivy.userId, pin } });
+    const lockOf = async () => (await prisma.user.findUnique({ where: { id: ivy.userId }, select: { pinSignInLockedAt: true } })).pinSignInLockedAt;
+
+    // m6: PIN sign-in goes through its lockout.
+    const firstFive = [];
+    for (let i = 0; i < 5; i += 1) firstFive.push((await pinSignIn('0000')).status);
+    const rightPinLocked = await pinSignIn(PIN);
+    check('after 5 wrong PIN sign-ins the right PIN is refused for the window (429): sign-in goes through the lockout', firstFive.every((st) => st === 401) && rightPinLocked.status === 429, { firstFive, right: rightPinLocked.status });
+    const moneyPin = await api('POST', '/pay/send', { token: ivy.token, body: { receiverId: bob.userId, amount: '1', pin: PIN } });
+    check('PIN sign-in failures (anyone with the userId can cause them) never freeze the money-PIN check', moneyPin.status === 201, { status: moneyPin.status, body: moneyPin.body });
+
+    // The short window passes (its key goes, as after 15 minutes); 5 more wrong PINs the same day hard-lock sign-in.
+    await deleteRedisKeys('pin:signin:fail:*');
+    await deleteRedisKeys('throttle:*');
+    const nextFive = [];
+    for (let i = 0; i < 5; i += 1) nextFive.push((await pinSignIn('1111')).status);
+    check('the 10th wrong PIN sign-in within 24h hard-locks PIN sign-in, recorded in Postgres (403)', nextFive.slice(0, 4).every((st) => st === 401) && nextFive[4] === 403 && (await lockOf()) !== null, { nextFive });
+
+    await redis.flushdb();
+    const afterFlush = await pinSignIn(PIN);
+    check('the hard lock survives a Redis flush: the right PIN is still refused (403), with how to unlock it', afterFlush.status === 403 && /password/i.test(afterFlush.body?.message ?? ''), afterFlush);
+
+    const relog = await signIn(ivy.email);
+    const clearedBySignIn = (await lockOf()) === null;
+    const pinWorks = await pinSignIn(PIN);
+    check('a password + email-code sign-in lifts the hard lock; the right PIN then signs in', relog.status === 200 && clearedBySignIn && pinWorks.status === 200 && Boolean(pinWorks.body.accessToken), { relog: relog.status, clearedBySignIn, pin: pinWorks.status });
+
+    await prisma.user.update({ where: { id: ivy.userId }, data: { pinSignInLockedAt: new Date() } });
+    const forgot = await api('POST', '/user/forgot-pin', { token: relog.token, body: { email: ivy.email } });
+    const reset = await api('POST', '/user/reset-pin', { token: relog.token, body: { email: ivy.email, code: signInCodes.get(ivy.email), pin: PIN, confirmPin: PIN } });
+    const clearedByReset = (await lockOf()) === null;
+    const pinAfterReset = await pinSignIn(PIN);
+    check('a PIN reset lifts the hard lock too', forgot.status === 200 && reset.status === 200 && clearedByReset && pinAfterReset.status === 200, { forgot: forgot.status, reset: reset.status, clearedByReset, pin: pinAfterReset.status });
+
+    // One-time codes die after 5 misses, whatever addresses the guesses come from.
+    await resetLimits();
+    const started = await api('POST', '/auth/signin', { body: { email: ivy.email, password: PASSWORD } });
+    const code = signInCodes.get(ivy.email);
+    const wrongCode = code === '000000' ? '111111' : '000000';
+    const misses = [];
+    for (let i = 0; i < 5; i += 1) misses.push((await api('POST', '/auth/signin/verify', { body: { userId: started.body.userId, code: wrongCode } })).status);
+    const rightButDead = await api('POST', '/auth/signin/verify', { body: { userId: started.body.userId, code } });
+    const otpRow = await prisma.otp.findFirst({ where: { userId: ivy.userId, purpose: 'SIGN_IN', verifiedAt: null }, orderBy: { createdAt: 'desc' } });
+    check('after 5 wrong codes the sign-in code is dead: the right code is refused', misses.every((st) => st === 400) && rightButDead.status === 400 && otpRow?.attempts === 5, { misses, right: rightButDead.status, attempts: otpRow?.attempts });
+    const fresh = await signIn(ivy.email);
+    check('a newly requested code works', fresh.status === 200, fresh);
+    await resetLimits();
+  });
+
   await section('Database errors never reach the client', async () => {
     const original = prisma.beneficiary.findMany;
     prisma.beneficiary.findMany = async () => {
@@ -1136,5 +1769,6 @@ main()
     const failed = results.filter((r) => !r.ok);
     print(`\n${results.length - failed.length}/${results.length} checks passed`);
     if (app) await app.close().catch(() => undefined);
+    await redis.quit().catch(() => undefined);
     process.exit(failed.length ? 1 : 0);
   });

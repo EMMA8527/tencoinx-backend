@@ -13,9 +13,7 @@ export class OpenXSwitchService {
   private readonly logger = new Logger(OpenXSwitchService.name);
   private lib: OpenXSwitchLib;
 
-  constructor(
-    private readonly apiKeyService: ApiKeyService,
-  ) {
+  constructor(private readonly apiKeyService: ApiKeyService) {
     this.lib = new OpenXSwitchLib(async () => {
       const cfg = await this.apiKeyService.getOpenXSwitchConfig();
       return { API_KEY: cfg.apiKey, ACCOUNT_ID: cfg.accountId };
@@ -26,45 +24,64 @@ export class OpenXSwitchService {
     return this.lib;
   }
 
-  async createUser(payload: { email: string; name?: string }): Promise<{ data: EndUserEntity }> {
+  async createUser(payload: {
+    email: string;
+    name?: string;
+  }): Promise<{ data: EndUserEntity }> {
     return this.lib.createUser(payload);
   }
 
-  async getUserWallets(payload: { userId: string }): Promise<{ data: CryptoWalletEntity[] }> {
+  async getUserWallets(payload: {
+    userId: string;
+  }): Promise<{ data: CryptoWalletEntity[] }> {
     return this.lib.getUserWallets(payload);
   }
 
-  async createWallet(payload: { refId: string; blockchain: string }): Promise<CryptoWalletEntity> {
+  async createWallet(payload: {
+    refId: string;
+    blockchain: string;
+  }): Promise<CryptoWalletEntity> {
     return this.lib.createWallet(payload);
   }
 
   async getUserWalletBalances(payload: {
     userId: string;
-  }): Promise<{ totalBalanceInUsd: string; data: CryptoWalletBalanceEntity[] }> {
+  }): Promise<{
+    totalBalanceInUsd: string;
+    data: CryptoWalletBalanceEntity[];
+  }> {
     return this.lib.getUserWalletBalances(payload);
   }
 
-  async getSupportTokensWithBlockchain(payload: { chain?: string }): Promise<{ data: any }> {
+  async getSupportTokensWithBlockchain(payload: {
+    chain?: string;
+  }): Promise<{ data: any }> {
     return this.lib.getSupportTokensWithBlockchain(payload);
   }
 
-  async withdrawCrypto(payload: {
-    idempotencyKey: string;
-    walletId: string;
-    address: string;
-    amount: string;
-    tokenSymbol: string;
-    blockchain: string;
-  }): Promise<OpenXSwitchTransactionObject> {
+  async withdrawCrypto(
+    payload: Parameters<OpenXSwitchLib['withdrawCrypto']>[0],
+  ): Promise<OpenXSwitchTransactionObject> {
     return this.lib.withdrawCrypto(payload);
   }
 
   // In-memory cache for market tickers and prices
   private tickersCache: { data: any[]; timestamp: number } | null = null;
-  private pricesCache: Map<string, { data: Record<string, string>; timestamp: number }> = new Map();
+  private pricesCache: Map<
+    string,
+    { data: Record<string, string>; timestamp: number }
+  > = new Map();
   private readonly CACHE_TTL_MS = 30 * 1000; // 30 seconds
 
-  async getFiatPrices(payload?: { baseCurrency?: string; coins?: string; forceRefresh?: boolean }): Promise<{ success: boolean; baseCurrency?: string; data: Record<string, string> }> {
+  async getFiatPrices(payload?: {
+    baseCurrency?: string;
+    coins?: string;
+    forceRefresh?: boolean;
+  }): Promise<{
+    success: boolean;
+    baseCurrency?: string;
+    data: Record<string, string>;
+  }> {
     const base = (payload?.baseCurrency || 'USD').toUpperCase();
     const cacheKey = `${base}:${payload?.coins || 'ALL'}`;
     const now = Date.now();
@@ -85,7 +102,9 @@ export class OpenXSwitchService {
     } catch (error: any) {
       const cached = this.pricesCache.get(cacheKey);
       if (cached) {
-        this.logger.warn(`Failed to fetch fiat prices from OpenXSwitch, serving cached: ${error.message}`);
+        this.logger.warn(
+          `Failed to fetch fiat prices from OpenXSwitch, serving cached: ${error.message}`,
+        );
         return { success: true, baseCurrency: base, data: cached.data };
       }
       throw error;

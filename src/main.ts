@@ -1,11 +1,12 @@
 import 'dotenv/config';
 import { NestFactory } from '@nestjs/core';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { configureApp } from './app.setup';
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule, {
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     // Webhook signatures are computed over the exact bytes received.
     rawBody: true,
   });
@@ -22,13 +23,17 @@ async function bootstrap() {
         type: 'http',
         scheme: 'bearer',
         bearerFormat: 'SessionToken',
-        description: 'Session token returned from sign-in verification or PIN sign-in',
+        description:
+          'Session token returned from sign-in verification or PIN sign-in',
       },
       'session-token',
     )
     .addTag('auth', 'Registration, sign-in, and credential recovery')
     .addTag('user', 'Authenticated user profile and account settings')
-    .addTag('profile', 'Bank accounts, push tokens, and notification preferences')
+    .addTag(
+      'profile',
+      'Bank accounts, push tokens, and notification preferences',
+    )
     .addTag('pay', 'Wallet pay flow — deposit, withdraw, send, request')
     .addTag('kyc', 'Identity verification via Dojah')
     .build();

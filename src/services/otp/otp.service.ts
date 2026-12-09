@@ -2,7 +2,11 @@ import { Injectable } from '@nestjs/common';
 import { Otp } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { hashSecret, verifySecret } from '../../utils/crypto.util';
-import { generateOtpCode, isValidOtpCodeFormat, normalizeOtpCodeInput } from '../../utils/otp.util';
+import {
+  generateOtpCode,
+  isValidOtpCodeFormat,
+  normalizeOtpCodeInput,
+} from '../../utils/otp.util';
 
 export const OTP_PURPOSE = {
   PASSWORD_RESET: 'PASSWORD_RESET',
@@ -13,14 +17,18 @@ export const OTP_PURPOSE = {
 
 const OTP_TTL_MINUTES = Number(process.env.OTP_TTL_MINUTES) || 10;
 
+/**
+ * Checks allowed against one code. Each check is claimed on the row before the code is compared, so parallel guesses
+ * cannot exceed it: after 5 misses the code is dead and a new one must be requested. A 6-digit code then falls to a given
+ * code with probability 5 in 1,000,000, however many addresses the guesses come from.
+ */
+export const OTP_MAX_ATTEMPTS = 5;
+
 @Injectable()
 export class OtpService {
-  constructor(private readonly prisma: PrismaService) { }
+  constructor(private readonly prisma: PrismaService) {}
 
-  async issuePasswordResetCode(
-    userId: string,
-    email: string,
-  ): Promise<string> {
+  async issuePasswordResetCode(userId: string, email: string): Promise<string> {
     return this.issueCode({
       userId,
       email,
@@ -154,17 +162,31 @@ export class OtpService {
         purpose,
         verifiedAt: null,
         expiresAt: { gt: new Date() },
+        attempts: { lt: OTP_MAX_ATTEMPTS },
       },
       orderBy: { expiresAt: 'desc' },
     });
 
     for (const otp of otps) {
-      const valid = await verifySecret(normalizedCode, otp.codeHash);
-      if (valid) {
+      if (!(await this.claimAttempt(otp.id))) continue;
+      if (await verifySecret(normalizedCode, otp.codeHash)) {
         return otp;
       }
     }
 
     return null;
+  }
+
+  /** Counts one check against the code, atomically; false when the code has no checks left (or was used meanwhile). */
+  private async claimAttempt(otpId: string): Promise<boolean> {
+    const { count } = await this.prisma.otp.updateMany({
+      where: {
+        id: otpId,
+        verifiedAt: null,
+        attempts: { lt: OTP_MAX_ATTEMPTS },
+      },
+      data: { attempts: { increment: 1 } },
+    });
+    return count === 1;
   }
 }

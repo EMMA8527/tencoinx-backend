@@ -2,16 +2,21 @@ import {
   BadRequestException,
   ConflictException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import {
   GenericStatus,
   KycStatus,
   PaymentMethodType,
+  Prisma,
   VirtualAccountStatus,
 } from '@prisma/client';
 import { KYC_ID_TYPES } from '../kyc/constants/kyc.constants';
-import { asProfileTransactionClient, PayoutAccountRecord } from 'src/common/types/payout-account-delegate.types';
+import {
+  asProfileTransactionClient,
+  PayoutAccountRecord,
+} from 'src/common/types/payout-account-delegate.types';
 import { API_MESSAGES } from '../../common/constants/api-messages';
 import { PrismaService } from '../../prisma/prisma.service';
 import { FlutterWaveService } from '../../services/flutterwave/flutterwave.service';
@@ -37,7 +42,10 @@ import { PayNotificationType } from '../pay/constants/pay.enums';
 import { NOTIFICATION_TYPE_LABELS } from '../pay/constants/pay.constants';
 import { NotificationService } from 'src/services/notification/notification.service';
 import { AuthRequest } from 'src/common/types/guards.types';
-import { MobileMoneyEntity, PayoutAccountEntity } from '../pay/entity/payout-account.entity';
+import {
+  MobileMoneyEntity,
+  PayoutAccountEntity,
+} from '../pay/entity/payout-account.entity';
 import { logUserActivity, USER_ACTIVITY } from 'src/utils/user-activity.util';
 import { findProfileFiatConfig } from '../../utils/fiat-config.util';
 
@@ -52,13 +60,15 @@ type UserPaymentContext = {
 
 @Injectable()
 export class ProfileService {
+  private readonly logger = new Logger(ProfileService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly flutterWave: FlutterWaveService,
     private readonly termii: TermiiService,
     private readonly otpService: OtpService,
     private readonly notifications: NotificationService,
-  ) { }
+  ) {}
 
   async setupPayment(req: AuthRequest) {
     const userId = req.user.id;
@@ -66,8 +76,8 @@ export class ProfileService {
 
     if (!this.supportsVirtualAccount(ctx) && !this.supportsMobileMoney(ctx)) {
       throw new BadRequestException(
-        'Virtual account and mobile money are not available in your country'
-      )
+        'Virtual account and mobile money are not available in your country',
+      );
     }
 
     if (this.supportsVirtualAccount(ctx)) {
@@ -85,12 +95,12 @@ export class ProfileService {
 
   async createVirtualAccount(req: AuthRequest) {
     const user = req.user;
-    const userId = user.id
+    const userId = user.id;
     const ctx = await this.getUserPaymentContext(userId);
 
     if (ctx.hasVirtualAccount) {
-      console.error("Virtual Account already exists")
-      return {}
+      console.error('Virtual Account already exists');
+      return {};
     }
 
     if (!this.supportsVirtualAccount(ctx)) {
@@ -148,7 +158,6 @@ export class ProfileService {
     });
 
     await this.prisma.$transaction(async (tx) => {
-
       const virtualAccount = await tx.virtualAccount.create({
         data: {
           userId,
@@ -167,7 +176,7 @@ export class ProfileService {
         where: { userId },
         data: {
           hasVirtualAccount: true,
-          virtualAccountId: virtualAccount.id!
+          virtualAccountId: virtualAccount.id!,
         },
       });
 
@@ -176,8 +185,7 @@ export class ProfileService {
         action: USER_ACTIVITY.VIRTUAL_ACCOUNT_CREATED,
         description: `${virtualAccount.currencyCode} virtual account created (${virtualAccount.bankName ?? 'bank'} ${virtualAccount.accountNumber})`,
       });
-
-    })
+    });
 
     return {
       message: 'Virtual account created successfully',
@@ -188,7 +196,7 @@ export class ProfileService {
     userId: string,
     payload: RequestPhoneNumberOTPDto,
   ) {
-    const phoneNumber = payload?.phoneNumber?.replaceAll("+", "");
+    const phoneNumber = payload?.phoneNumber?.replaceAll('+', '');
 
     const phoneTaken = await this.prisma.user.findFirst({
       where: {
@@ -214,15 +222,14 @@ export class ProfileService {
     await this.prisma.user.update({
       where: { id: userId },
       data: {
-        phone: phoneNumber
-      }
-    })
+        phone: phoneNumber,
+      },
+    });
 
     return {
       message: API_MESSAGES.PHONE_OTP_SENT,
     };
   }
-
 
   async verifyPhoneNumber(userId: string, payload: VerifyPhoneNumberOTPDto) {
     const code = payload.code.trim();
@@ -247,10 +254,13 @@ export class ProfileService {
     // Tiers belong to the country config the customer signed up with.
     const kycTier = profile.fiatCurrencyConfigId
       ? await this.prisma.kycTierRule.findUnique({
-        where: {
-          fiatCurrencyConfigId_level: { fiatCurrencyConfigId: profile.fiatCurrencyConfigId, level: 1 },
-        },
-      })
+          where: {
+            fiatCurrencyConfigId_level: {
+              fiatCurrencyConfigId: profile.fiatCurrencyConfigId,
+              level: 1,
+            },
+          },
+        })
       : null;
 
     if (!kycTier) {
@@ -304,7 +314,9 @@ export class ProfileService {
     };
   }
 
-  async getPayoutAccounts(userId: string): Promise<{ data: PayoutAccountEntity[] }> {
+  async getPayoutAccounts(
+    userId: string,
+  ): Promise<{ data: PayoutAccountEntity[] }> {
     const payoutAccounts = await this.prisma.payoutAccount.findMany({
       where: {
         userId,
@@ -317,7 +329,9 @@ export class ProfileService {
     });
 
     return {
-      data: payoutAccounts.map((account) => this.toPayoutAccountEntity(account)),
+      data: payoutAccounts.map((account) =>
+        this.toPayoutAccountEntity(account),
+      ),
     };
   }
 
@@ -375,7 +389,7 @@ export class ProfileService {
       dto.isDefault ??
       (await this.prisma.payoutAccount.count({
         where: { userId, status: GenericStatus.ACTIVE },
-      }) === 0);
+      })) === 0;
 
     const now = new Date();
 
@@ -447,10 +461,10 @@ export class ProfileService {
     const ctx = await this.getUserPaymentContext(userId);
 
     if (ctx.hasMobileMoneyAccount) {
-      console.error("Mobile money account already exists")
+      console.error('Mobile money account already exists');
       return {
         message: 'Mobile money account already exists',
-      }
+      };
     }
 
     if (!ctx.supportedMethods.includes('mobile_money')) {
@@ -474,8 +488,7 @@ export class ProfileService {
       };
     }
 
-    const network =
-      DEFAULT_MOBILE_MONEY_PROVIDERS[ctx.countryCode];
+    const network = DEFAULT_MOBILE_MONEY_PROVIDERS[ctx.countryCode];
     if (!network) {
       throw new BadRequestException(
         'No default mobile money provider is configured for your country',
@@ -484,7 +497,7 @@ export class ProfileService {
 
     // TODO - Call FlutterWave to Create Mobile Money - similar to what you did with virtual accounts
     // This is different from AddMobileMoney
-    // Create a new Model(network, phoneNumber, countryCode, ....) to store Mobile Money Account 
+    // Create a new Model(network, phoneNumber, countryCode, ....) to store Mobile Money Account
     // Check how i did virtual account linking to a user profile - function - createVirtualAccount
     // Unlike virtual accounts, FlutterWave has no endpoint that mints a mobile money
     // wallet — the wallet is the subscriber's own MSISDN. Provisioning therefore means
@@ -518,7 +531,6 @@ export class ProfileService {
     countryCode: string,
     network: string,
   ): Promise<void> {
-
     let networks: { network?: string; name?: string }[];
     try {
       networks = await this.flutterWave.listMobileMoneyNetworks(countryCode);
@@ -620,7 +632,7 @@ export class ProfileService {
         methodType: PaymentMethodType.MOBILE_MONEY,
         accountNumber: normalizedPhone,
         bankName: network,
-        phonePrefix: ctx.phonePrefix
+        phonePrefix: ctx.phonePrefix,
       },
       select: { id: true },
     });
@@ -635,7 +647,7 @@ export class ProfileService {
       input.isDefault ??
       (await this.prisma.payoutAccount.count({
         where: { userId, status: GenericStatus.ACTIVE },
-      }) === 0);
+      })) === 0;
 
     const now = new Date();
 
@@ -793,30 +805,80 @@ export class ProfileService {
     return {};
   }
 
+  /**
+   * Stores the FCM token on the device of the caller's session (D-005), where push looks for it. A token belongs to one
+   * app install, so it is taken off any other device row first (a phone handed to another account, a reinstall): nobody
+   * gets pushes meant for the account now signed in on it.
+   *
+   * Also written to UserProfile.pushNotificationToken (expand step, AGENTS.md section 8): nothing in this repo reads it any
+   * more, but the admin's copy of the schema does, and dropping it is a contract step for the CTO. The other profile's
+   * copy is cleared for the same reason as the device's.
+   */
   async upsertPushNotificationToken(
     userId: string,
+    deviceId: string | null,
     dto: UpdatePushNotificationTokenDto,
   ): Promise<Record<string, never>> {
     const token = dto.token.trim();
-    const now = new Date();
+    if (!token) {
+      throw new BadRequestException('Push notification token is required');
+    }
 
     const profile = await this.prisma.userProfile.findUnique({
       where: { userId },
       select: { id: true },
     });
-
     if (!profile) {
       throw new NotFoundException('User profile not found');
     }
 
-    await this.prisma.userProfile.update({
-      where: { userId },
-      data: {
-        pushNotificationToken: token,
-        updatedAt: now,
-      },
-    });
+    const save = () =>
+      this.prisma.$transaction(async (tx) => {
+        const now = new Date();
+        if (deviceId) {
+          await tx.userDevice.updateMany({
+            where: { pushToken: token, id: { not: deviceId } },
+            data: { pushToken: null, pushTokenUpdatedAt: now },
+          });
+          // The device is the session's own, and its owner is the caller: the where clause says both.
+          const { count } = await tx.userDevice.updateMany({
+            where: { id: deviceId, userId },
+            data: { pushToken: token, pushTokenUpdatedAt: now },
+          });
+          if (count !== 1) {
+            throw new NotFoundException('Device not found');
+          }
+        }
+        await tx.userProfile.updateMany({
+          where: { pushNotificationToken: token, userId: { not: userId } },
+          data: { pushNotificationToken: null },
+        });
+        await tx.userProfile.update({
+          where: { userId },
+          data: { pushNotificationToken: token, updatedAt: now },
+        });
+      });
 
+    try {
+      await save();
+    } catch (error) {
+      // Two sessions registering the same token at once: one loses on the unique index. Once more settles it.
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        await save();
+      } else {
+        throw error;
+      }
+    }
+
+    if (!deviceId) {
+      // Sessions always carry a device today; one without cannot receive push, only the profile copy is kept.
+      this.logger.warn(
+        `Push token for user ${userId} stored on the profile only: the session has no device`,
+      );
+    }
     return {};
   }
 
@@ -890,7 +952,9 @@ export class ProfileService {
     };
   }
 
-  private toPayoutAccountEntity(account: PayoutAccountRecord): PayoutAccountEntity {
+  private toPayoutAccountEntity(
+    account: PayoutAccountRecord,
+  ): PayoutAccountEntity {
     return new PayoutAccountEntity({
       id: account.id,
       bankName: account.bankName,
@@ -950,7 +1014,9 @@ export class ProfileService {
     });
   }
 
-  private async getUserPaymentContext(userId: string): Promise<UserPaymentContext> {
+  private async getUserPaymentContext(
+    userId: string,
+  ): Promise<UserPaymentContext> {
     const profile = await this.prisma.userProfile.findUnique({
       where: { userId },
       select: {
@@ -985,13 +1051,11 @@ export class ProfileService {
       phonePrefix: fiatConfig.phonePrefix ?? '+234',
       supportedMethods: this.parsePaymentMethods(fiatConfig.paymentMethods),
       hasVirtualAccount: profile.hasVirtualAccount,
-      hasMobileMoneyAccount: profile.hasMobileMoneyAccount
+      hasMobileMoneyAccount: profile.hasMobileMoneyAccount,
     };
   }
   //look a way to update the model so that the contstants of supported  country is in the database
-  private parsePaymentMethods(
-    raw: unknown,
-  ): PlatformPaymentMethodSlug[] {
+  private parsePaymentMethods(raw: unknown): PlatformPaymentMethodSlug[] {
     if (!Array.isArray(raw)) {
       return [];
     }
@@ -1031,7 +1095,10 @@ export class ProfileService {
     return `${prefixDigits}${digits}`;
   }
 
-  private namesLikelyMatch(providedName: string, verifiedName: string): boolean {
+  private namesLikelyMatch(
+    providedName: string,
+    verifiedName: string,
+  ): boolean {
     const normalize = (value: string) =>
       value
         .toLowerCase()

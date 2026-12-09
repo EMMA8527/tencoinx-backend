@@ -29,14 +29,8 @@ import {
   WITHDRAW_METHODS,
   WithdrawMethodKey,
 } from './constants/pay.constants';
-import {
-  PayTxMethod,
-  PayTxStatus,
-  PayTxType,
-} from './constants/pay.enums';
-import {
-  formatTransactionHistoryItem,
-} from './utils/transaction-history.util';
+import { PayTxMethod, PayTxStatus, PayTxType } from './constants/pay.enums';
+import { formatTransactionHistoryItem } from './utils/transaction-history.util';
 import {
   FindRecipientDto,
   InitiateWithdrawDto,
@@ -45,7 +39,6 @@ import {
 } from './dto/pay.dto';
 import { NotificationService } from '../../services/notification/notification.service';
 import { ProfileService } from '../profile/profile.service';
-import { WithdrawalRateLimitService } from '../../common/interceptor/withdrawal-rate-limit.service';
 import { AuthRequest } from 'src/common/types/guards.types';
 import { logUserActivity, USER_ACTIVITY } from 'src/utils/user-activity.util';
 import {
@@ -55,7 +48,11 @@ import {
 import { formatUserName } from '../../utils/user-name.util';
 import { ProviderRejectedException } from '../../common/errors/provider-rejected.exception';
 import { bestEffort } from '../../utils/best-effort.util';
-import { fiatPercentage, fiatString, parseDecimal } from '../../utils/decimal.util';
+import {
+  fiatPercentage,
+  fiatString,
+  parseDecimal,
+} from '../../utils/decimal.util';
 import { findProfileFiatConfig } from '../../utils/fiat-config.util';
 import { redactForLog } from '../../utils/text.util';
 import { getFiatBalance, postFiatEntries } from './ledger/fiat-ledger';
@@ -103,7 +100,10 @@ function parsePayAmount(value: string): Prisma.Decimal {
 }
 
 /** Outgoing money in the history summary. Failed and cancelled transactions moved nothing, so they are left out. */
-const OUTGOING_TYPES = new Set<TransactionType>([TransactionType.WITHDRAW, TransactionType.SEND]);
+const OUTGOING_TYPES = new Set<TransactionType>([
+  TransactionType.WITHDRAW,
+  TransactionType.SEND,
+]);
 const SETTLED_OR_OPEN = new Set<TransactionStatus>([
   TransactionStatus.PENDING,
   TransactionStatus.PROCESSING,
@@ -119,8 +119,7 @@ export class PayService {
     private readonly flutterWave: FlutterWaveService,
     private readonly notifications: NotificationService,
     private readonly profileService: ProfileService,
-    private readonly withdrawalRateLimit: WithdrawalRateLimitService,
-  ) { }
+  ) {}
 
   /** Fiat side of the user overview; also provisions deposit accounts for verified users. */
   async getFiatOverview(req: AuthRequest) {
@@ -186,18 +185,18 @@ export class PayService {
       data: {
         BANK_TRANSFER: virtualAccount
           ? {
-            bankName: virtualAccount.bankName,
-            accountName: virtualAccount.accountName,
-            accountNumber: virtualAccount.accountNumber,
-          }
+              bankName: virtualAccount.bankName,
+              accountName: virtualAccount.accountName,
+              accountNumber: virtualAccount.accountNumber,
+            }
           : null,
         MOBILE_MONEY: mobileMoneyAccount
           ? {
-            phonePrefix: mobileMoneyAccount.phonePrefix,
-            phoneNumber: mobileMoneyAccount.accountNumber,
-            network: mobileMoneyAccount.bankName,
-            fullname: mobileMoneyAccount.accountName,
-          }
+              phonePrefix: mobileMoneyAccount.phonePrefix,
+              phoneNumber: mobileMoneyAccount.accountNumber,
+              network: mobileMoneyAccount.bankName,
+              fullname: mobileMoneyAccount.accountName,
+            }
           : null,
       },
     };
@@ -222,7 +221,9 @@ export class PayService {
       throw new NotFoundException('Payout account not found');
     }
 
-    const withdrawMethod = this.resolveWithdrawMethodKey(payoutAccount.methodType);
+    const withdrawMethod = this.resolveWithdrawMethodKey(
+      payoutAccount.methodType,
+    );
     this.assertWithdrawMethodSupported(ctx.countryCode, withdrawMethod);
 
     const amount = parsePayAmount(dto.amount);
@@ -239,7 +240,9 @@ export class PayService {
 
     // Mobile money pays whole units only. Rounding would send a different amount than the one debited.
     if (withdrawMethod === 'mobile_money' && !amount.isInteger()) {
-      throw new BadRequestException('Mobile money withdrawals must be a whole amount');
+      throw new BadRequestException(
+        'Mobile money withdrawals must be a whole amount',
+      );
     }
 
     return this.withdrawToExternal(
@@ -284,8 +287,8 @@ export class PayService {
             kycStatus: true,
             kycLevel: true,
             vipLevel: true,
-            identityVerified: true
-          }
+            identityVerified: true,
+          },
         },
       },
     });
@@ -311,13 +314,12 @@ export class PayService {
         currencyCode: recipient.profile?.currencyCode ?? null,
         currencySymbol: recipient.profile?.currencyCode ?? null,
         isVerified: recipient.profile?.identityVerified,
-        accountType: "Personal",
+        accountType: 'Personal',
       },
     };
   }
 
   async sendMoney(req: AuthRequest, dto: SendMoneyDto) {
-
     const { user } = req;
     const userId = user.id;
 
@@ -367,128 +369,125 @@ export class PayService {
     const transactionGroupId = generateReference('SND-G');
     const formattedAmount = fiatString(amount);
 
-    await this.prisma.$transaction(async (tx) => {
-      const sendTransaction = await tx.fiatTransaction.create({
-        data: {
-          reference,
-          userId,
-          type: PayTxType.SEND,
-          status: PayTxStatus.COMPLETED,
-          method: PayTxMethod.TCX_USER,
-          amount,
-          totalAmount: totalDebit,
-          fee: platformFee,
-          transactionGroupId,
-          currency,
-          description: dto.note ?? 'Member transfer',
-          provider: "TENCOINX",
-          providerTransactionId: reference,
-          customer: {
-            id: recipient.id,
-            firstName: recipient.firstName,
-            lastName: recipient.lastName,
-            otherName: recipient.otherName,
-            userName: recipient.username,
+    const { sendTransactionId, receiveTransactionId } =
+      await this.prisma.$transaction(async (tx) => {
+        const sendTransaction = await tx.fiatTransaction.create({
+          data: {
+            reference,
+            userId,
+            type: PayTxType.SEND,
+            status: PayTxStatus.COMPLETED,
+            method: PayTxMethod.TCX_USER,
+            amount,
+            totalAmount: totalDebit,
+            fee: platformFee,
+            transactionGroupId,
+            currency,
+            description: dto.note ?? 'Member transfer',
+            provider: 'TENCOINX',
+            providerTransactionId: reference,
+            customer: {
+              id: recipient.id,
+              firstName: recipient.firstName,
+              lastName: recipient.lastName,
+              otherName: recipient.otherName,
+              userName: recipient.username,
+            },
+            confirmed: true,
+            confirmedAt: new Date(),
+            counterpartyId: recipient.id,
+            counterpartyLabel: recipient.username ?? formatUserName(recipient),
+            updatedAt: new Date(),
           },
-          confirmed: true,
-          confirmedAt: new Date(),
-          counterpartyId: recipient.id,
-          counterpartyLabel: recipient.username ?? formatUserName(recipient),
-          updatedAt: new Date(),
-        },
-      });
+        });
 
-      await logUserActivity(tx, {
-        userId,
-        action: USER_ACTIVITY.FIAT_TRANSFER_SENT,
-        description: `Sent ${formattedAmount} ${currency} to ${recipient.username ?? formatUserName(recipient)}`,
-        meta: { reference, transactionId: sendTransaction.id },
-      });
-
-      /**
-       * Recipient record updates
-      */
-
-      const recipientTransaction = await tx.fiatTransaction.create({
-        data: {
-          reference: `${reference}-RCV`,
-          userId: recipient.id,
-          type: PayTxType.RECEIVE,
-          status: PayTxStatus.COMPLETED,
-          method: PayTxMethod.TCX_USER,
-          amount,
-          totalAmount: amount,
-          fee: 0,
-          currency,
-          description: dto.note ?? 'Member transfer received',
-          transactionGroupId,
-          provider: "TENCOINX",
-          providerTransactionId: reference,
-          customer: {
-            id: ctx.userId,
-            firstName: ctx.firstName,
-            lastName: ctx.lastName,
-            otherName: ctx.otherName,
-            userName: ctx.username,
-          },
-          counterpartyId: userId,
-          counterpartyLabel: ctx.username ?? ctx.displayName,
-          updatedAt: new Date(),
-        },
-      });
-
-      await postFiatEntries(tx, [
-        {
+        await logUserActivity(tx, {
           userId,
-          currency,
-          direction: 'debit',
-          amount: totalDebit,
-          source: PayTxType.SEND,
-          transactionId: sendTransaction.id,
-          transactionGroupId,
-          reference,
-          description: dto.note ?? 'Member transfer',
-        },
-        {
-          userId: recipient.id,
-          currency,
-          direction: 'credit',
-          amount,
-          source: PayTxType.RECEIVE,
-          transactionId: recipientTransaction.id,
-          transactionGroupId,
-          reference,
-          description: dto.note ?? 'Member transfer',
-        },
-      ]);
+          action: USER_ACTIVITY.FIAT_TRANSFER_SENT,
+          description: `Sent ${formattedAmount} ${currency} to ${recipient.username ?? formatUserName(recipient)}`,
+          meta: { reference, transactionId: sendTransaction.id },
+        });
 
-    });
+        /**
+         * Recipient record updates
+         */
 
-    const senderLabel = recipient.username
-      ? `@${recipient.username}`
-      : formatUserName(recipient);
-    const receiverLabel = ctx.username ? `@${ctx.username}` : ctx.displayName;
+        const recipientTransaction = await tx.fiatTransaction.create({
+          data: {
+            reference: `${reference}-RCV`,
+            userId: recipient.id,
+            type: PayTxType.RECEIVE,
+            status: PayTxStatus.COMPLETED,
+            method: PayTxMethod.TCX_USER,
+            amount,
+            totalAmount: amount,
+            fee: 0,
+            currency,
+            description: dto.note ?? 'Member transfer received',
+            transactionGroupId,
+            provider: 'TENCOINX',
+            providerTransactionId: reference,
+            customer: {
+              id: ctx.userId,
+              firstName: ctx.firstName,
+              lastName: ctx.lastName,
+              otherName: ctx.otherName,
+              userName: ctx.username,
+            },
+            counterpartyId: userId,
+            counterpartyLabel: ctx.username ?? ctx.displayName,
+            updatedAt: new Date(),
+          },
+        });
 
+        await postFiatEntries(tx, [
+          {
+            userId,
+            currency,
+            direction: 'debit',
+            amount: totalDebit,
+            source: PayTxType.SEND,
+            transactionId: sendTransaction.id,
+            transactionGroupId,
+            reference,
+            description: dto.note ?? 'Member transfer',
+          },
+          {
+            userId: recipient.id,
+            currency,
+            direction: 'credit',
+            amount,
+            source: PayTxType.RECEIVE,
+            transactionId: recipientTransaction.id,
+            transactionGroupId,
+            reference,
+            description: dto.note ?? 'Member transfer',
+          },
+        ]);
+
+        return {
+          sendTransactionId: sendTransaction.id,
+          receiveTransactionId: recipientTransaction.id,
+        };
+      });
+
+    // After the commit: a rolled-back send announces nothing.
     await Promise.all([
       bestEffort(this.logger, `Saving beneficiary for ${reference}`, () =>
         this.saveSendBeneficiary(userId, recipient),
       ),
       bestEffort(this.logger, `Sender notification for ${reference}`, () =>
-        this.notifications.notifyMoneySent({
+        this.notifications.notify({
+          kind: 'send.completed',
           userId,
-          amount: formattedAmount,
-          currency,
-          reference,
-          counterpartyLabel: senderLabel,
+          fiatTransactionId: sendTransactionId,
         }),
       ),
       bestEffort(this.logger, `Recipient notification for ${reference}`, () =>
-        this.notifications.notifyMoneyReceived({
+        this.notifications.notify({
+          kind: 'receive.completed',
           userId: recipient.id,
-          amount: formattedAmount,
-          currency,
-          reference: `${reference}-RCV`,
-          counterpartyLabel: receiverLabel,
+          fiatTransactionId: receiveTransactionId,
         }),
       ),
     ]);
@@ -541,7 +540,9 @@ export class PayService {
     switch (period) {
       case 'week': {
         const daysSinceMonday = (now.getUTCDay() + 6) % 7;
-        return new Date(Date.UTC(year, month, now.getUTCDate() - daysSinceMonday));
+        return new Date(
+          Date.UTC(year, month, now.getUTCDate() - daysSinceMonday),
+        );
       }
       case 'month':
         return new Date(Date.UTC(year, month, 1));
@@ -552,7 +553,10 @@ export class PayService {
     }
   }
 
-  async getTransactions(req: AuthRequest, query: TransactionHistoryQueryDto = {}) {
+  async getTransactions(
+    req: AuthRequest,
+    query: TransactionHistoryQueryDto = {},
+  ) {
     const { user } = req;
     const userId = user.id;
 
@@ -684,6 +688,8 @@ export class PayService {
       );
     }
 
+    // Before the debit: with no keys configured this refuses (503) and nothing is held.
+    const providerAccount = await this.flutterWave.accountFingerprint();
     const withdrawal = await this.recordWithdrawal(
       userId,
       ctx,
@@ -691,21 +697,31 @@ export class PayService {
       fee,
       payoutAccount,
       withdrawMethod,
+      providerAccount,
     );
     const { reference } = withdrawal;
 
     try {
-      const transfer = await this.submitPayout(withdrawal, ctx, payoutAccount, withdrawMethod);
+      const transfer = await this.submitPayout(
+        withdrawal,
+        providerAccount,
+        ctx,
+        payoutAccount,
+        withdrawMethod,
+      );
 
-      await bestEffort(this.logger, `Saving the provider answer for ${reference}`, () =>
-        this.prisma.fiatTransaction.updateMany({
-          // The webhook can arrive first; keep what it saved.
-          where: { id: withdrawal.id, confirmedAt: null },
-          data: {
-            providerTransactionId: String(transfer.id),
-            metaData: transfer,
-          },
-        }),
+      await bestEffort(
+        this.logger,
+        `Saving the provider answer for ${reference}`,
+        () =>
+          this.prisma.fiatTransaction.updateMany({
+            // The webhook can arrive first; keep what it saved.
+            where: { id: withdrawal.id, confirmedAt: null },
+            data: {
+              providerTransactionId: String(transfer.id),
+              metaData: transfer,
+            },
+          }),
       );
     } catch (error) {
       if (error instanceof ProviderRejectedException) {
@@ -721,16 +737,16 @@ export class PayService {
       );
     }
 
-    await this.withdrawalRateLimit.recordSuccessfulWithdrawal(userId, 'fiat');
-
-    await bestEffort(this.logger, `Withdrawal notification for ${reference}`, () =>
-      this.notifications.notifyWithdrawInitiated({
-        userId,
-        amount: fiatString(amount),
-        currency: ctx.currencyCode,
-        reference,
-        method: withdrawMethod,
-      }),
+    // The 2-minute limit was claimed by WithdrawalRateLimitInterceptor before this ran; nothing to record here.
+    await bestEffort(
+      this.logger,
+      `Withdrawal notification for ${reference}`,
+      () =>
+        this.notifications.notify({
+          kind: 'withdraw.initiated',
+          userId,
+          fiatTransactionId: withdrawal.id,
+        }),
     );
 
     return {
@@ -746,6 +762,7 @@ export class PayService {
     fee: Prisma.Decimal,
     payoutAccount: PayoutAccountRecord,
     withdrawMethod: WithdrawMethodKey,
+    providerAccount: string,
   ): Promise<FiatTransaction> {
     const reference = generateReference('WDR');
     const transactionGroupId = generateReference('TCX');
@@ -770,6 +787,7 @@ export class PayService {
           transactionGroupId,
           counterpartyLabel,
           provider: 'flutterWave',
+          providerAccount,
           customer: {
             id: ctx.userId,
             firstName: ctx.firstName,
@@ -807,6 +825,7 @@ export class PayService {
 
   private submitPayout(
     withdrawal: FiatTransaction,
+    providerAccount: string,
     ctx: PayUserContext,
     payoutAccount: PayoutAccountRecord,
     withdrawMethod: WithdrawMethodKey,
@@ -818,6 +837,7 @@ export class PayService {
     if (withdrawMethod === 'bank_transfer') {
       return this.flutterWave.initiateTransfer({
         reference,
+        providerAccount,
         amount,
         currency,
         beneficiaryName: payoutAccount.accountName,
@@ -835,6 +855,7 @@ export class PayService {
 
     return this.flutterWave.initiateDirectMobileMoneyTransfer({
       reference,
+      providerAccount,
       amount,
       currency,
       narration,
@@ -955,7 +976,9 @@ export class PayService {
     }
   }
 
-  private resolveWithdrawMethodKey(methodType: string | undefined): WithdrawMethodKey {
+  private resolveWithdrawMethodKey(
+    methodType: string | undefined,
+  ): WithdrawMethodKey {
     switch (methodType) {
       case PaymentMethodType.BANK_TRANSFER:
       case 'BANK_TRANSFER':
@@ -1067,6 +1090,4 @@ export class PayService {
       hasMobileMoneyAccount: profile.hasMobileMoneyAccount ?? false,
     };
   }
-
-
 }

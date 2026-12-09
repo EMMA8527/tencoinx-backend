@@ -19,12 +19,16 @@ import {
   PayTxType,
 } from '../pay/constants/pay.enums';
 import { postFiatEntries } from '../pay/ledger/fiat-ledger';
-import { settleFiatWithdrawal } from '../pay/ledger/fiat-withdrawal';
+import { applyVerifiedTransfer } from '../pay/ledger/fiat-withdrawal';
 import type {
   DojahWebhook,
   FlutterWaveWebhook,
   OpenXSwitchWebhook,
 } from './dto/webhook.dto';
+import {
+  isOurTransferReference,
+  ourTransferReference,
+} from '../../services/flutterwave/flutterwave-reference';
 
 @Injectable()
 export class WebhookService {
@@ -220,12 +224,10 @@ export class WebhookService {
     }
 
     await bestEffort(this.logger, `Deposit notification for ${reference}`, () =>
-      this.notifications.notifyDepositCredited({
+      this.notifications.notify({
+        kind: 'deposit.credited',
         userId: user.id,
-        amount: fiatString(amount),
-        currency,
-        reference,
-        method: method === 'bank_transfer' ? 'bank' : 'mobile_money',
+        fiatTransactionId: transactionId,
       }),
     );
 
@@ -251,7 +253,7 @@ export class WebhookService {
 
   private async handleFlutterWaveTransfer(transferId: string) {
     const verified = await this.flutterWaveService.getTransfer(transferId);
-    const { reference, status } = verified;
+    const { reference } = verified;
 
     if (String(verified.id) !== transferId) {
       throw new BadRequestException(
@@ -259,11 +261,15 @@ export class WebhookService {
       );
     }
 
+    // Sandbox transfers carry `<ours>_PMCKDU_<n>` (B48); the same rule as the reconciler's.
     const withdrawal = await this.prisma.fiatTransaction.findUnique({
-      where: { reference },
+      where: { reference: ourTransferReference(reference) },
     });
 
-    if (withdrawal?.type !== PayTxType.WITHDRAW) {
+    if (
+      withdrawal?.type !== PayTxType.WITHDRAW ||
+      !isOurTransferReference(reference, withdrawal.reference)
+    ) {
       this.logger.warn(
         `[FlutterWave Webhook] No withdrawal found for transfer reference=${reference}`,
       );
@@ -272,82 +278,48 @@ export class WebhookService {
       );
     }
 
-    if (
-      !withdrawal.amount.equals(verified.amount) ||
-      withdrawal.currency !== verified.currency
-    ) {
-      this.logger.error(
-        `[FlutterWave Webhook] transfer ${verified.id} does not match withdrawal ${reference}: got ${verified.amount} ${verified.currency}`,
-      );
-      throw new BadRequestException(
-        'FlutterWave transfer does not match the withdrawal',
-      );
-    }
-
-    if (status !== 'SUCCESSFUL' && status !== 'FAILED') {
-      this.logger.log(
-        `[FlutterWave Webhook] transfer ${reference} still open: status=${status}`,
-      );
-      return {
-        message: 'Transfer is not final',
-        reference,
-        transactionId: withdrawal.id,
-      };
-    }
-
-    const completed = status === 'SUCCESSFUL';
-    const settled = await settleFiatWithdrawal(this.prisma, withdrawal, {
-      result: completed ? 'completed' : 'failed',
-      message:
-        verified.complete_message ??
-        (completed ? 'Transaction was successful' : 'Transaction failed'),
-      details: {
-        providerTransactionId: String(verified.id),
-        providerReference: reference,
-        narration: verified.narration,
-        requiresApproval: verified.requires_approval,
-        approved: verified.is_approved,
-        metaData: verified.raw,
+    const applied = await applyVerifiedTransfer(
+      {
+        prisma: this.prisma,
+        notifications: this.notifications,
+        logger: this.logger,
       },
-    });
-
-    if (!settled) {
-      if (completed && withdrawal.status === PayTxStatus.FAILED) {
-        this.logger.error(
-          `[FlutterWave Webhook] withdrawal ${reference} was refunded but FlutterWave reports it paid`,
-        );
-      }
-      return { transactionId: withdrawal.id, alreadyProcessed: true };
-    }
-
-    const notice = {
-      userId: withdrawal.userId,
-      amount: fiatString(withdrawal.amount),
-      currency: withdrawal.currency,
-      reference,
-    };
-    await bestEffort(
-      this.logger,
-      `Withdrawal notification for ${reference}`,
-      () =>
-        completed
-          ? this.notifications.notifyWithdrawCompleted({
-              ...notice,
-              method:
-                withdrawal.method === PayTxMethod.MOBILE_MONEY
-                  ? 'mobile_money'
-                  : 'bank_transfer',
-            })
-          : this.notifications.notifyWithdrawFailed(notice),
+      withdrawal,
+      verified,
     );
 
-    return {
-      message: completed
-        ? 'Withdrawal completed'
-        : 'Withdrawal failed and funds refunded',
-      reference,
-      transactionId: withdrawal.id,
-    };
+    switch (applied.outcome) {
+      case 'mismatch':
+        throw new BadRequestException(
+          'FlutterWave transfer does not match the withdrawal',
+        );
+      case 'open':
+        this.logger.log(
+          `[FlutterWave Webhook] transfer ${reference} still open: status=${applied.status}`,
+        );
+        return {
+          message: 'Transfer is not final',
+          reference,
+          transactionId: withdrawal.id,
+        };
+      case 'already-closed':
+        return { transactionId: withdrawal.id, alreadyProcessed: true };
+      case 'settled':
+        return {
+          message:
+            applied.result === 'completed'
+              ? 'Withdrawal completed'
+              : 'Withdrawal failed and funds refunded',
+          reference,
+          transactionId: withdrawal.id,
+        };
+      default: {
+        const unreachable: never = applied;
+        throw new Error(
+          `Unhandled transfer outcome ${JSON.stringify(unreachable)}`,
+        );
+      }
+    }
   }
 
   handleCryptoWebhook(event: OpenXSwitchWebhook) {

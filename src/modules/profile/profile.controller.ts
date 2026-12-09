@@ -1,3 +1,4 @@
+import { AuthThrottle } from '../../common/throttle/auth-throttle.decorator';
 import {
   Body,
   Controller,
@@ -49,21 +50,29 @@ import { type AuthRequest } from 'src/common/types/guards.types';
 @Controller('profile')
 @UseGuards(AuthGuard)
 export class ProfileController {
-  constructor(private readonly profileService: ProfileService) { }
+  constructor(private readonly profileService: ProfileService) {}
 
   @Post('phone-number/otp')
+  @AuthThrottle('otpSend', 'session')
   @ApiOperation({ summary: 'Request OTP to phone number' })
   @ApiOkResponse({ type: MessageResponseDto })
   @ApiUnauthorizedResponse({ type: ApiErrorResponseDto })
-  requestPhoneNumberOTP(@Req() req: AuthRequest, @Body() dto: RequestPhoneNumberOTPDto) {
+  requestPhoneNumberOTP(
+    @Req() req: AuthRequest,
+    @Body() dto: RequestPhoneNumberOTPDto,
+  ) {
     return this.profileService.requestPhoneNumberOTP(req.user.id, dto);
   }
 
   @Post('phone-number/verify')
+  @AuthThrottle('otpVerify', 'session')
   @ApiOperation({ summary: 'Verify Phone number OTP' })
   @ApiOkResponse({ type: MessageResponseDto })
   @ApiUnauthorizedResponse({ type: ApiErrorResponseDto })
-  verifyPhoneNumber(@Req() req: AuthRequest, @Body() dto: VerifyPhoneNumberOTPDto,) {
+  verifyPhoneNumber(
+    @Req() req: AuthRequest,
+    @Body() dto: VerifyPhoneNumberOTPDto,
+  ) {
     return this.profileService.verifyPhoneNumber(req.user.id, dto);
   }
 
@@ -119,10 +128,7 @@ export class ProfileController {
   @ApiCreatedResponse({ type: PayoutAccountResponseDto })
   @ApiBadRequestResponse({ type: ApiErrorResponseDto })
   @ApiUnauthorizedResponse({ type: ApiErrorResponseDto })
-  addBackAccount(
-    @Req() req: AuthRequest,
-    @Body() dto: AddPayoutAccountDto,
-  ) {
+  addBackAccount(@Req() req: AuthRequest, @Body() dto: AddPayoutAccountDto) {
     return this.profileService.addBackAccount(req.user.id, dto);
   }
 
@@ -133,10 +139,7 @@ export class ProfileController {
   @ApiCreatedResponse({ type: PayoutAccountResponseDto })
   @ApiBadRequestResponse({ type: ApiErrorResponseDto })
   @ApiUnauthorizedResponse({ type: ApiErrorResponseDto })
-  addMobileMoney(
-    @Req() req: AuthRequest,
-    @Body() dto: AddMobileMoneyDto,
-  ) {
+  addMobileMoney(@Req() req: AuthRequest, @Body() dto: AddMobileMoneyDto) {
     return this.profileService.addMobileMoney(req.user.id, dto);
   }
 
@@ -154,9 +157,12 @@ export class ProfileController {
     return this.profileService.deletePayoutAccount(req.user.id, id);
   }
 
+  // PUT is the original route; POST (below) is the same action. One route decorator per handler: Nest keeps only the last.
   @Put('push-notification-token')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Create or update push notification token' })
+  @ApiOperation({
+    summary: 'Register the FCM push token of the device this session runs on',
+  })
   @ApiOkResponse({ type: ApiSuccessResponseDto })
   @ApiNotFoundResponse({ type: ApiErrorResponseDto })
   @ApiUnauthorizedResponse({ type: ApiErrorResponseDto })
@@ -164,7 +170,26 @@ export class ProfileController {
     @Req() req: AuthRequest,
     @Body() dto: UpdatePushNotificationTokenDto,
   ) {
-    return this.profileService.upsertPushNotificationToken(req.user.id, dto);
+    return this.profileService.upsertPushNotificationToken(
+      req.user.id,
+      req.session?.device?.id ?? null,
+      dto,
+    );
+  }
+
+  @Post('push-notification-token')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Register the FCM push token of the device this session runs on',
+  })
+  @ApiOkResponse({ type: ApiSuccessResponseDto })
+  @ApiNotFoundResponse({ type: ApiErrorResponseDto })
+  @ApiUnauthorizedResponse({ type: ApiErrorResponseDto })
+  registerPushNotificationToken(
+    @Req() req: AuthRequest,
+    @Body() dto: UpdatePushNotificationTokenDto,
+  ) {
+    return this.upsertPushNotificationToken(req, dto);
   }
 
   @Put('notification')
@@ -201,5 +226,4 @@ export class ProfileController {
   ) {
     return this.profileService.createNotification(req.user.id, dto);
   }
-
 }

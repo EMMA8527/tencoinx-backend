@@ -8,9 +8,17 @@ import { AccountStatus, SessionStatus } from '@prisma/client';
 import { API_MESSAGES } from '../../common/constants/api-messages';
 import { UserEntity } from './entity/user.entity';
 import { PrismaService } from '../../prisma/prisma.service';
-import { hashSecret, createPasswordHash, verifySecret } from '../../utils/crypto.util';
+import {
+  hashSecret,
+  createPasswordHash,
+  verifySecret,
+} from '../../utils/crypto.util';
 import { clientContextFromRequest } from '../../utils/request-context.util';
-import { ChangePasswordDto, ChangePinDto, DeleteAccountDto } from './dto/user.dto';
+import {
+  ChangePasswordDto,
+  ChangePinDto,
+  DeleteAccountDto,
+} from './dto/user.dto';
 import { ForgotPinDto, ResetPinDto } from '../authentication/dto/auth.dto';
 import { Logger } from '@nestjs/common';
 import { OtpService } from 'src/services/otp/otp.service';
@@ -22,6 +30,7 @@ import { formatMoney, parseMoney } from 'src/utils/money.util';
 import { PayService } from '../pay/pay.service';
 import { CryptoService } from '../crypto/crypto.service';
 import { applyPlatformFeeToRate } from '../crypto/utils/trade-rate.util';
+import { PinAttemptService } from '../../common/security/pin-attempts.service';
 
 @Injectable()
 export class UserService {
@@ -34,16 +43,16 @@ export class UserService {
     private readonly payService: PayService,
     private readonly cryptoService: CryptoService,
     private readonly exchangeRateService: ExchangeRateService,
-  ) { }
+    private readonly pinAttempts: PinAttemptService,
+  ) {}
 
   async getMe(userId: string): Promise<UserEntity> {
-
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
       include: {
         profile: true,
-        devices: true
-      }
+        devices: true,
+      },
     });
 
     if (!user) {
@@ -64,7 +73,9 @@ export class UserService {
     const [crypto, rate] = await Promise.all([
       this.cryptoService.getPortfolio(req.user.id),
       this.exchangeRateService.getRate(fiat.currency).catch((error) => {
-        this.logger.warn(`Overview served without an exchange rate: ${error?.message ?? error}`);
+        this.logger.warn(
+          `Overview served without an exchange rate: ${error?.message ?? error}`,
+        );
         return null;
       }),
     ]);
@@ -73,7 +84,8 @@ export class UserService {
     const fiatBalance = parseMoney(fiat.balance);
     const fiatInUsd = usdToLocal ? fiatBalance / usdToLocal : null;
     const cryptoInUsd = crypto.totalInUsd;
-    const toMoney = (value: number | null) => (value === null ? null : formatMoney(value));
+    const toMoney = (value: number | null) =>
+      value === null ? null : formatMoney(value);
     const formattedRate = usdToLocal?.toLocaleString('en-US', {
       minimumFractionDigits: 2,
       maximumFractionDigits: 2,
@@ -95,21 +107,34 @@ export class UserService {
           balanceInLocal: toMoney(usdToLocal ? cryptoInUsd * usdToLocal : null),
         },
         total: {
-          balanceInUsd: toMoney(fiatInUsd === null ? null : fiatInUsd + cryptoInUsd),
-          balanceInLocal: toMoney(usdToLocal ? fiatBalance + cryptoInUsd * usdToLocal : null),
+          balanceInUsd: toMoney(
+            fiatInUsd === null ? null : fiatInUsd + cryptoInUsd,
+          ),
+          balanceInLocal: toMoney(
+            usdToLocal ? fiatBalance + cryptoInUsd * usdToLocal : null,
+          ),
         },
         kyc: fiat.kyc,
         vipTier: fiat.vipTier,
-        exchangeRate: rate && usdToLocal
-          ? {
-            usdToLocal,
-            buy: applyPlatformFeeToRate(rate.buy, req.platformSettings.cryptoBuyFeePercent, 'buy'),
-            sell: applyPlatformFeeToRate(rate.sell, req.platformSettings.cryptoSellFeePercent, 'sell'),
-            formatted: `1 USDT = ${fiat.symbol}${formattedRate}`,
-            usdFormatted: `1 USD = ${fiat.symbol}${formattedRate} ${fiat.currency}`,
-            updatedAt: rate.syncedAt,
-          }
-          : null,
+        exchangeRate:
+          rate && usdToLocal
+            ? {
+                usdToLocal,
+                buy: applyPlatformFeeToRate(
+                  rate.buy,
+                  req.platformSettings.cryptoBuyFeePercent,
+                  'buy',
+                ),
+                sell: applyPlatformFeeToRate(
+                  rate.sell,
+                  req.platformSettings.cryptoSellFeePercent,
+                  'sell',
+                ),
+                formatted: `1 USDT = ${fiat.symbol}${formattedRate}`,
+                usdFormatted: `1 USD = ${fiat.symbol}${formattedRate} ${fiat.currency}`,
+                updatedAt: rate.syncedAt,
+              }
+            : null,
         accountStatus: fiat.accountStatus,
         quickSend: fiat.quickSend,
         actions: ['deposit', 'withdraw', 'send'],
@@ -117,11 +142,8 @@ export class UserService {
     };
   }
 
-  async logout(
-    req: AuthRequest,
-  ): Promise<{ message: string }> {
-
-    const context = clientContextFromRequest(req)
+  async logout(req: AuthRequest): Promise<{ message: string }> {
+    const context = clientContextFromRequest(req);
 
     const { user, sessionId } = req;
 
@@ -151,7 +173,6 @@ export class UserService {
     req: AuthRequest,
     deviceId: string,
   ): Promise<{ message: string }> {
-
     const context = clientContextFromRequest(req);
 
     const { user, sessionId } = req;
@@ -199,10 +220,7 @@ export class UserService {
     return { message: API_MESSAGES.DEVICE_SIGNED_OUT };
   }
 
-  async logoutAllDevices(
-    req: AuthRequest
-  ): Promise<{ message: string }> {
-
+  async logoutAllDevices(req: AuthRequest): Promise<{ message: string }> {
     const context = clientContextFromRequest(req);
 
     const { user, sessionId } = req;
@@ -240,7 +258,6 @@ export class UserService {
     req,
     dto: ChangePasswordDto,
   ): Promise<{ message: string }> {
-
     const { user, sessionId } = req;
 
     const userId = user.id;
@@ -268,7 +285,6 @@ export class UserService {
     const passwordHash = await createPasswordHash(dto.newPassword);
 
     await this.prisma.$transaction(async (tx) => {
-
       const updated = await tx.user.update({
         where: { id: userId },
         data: { passwordHash },
@@ -308,10 +324,9 @@ export class UserService {
   }
 
   async changePin(
-    req,
+    req: AuthRequest,
     dto: ChangePinDto,
   ): Promise<{ message: string }> {
-
     const { user, sessionId } = req;
 
     const userId = user.id;
@@ -319,12 +334,15 @@ export class UserService {
     const context = clientContextFromRequest(req);
 
     if (!user?.pinHash) {
-      throw new BadRequestException(
-        'No PIN is set for this account.',
-      );
+      throw new BadRequestException('No PIN is set for this account.');
     }
 
-    const currentValid = await verifySecret(dto.currentPin, user.pinHash);
+    // Signed in: the money-PIN counter, never the PIN sign-in one.
+    const currentValid = await this.pinAttempts.verifyForMoney(
+      userId,
+      dto.currentPin,
+      user.pinHash,
+    );
     if (!currentValid) {
       throw new UnauthorizedException(API_MESSAGES.INVALID_CREDENTIALS);
     }
@@ -362,7 +380,6 @@ export class UserService {
     req: AuthRequest,
     dto: ForgotPinDto,
   ): Promise<{ message: string }> {
-
     const { user, sessionId } = req;
 
     const userId = user.id;
@@ -383,7 +400,9 @@ export class UserService {
       await this.mailService.sendPinResetCode(
         user.email,
         code,
-        [user.firstName, user.otherName, user.lastName].filter(Boolean).join(' '),
+        [user.firstName, user.otherName, user.lastName]
+          .filter(Boolean)
+          .join(' '),
       );
     } catch (error) {
       this.logger.error(
@@ -409,7 +428,6 @@ export class UserService {
     req: AuthRequest,
     dto: ResetPinDto,
   ): Promise<{ message: string }> {
-
     const { user, sessionId } = req;
 
     const userId = user.id;
@@ -433,9 +451,10 @@ export class UserService {
     const now = new Date();
 
     await this.prisma.$transaction(async (tx) => {
+      // A new PIN: the PIN sign-in hard lock (B20) is lifted with it.
       await tx.user.update({
         where: { id: user.id },
-        data: { pinHash, pinResetAt: now },
+        data: { pinHash, pinResetAt: now, pinSignInLockedAt: null },
       });
 
       await tx.userAuditLog.create({
@@ -449,6 +468,7 @@ export class UserService {
     });
 
     await this.otpService.markVerified(otp.id);
+    await this.pinAttempts.clearAllCounters(user.id);
 
     return { message: API_MESSAGES.PIN_UPDATED };
   }
@@ -457,7 +477,6 @@ export class UserService {
     req: AuthRequest,
     dto: DeleteAccountDto,
   ): Promise<{ message: string }> {
-
     const { user, sessionId } = req;
 
     const userId = user.id;
@@ -509,5 +528,4 @@ export class UserService {
 
     return { message: API_MESSAGES.ACCOUNT_DELETE_SUCCESS };
   }
-
 }

@@ -28,12 +28,25 @@ import {
   type FlutterWaveMobileNetwork,
   type FlutterWavePayoutRequestInput,
   type FlutterWaveResolvedAccount,
+  type FlutterWaveTransferLookup,
   type FlutterWaveTransferResult,
   type FlutterWaveVirtualAccount,
 } from './flutterwave.types';
-import { FLUTTERWAVE_MOBILE_MONEY_BANK_CODES, normalizeCountryCode } from './flutterwave.constants';
+import {
+  FLUTTERWAVE_MOBILE_MONEY_BANK_CODES,
+  normalizeCountryCode,
+} from './flutterwave.constants';
+import { flutterWaveAccountFingerprint } from './flutterwave-account';
+import { isOurTransferReference } from './flutterwave-reference';
 
 const REQUEST_TIMEOUT_MS = 30_000;
+
+/** A date range for list endpoints. Flutterwave takes whole days (YYYY-MM-DD). */
+export type FlutterWaveDateWindow = { from: Date; to: Date };
+
+function utcDay(date: Date): string {
+  return date.toISOString().slice(0, 10);
+}
 
 @Injectable()
 export class FlutterWaveService {
@@ -46,6 +59,16 @@ export class FlutterWaveService {
 
   async getResolvedConfig(): Promise<IFlutterWaveApiKeysConfig> {
     return this.apiKeyService.getFlutterWaveConfig();
+  }
+
+  /**
+   * The environment and account the current keys point at (flutterwave-account.ts). Throws 503 when no key is set, as
+   * every request would.
+   */
+  async accountFingerprint(): Promise<string> {
+    const config = await this.getResolvedConfig();
+    this.assertConfigured(config.secretKey);
+    return flutterWaveAccountFingerprint(config);
   }
 
   async verifyTransaction(
@@ -104,9 +127,67 @@ export class FlutterWaveService {
     const payload: unknown = await this.get(
       `/transfers/${encodeURIComponent(String(transferId))}`,
     );
-    const payloadRecord = this.asUnknownRecord(payload);
-    const data = this.asUnknownRecord(payloadRecord?.data);
+    const transfer = this.parseTransfer(this.asUnknownRecord(payload)?.data);
+    if (!transfer) {
+      throw new BadGatewayException(
+        'FlutterWave returned incomplete transfer verification data',
+      );
+    }
+    return transfer;
+  }
 
+  /**
+   * Looks a payout up by the reference we sent (GET /v3/transfers?reference=&from=&to=). Throws on any request error.
+   *
+   * The date window is always explicit, so a default window on Flutterwave's side (B25/B48: unverified) cannot hide an
+   * old transfer. "none" only when Flutterwave answered with an empty list. If the list holds transfers but none with our
+   * reference, the filter was evidently not applied and our transfer may sit on another page, so that is "unclear", never
+   * "none". Sandbox references come back with a suffix (`<ours>_PMCKDU_1`), which still counts as ours.
+   */
+  async findTransferByReference(
+    reference: string,
+    window: FlutterWaveDateWindow,
+  ): Promise<FlutterWaveTransferLookup> {
+    const query = new URLSearchParams({
+      reference,
+      from: utcDay(window.from),
+      to: utcDay(window.to),
+    });
+    const payload: unknown = await this.get(`/transfers?${query.toString()}`);
+    const data = this.asUnknownRecord(payload)?.data;
+    if (!Array.isArray(data)) {
+      return { kind: 'unclear', reason: 'transfer list has no data array' };
+    }
+    if (data.length === 0) return { kind: 'none' };
+
+    const ours = data.filter((item) => {
+      const itemReference = this.asUnknownRecord(item)?.reference;
+      return (
+        typeof itemReference === 'string' &&
+        isOurTransferReference(itemReference.trim(), reference)
+      );
+    });
+    if (ours.length === 0) {
+      return {
+        kind: 'unclear',
+        reason: `${data.length} transfer(s) listed, none with our reference`,
+      };
+    }
+    if (ours.length > 1) {
+      return {
+        kind: 'unclear',
+        reason: `${ours.length} transfers share our reference`,
+      };
+    }
+    const transfer = this.parseTransfer(ours[0]);
+    return transfer
+      ? { kind: 'found', transfer }
+      : { kind: 'unclear', reason: 'listed transfer is incomplete' };
+  }
+
+  /** A transfer record from the API with every field we act on checked; null when any is missing or malformed. */
+  private parseTransfer(value: unknown): FlutterWaveVerifiedTransfer | null {
+    const data = this.asUnknownRecord(value);
     if (
       !data ||
       typeof data.id !== 'number' ||
@@ -120,9 +201,7 @@ export class FlutterWaveService {
       typeof data.status !== 'string' ||
       !data.status.trim()
     ) {
-      throw new BadGatewayException(
-        'FlutterWave returned incomplete transfer verification data',
-      );
+      return null;
     }
 
     return {
@@ -346,7 +425,7 @@ export class FlutterWaveService {
   async initiateTransfer(
     input: FlutterWavePayoutRequestInput,
   ): Promise<FlutterWaveTransferResult> {
-    return this.submitTransfer('/transfers', input.reference, () => {
+    return this.submitTransfer('/transfers', input, () => {
       const countryCode = normalizeCountryCode(input.countryCode);
       const currency = input.currency.trim().toUpperCase();
       const accountBank =
@@ -391,13 +470,14 @@ export class FlutterWaveService {
     destinationCurrency: string;
     narration?: string;
     reference: string;
+    providerAccount: string;
     firstName: string;
     lastName: string;
     network: string;
     phoneNumber: string;
     countryCode: string;
   }): Promise<FlutterWaveTransferResult> {
-    return this.submitTransfer('/direct-transfers', input.reference, () => {
+    return this.submitTransfer('/direct-transfers', input, () => {
       const countryCode = normalizeCountryCode(input.countryCode);
 
       const body: FlutterWaveMobileMoneyTransferRequest = {
@@ -438,13 +518,14 @@ export class FlutterWaveService {
     destinationCurrency: string;
     narration?: string;
     reference: string;
+    providerAccount: string;
     firstName: string;
     lastName: string;
     network: string;
     phoneNumber: string;
     countryCode: string;
   }): Promise<FlutterWaveTransferResult> {
-    return this.submitTransfer('/direct-transfers', input.reference, () => {
+    return this.submitTransfer('/direct-transfers', input, () => {
       const countryCode = normalizeCountryCode(input.countryCode);
 
       const body: FlutterWaveMobileMoneyTransferRequest = {
@@ -516,10 +597,16 @@ export class FlutterWaveService {
   /**
    * Sends a payout. Throws ProviderRejectedException only when it was definitely not accepted; after any other error the
    * payout may still go through.
+   *
+   * `providerAccount` is the fingerprint recorded on the withdrawal before this call. If the keys changed in between, the
+   * payout is refused unsent, so the account a withdrawal names is always the account it was sent to.
    */
   private async submitTransfer(
     path: '/transfers' | '/direct-transfers',
-    reference: string,
+    {
+      reference,
+      providerAccount,
+    }: { reference: string; providerAccount: string },
     buildBody: () => object,
   ): Promise<FlutterWaveTransferResult> {
     let body: object;
@@ -528,6 +615,11 @@ export class FlutterWaveService {
       body = buildBody();
       config = await this.getResolvedConfig();
       this.assertConfigured(config.secretKey);
+      if (flutterWaveAccountFingerprint(config) !== providerAccount) {
+        throw new ServiceUnavailableException(
+          'Bank services were reconfigured. Please try again.',
+        );
+      }
     } catch (error) {
       // Nothing was sent.
       throw new ProviderRejectedException(

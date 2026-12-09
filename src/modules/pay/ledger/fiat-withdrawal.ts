@@ -4,7 +4,11 @@ import {
   TransactionStatus,
   TransactionType,
 } from '@prisma/client';
+import type { Logger } from '@nestjs/common';
 import { PrismaService } from '../../../prisma/prisma.service';
+import { NotificationService } from '../../../services/notification/notification.service';
+import type { FlutterWaveVerifiedTransfer } from '../../../services/flutterwave/flutterwave.types';
+import { bestEffort } from '../../../utils/best-effort.util';
 import { fiatString } from '../../../utils/decimal.util';
 import {
   logUserActivity,
@@ -93,4 +97,104 @@ export function settleFiatWithdrawal(
 
     return true;
   });
+}
+
+export type FiatSettlementDeps = {
+  prisma: PrismaService;
+  notifications: NotificationService;
+  logger: Logger;
+};
+
+/**
+ * settleFiatWithdrawal, then the customer's notification, sent only when this call closed the row and only after its
+ * transaction committed. Returns false when the row was already closed (a duplicate webhook, or another reconciler run).
+ */
+export async function closeFiatWithdrawal(
+  { prisma, notifications, logger }: FiatSettlementDeps,
+  withdrawal: FiatTransaction,
+  outcome: FiatWithdrawalOutcome,
+): Promise<boolean> {
+  const settled = await settleFiatWithdrawal(prisma, withdrawal, outcome);
+  if (!settled) return false;
+
+  await bestEffort(logger, `Withdrawal notification for ${withdrawal.id}`, () =>
+    notifications.notify({
+      kind:
+        outcome.result === 'completed'
+          ? 'withdraw.completed'
+          : 'withdraw.failed',
+      userId: withdrawal.userId,
+      fiatTransactionId: withdrawal.id,
+    }),
+  );
+  return true;
+}
+
+export type VerifiedTransferResult =
+  /** Amount or currency differ from the withdrawal: nothing was changed, a person must look. */
+  | { outcome: 'mismatch' }
+  /** Not final yet (NEW, PENDING, ...): nothing to do. */
+  | { outcome: 'open'; status: string }
+  | { outcome: 'settled'; result: FiatWithdrawalOutcome['result'] }
+  /** Closed earlier. `paidAfterRefund`: Flutterwave says paid, but we had refunded it. */
+  | { outcome: 'already-closed'; paidAfterRefund: boolean };
+
+/**
+ * Applies a transfer fetched from Flutterwave's API to the withdrawal it belongs to. The one path for the transfer webhook
+ * and the reconciliation job, so they can never disagree. Only SUCCESSFUL completes and only FAILED refunds; the
+ * caller has already matched the transfer to this withdrawal by our reference.
+ */
+export async function applyVerifiedTransfer(
+  deps: FiatSettlementDeps,
+  withdrawal: FiatTransaction,
+  verified: FlutterWaveVerifiedTransfer,
+): Promise<VerifiedTransferResult> {
+  if (
+    !withdrawal.amount.equals(verified.amount) ||
+    withdrawal.currency !== verified.currency
+  ) {
+    deps.logger.error(
+      `Flutterwave transfer ${verified.id} does not match withdrawal ${withdrawal.id}: got ${verified.amount} ${verified.currency}`,
+    );
+    return { outcome: 'mismatch' };
+  }
+
+  const { status } = verified;
+  if (status !== 'SUCCESSFUL' && status !== 'FAILED') {
+    return { outcome: 'open', status };
+  }
+
+  const completed = status === 'SUCCESSFUL';
+  const settled = await closeFiatWithdrawal(deps, withdrawal, {
+    result: completed ? 'completed' : 'failed',
+    message:
+      verified.complete_message ??
+      (completed ? 'Transaction was successful' : 'Transaction failed'),
+    details: {
+      providerTransactionId: String(verified.id),
+      providerReference: verified.reference,
+      narration: verified.narration,
+      requiresApproval: verified.requires_approval,
+      approved: verified.is_approved,
+      metaData: verified.raw,
+    },
+  });
+
+  if (settled) {
+    return { outcome: 'settled', result: completed ? 'completed' : 'failed' };
+  }
+
+  // Read again: the copy we hold may predate the close.
+  const current = await deps.prisma.fiatTransaction.findUnique({
+    where: { id: withdrawal.id },
+    select: { status: true },
+  });
+  const paidAfterRefund =
+    completed && current?.status === TransactionStatus.FAILED;
+  if (paidAfterRefund) {
+    deps.logger.error(
+      `Withdrawal ${withdrawal.id} was refunded but Flutterwave reports transfer ${verified.id} paid`,
+    );
+  }
+  return { outcome: 'already-closed', paidAfterRefund };
 }

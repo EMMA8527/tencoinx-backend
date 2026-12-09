@@ -7,20 +7,28 @@ import {
   Injectable,
   Logger,
   NestInterceptor,
+  ServiceUnavailableException,
   SetMetadata,
   UseInterceptors,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
-import { Observable } from 'rxjs';
+import { catchError, from, Observable, switchMap, throwError } from 'rxjs';
 import { API_MESSAGES } from '../constants/api-messages';
 import { AuthRequest } from '../types/guards.types';
+import { redactForLog } from '../../utils/text.util';
 import {
   WithdrawalRateLimitService,
   type WithdrawalKind,
+  type WithdrawalSlotClaim,
 } from './withdrawal-rate-limit.service';
 
 const WITHDRAWAL_RATE_LIMIT_KEY = 'withdrawal_rate_limit';
 
+/**
+ * Claims the customer's withdrawal slot before the handler runs and keeps it for the window when the withdrawal is
+ * accepted. When the handler throws (validation, insufficient balance, a provider refusal that was refunded) the slot is
+ * given back, so only an accepted withdrawal starts the 2 minutes, as before.
+ */
 @Injectable()
 export class WithdrawalRateLimitInterceptor implements NestInterceptor {
   private readonly logger = new Logger(WithdrawalRateLimitInterceptor.name);
@@ -43,28 +51,41 @@ export class WithdrawalRateLimitInterceptor implements NestInterceptor {
 
     if (!kind || !userId) return next.handle();
 
-    let result: { allowed: boolean; resetAt: number };
+    let claim: WithdrawalSlotClaim;
     try {
-      result = await this.withdrawalRateLimit.canWithdraw(userId, kind);
+      claim = await this.withdrawalRateLimit.claim(userId, kind);
     } catch (error) {
+      // Fail closed: see WithdrawalRateLimitService.
       this.logger.error(
-        `Withdrawal rate limiter unavailable (${kind}), allowing request: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
+        `Withdrawal limiter unavailable (${kind}), refusing the withdrawal: ${redactForLog(error)}`,
       );
-      return next.handle();
+      throw new ServiceUnavailableException(
+        'Withdrawals are temporarily unavailable. Please try again in a few minutes.',
+      );
     }
 
-    if (!result.allowed) {
+    if (!claim.allowed) {
       throw new HttpException(
         API_MESSAGES.WITHDRAWAL_RATE_LIMITED(
-          this.formatRemaining(result.resetAt),
+          this.formatRemaining(claim.resetAt),
         ),
         HttpStatus.TOO_MANY_REQUESTS,
       );
     }
 
-    return next.handle();
+    const { lease } = claim;
+    return next.handle().pipe(
+      catchError((error: unknown) =>
+        from(
+          lease.release().catch((releaseError: unknown) => {
+            // The slot then simply runs out with its TTL.
+            this.logger.warn(
+              `Could not give back the ${kind} withdrawal slot: ${redactForLog(releaseError)}`,
+            );
+          }),
+        ).pipe(switchMap(() => throwError(() => error))),
+      ),
+    );
   }
 
   private formatRemaining(resetAt: number): string {

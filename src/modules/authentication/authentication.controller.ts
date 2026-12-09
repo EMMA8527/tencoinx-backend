@@ -1,3 +1,4 @@
+import { AuthThrottle } from '../../common/throttle/auth-throttle.decorator';
 import {
   Body,
   Controller,
@@ -37,7 +38,7 @@ import { clientContextFromRequest } from 'src/utils/request-context.util';
 @ApiTags('auth')
 @Controller('auth')
 export class AuthenticationController {
-  constructor(private readonly authService: AuthenticationService) { }
+  constructor(private readonly authService: AuthenticationService) {}
 
   @Post('signup')
   @HttpCode(HttpStatus.CREATED)
@@ -56,6 +57,7 @@ export class AuthenticationController {
   }
 
   @Post('signin')
+  @AuthThrottle('login')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Sign in with email and password',
@@ -63,7 +65,8 @@ export class AuthenticationController {
       'Validates credentials and sends a one-time verification code. Use the returned `userId` with `/auth/signin/verify`.',
   })
   @ApiOkResponse({
-    description: 'OTP sent (response is the same whether or not the email exists)',
+    description:
+      'OTP sent (response is the same whether or not the email exists)',
     type: SigninOtpResponseDto,
   })
   @ApiUnauthorizedResponse({
@@ -76,6 +79,7 @@ export class AuthenticationController {
   }
 
   @Post('signin/verify')
+  @AuthThrottle('otpVerify')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Verify sign-in OTP',
@@ -95,6 +99,7 @@ export class AuthenticationController {
   }
 
   @Post('signin/pin')
+  @AuthThrottle('pin')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Sign in with transaction PIN',
@@ -114,6 +119,7 @@ export class AuthenticationController {
   }
 
   @Post('forgot-password')
+  @AuthThrottle('otpSend')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'AuthRequest password reset code',
@@ -127,6 +133,7 @@ export class AuthenticationController {
   }
 
   @Post('reset-password')
+  @AuthThrottle('otpVerify')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Reset password with OTP',
@@ -141,5 +148,4 @@ export class AuthenticationController {
   resetPassword(@Body() dto: ResetPasswordDto, @Req() req: AuthRequest) {
     return this.authService.resetPassword(dto, clientContextFromRequest(req));
   }
-
 }

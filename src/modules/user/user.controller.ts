@@ -1,3 +1,4 @@
+import { AuthThrottle } from '../../common/throttle/auth-throttle.decorator';
 import {
   Body,
   Controller,
@@ -23,7 +24,12 @@ import {
   UserMeResponseDto,
 } from '../../common/dto/api-response.dto';
 import { AuthGuard } from '../../common/guards/auth.guard';
-import { ChangePasswordDto, ChangePinDto, DeleteAccountDto, LogoutDeviceDto } from './dto/user.dto';
+import {
+  ChangePasswordDto,
+  ChangePinDto,
+  DeleteAccountDto,
+  LogoutDeviceDto,
+} from './dto/user.dto';
 import { UserService } from './user.service';
 import { ForgotPinDto, ResetPinDto } from '../authentication/dto/auth.dto';
 import { type AuthRequest } from 'src/common/types/guards.types';
@@ -33,8 +39,7 @@ import { type AuthRequest } from 'src/common/types/guards.types';
 @Controller('user')
 @UseGuards(AuthGuard)
 export class UserController {
-
-  constructor(private readonly userService: UserService) { }
+  constructor(private readonly userService: UserService) {}
 
   @Get('me')
   @ApiOperation({ summary: 'Get authenticated user profile' })
@@ -49,7 +54,10 @@ export class UserController {
   }
 
   @Get('overview')
-  @ApiOperation({ summary: 'Home overview — fiat wallet, crypto holdings, total balance and USD rate' })
+  @ApiOperation({
+    summary:
+      'Home overview — fiat wallet, crypto holdings, total balance and USD rate',
+  })
   @ApiUnauthorizedResponse({ type: ApiErrorResponseDto })
   getOverview(@Req() req: AuthRequest) {
     return this.userService.getOverview(req);
@@ -60,13 +68,12 @@ export class UserController {
   @ApiOperation({ summary: 'Sign out and revoke current session' })
   @ApiOkResponse({ type: MessageResponseDto })
   @ApiUnauthorizedResponse({ type: ApiErrorResponseDto })
-  logout(
-    @Req() req: AuthRequest,
-  ) {
+  logout(@Req() req: AuthRequest) {
     return this.userService.logout(req);
   }
 
   @Post('change-password')
+  @AuthThrottle('login', 'session')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Change password',
@@ -79,17 +86,12 @@ export class UserController {
     type: ApiErrorResponseDto,
   })
   @ApiBadRequestResponse({ type: ApiErrorResponseDto })
-  changePassword(
-    @Body() dto: ChangePasswordDto,
-    @Req() req: AuthRequest,
-  ) {
-    return this.userService.changePassword(
-      req,
-      dto
-    );
+  changePassword(@Body() dto: ChangePasswordDto, @Req() req: AuthRequest) {
+    return this.userService.changePassword(req, dto);
   }
 
   @Post('pin/change')
+  @AuthThrottle('pin', 'session')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Change transaction PIN' })
   @ApiOkResponse({ type: MessageResponseDto })
@@ -101,17 +103,12 @@ export class UserController {
     description: 'Current PIN is incorrect',
     type: ApiErrorResponseDto,
   })
-  changePin(
-    @Body() dto: ChangePinDto,
-    @Req() req: AuthRequest,
-  ) {
-    return this.userService.changePin(
-      req,
-      dto,
-    );
+  changePin(@Body() dto: ChangePinDto, @Req() req: AuthRequest) {
+    return this.userService.changePin(req, dto);
   }
 
   @Post('forgot-pin')
+  @AuthThrottle('otpSend', 'session')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Request PIN reset code',
@@ -125,6 +122,7 @@ export class UserController {
   }
 
   @Post('reset-pin')
+  @AuthThrottle('otpVerify', 'session')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Reset transaction PIN with OTP' })
   @ApiOkResponse({ type: MessageResponseDto })
@@ -137,6 +135,7 @@ export class UserController {
   }
 
   @Post('delete-account')
+  @AuthThrottle('login', 'session')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Delete my account',
@@ -152,20 +151,14 @@ export class UserController {
     description: 'Current password is incorrect',
     type: ApiErrorResponseDto,
   })
-  deleteAccount(
-    @Body() dto: DeleteAccountDto,
-    @Req() req: AuthRequest,
-  ) {
-    return this.userService.deleteAccount(
-      req,
-      dto,
-    );
+  deleteAccount(@Body() dto: DeleteAccountDto, @Req() req: AuthRequest) {
+    return this.userService.deleteAccount(req, dto);
   }
 
   //TODO
   /**
-   * 
-   * 
+   *
+   *
    * Create two endpoints
    * 1. logout a device (should require deviceId of the device to be logged out) - you can handle the rest here
    * 2. logout from all devices (should not require any extra parameter) - you can handle the rest here
@@ -173,35 +166,28 @@ export class UserController {
 
   @Post('device/logout')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Sign out a specific device and revoke its sessions' })
+  @ApiOperation({
+    summary: 'Sign out a specific device and revoke its sessions',
+  })
   @ApiOkResponse({ type: MessageResponseDto })
   @ApiNotFoundResponse({ type: ApiErrorResponseDto })
   @ApiUnauthorizedResponse({ type: ApiErrorResponseDto })
-  logoutDevice(
-    @Body() dto: LogoutDeviceDto,
-    @Req() req: AuthRequest,
-  ) {
-    return this.userService.logoutDevice(
-      req,
-      dto.deviceId,
-    );
+  logoutDevice(@Body() dto: LogoutDeviceDto, @Req() req: AuthRequest) {
+    return this.userService.logoutDevice(req, dto.deviceId);
   }
 
   @Post('logout-all')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Sign out from all devices and revoke every active session' })
+  @ApiOperation({
+    summary: 'Sign out from all devices and revoke every active session',
+  })
   @ApiOkResponse({ type: MessageResponseDto })
   @ApiUnauthorizedResponse({ type: ApiErrorResponseDto })
-  logoutAllDevices(
-    @Req() req: AuthRequest,
-  ) {
-    return this.userService.logoutAllDevices(
-      req,
-    );
+  logoutAllDevices(@Req() req: AuthRequest) {
+    return this.userService.logoutAllDevices(req);
   }
 
   /**
    * TODO; when a user login to a new device that device would not be allowed to withdraw for the first 12 hours
    */
-
 }

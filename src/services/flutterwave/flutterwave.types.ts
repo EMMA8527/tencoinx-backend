@@ -43,6 +43,8 @@ export enum FlutterWavePaymentMethodType {
 
 export type FlutterWavePayoutRequestInput = {
   reference: string;
+  /** The account fingerprint recorded on the withdrawal (flutterwave-account.ts); the payout is refused if keys moved. */
+  providerAccount: string;
   amount: number;
   currency: string;
   beneficiaryName: string;
@@ -148,6 +150,13 @@ export interface FlutterWaveVerifiedTransfer {
   is_approved: boolean;
   raw: Prisma.InputJsonObject;
 }
+
+/** A payout looked up by our reference (FlutterWaveService.findTransferByReference). */
+export type FlutterWaveTransferLookup =
+  | { kind: 'found'; transfer: FlutterWaveVerifiedTransfer }
+  /** Flutterwave answered with an empty list: it holds no transfer with our reference. */
+  | { kind: 'none' }
+  | { kind: 'unclear'; reason: string };
 
 export interface FlutterWaveChargeData {
   id: number;

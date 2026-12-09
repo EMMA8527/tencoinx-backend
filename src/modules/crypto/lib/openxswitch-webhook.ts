@@ -8,6 +8,7 @@ import {
 import { isUUID } from 'class-validator';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { NotificationService } from '../../../services/notification/notification.service';
+import type { CryptoNotificationKind } from '../../../services/notification/notification.event';
 import { bestEffort } from '../../../utils/best-effort.util';
 import { decimalString, parseDecimal } from '../../../utils/decimal.util';
 import { equalsIgnoreCase } from '../../../utils/query.util';
@@ -21,7 +22,7 @@ import {
   lockCryptoWallet,
 } from './crypto-wallet-lock';
 
-type WebhookDeps = {
+export type WebhookDeps = {
   prisma: PrismaService;
   logger: Logger;
   notifications: NotificationService;
@@ -30,7 +31,7 @@ type WebhookDeps = {
 type Json = Record<string, unknown>;
 
 /** A deposit or withdrawal event with every field we rely on checked. */
-type WalletEvent = {
+export type WalletEvent = {
   providerId: string;
   reference: string;
   idempotencyKey: string | null;
@@ -52,7 +53,8 @@ type WalletEvent = {
     contractAddress: string | null;
     isNative: boolean;
     decimals: number;
-    balance: Prisma.Decimal;
+    /** OpenXSwitch's balance at `occurredAt`; null when the source carries none, and then the balance is left as is. */
+    balance: Prisma.Decimal | null;
   };
   params: Json;
 };
@@ -102,7 +104,28 @@ export async function handleOpenXSwitchWebhook(
     return { message: 'Event ignored' };
   }
 
-  const recorded = await prisma.$transaction(async (tx) => {
+  const recorded = await applyWalletEvent(
+    { prisma, logger, notifications },
+    wallet,
+    event,
+  );
+  if (!recorded) return { message: 'Webhook already processed' };
+
+  return { message: 'Webhook processed successfully' };
+}
+
+/**
+ * Records one wallet event under the wallet lock: moves the transaction forward (never back) and saves OpenXSwitch's
+ * balance. The one path for the webhook and the reconciliation job. Returns the transaction when this call moved it, null
+ * when the event changed nothing (replay, late or older event). Notifies only after the commit, and only on a move.
+ */
+export async function applyWalletEvent(
+  { prisma, logger, notifications }: WebhookDeps,
+  wallet: CryptoWallet,
+  event: WalletEvent,
+): Promise<CryptoTransaction | null> {
+  const { token } = event;
+  const moved = await prisma.$transaction(async (tx) => {
     await lockCryptoWallet(tx, wallet.id);
 
     const existing = await findTransaction(tx, wallet, event);
@@ -135,30 +158,51 @@ export async function handleOpenXSwitchWebhook(
       );
     }
 
-    return transaction;
+    return { transaction, ours: Boolean(existing) };
   });
 
-  if (!recorded) return { message: 'Webhook already processed' };
+  if (!moved) return null;
+  const { transaction } = moved;
 
-  if (
-    event.type === TransactionType.DEPOSIT &&
-    event.status === CRYPTO_TX_STATUS.SUCCESS
-  ) {
+  const kind = notificationKind(event, moved.ours);
+  if (kind) {
     await bestEffort(
       logger,
-      `Deposit notification for ${recorded.reference}`,
+      `Crypto notification for ${transaction.reference}`,
       () =>
-        notifications.notifyDepositCrypto({
+        notifications.notify({
+          kind,
           userId: wallet.userId,
-          amount: decimalString(event.amount),
-          currency: token.symbol,
-          network: token.blockchain,
-          reference: recorded.reference,
+          cryptoTransactionId: transaction.id,
         }),
     );
   }
+  return transaction;
+}
 
-  return { message: 'Webhook processed successfully' };
+/** Deposits on success; our own withdrawals when they finish. Pending moves and foreign withdrawals say nothing. */
+function notificationKind(
+  event: WalletEvent,
+  ours: boolean,
+): CryptoNotificationKind | null {
+  if (event.type === TransactionType.DEPOSIT) {
+    return event.status === CRYPTO_TX_STATUS.SUCCESS
+      ? 'crypto.deposit.credited'
+      : null;
+  }
+  if (!ours) return null;
+  switch (event.status) {
+    case CRYPTO_TX_STATUS.SUCCESS:
+      return 'crypto.withdraw.completed';
+    case CRYPTO_TX_STATUS.FAILED:
+      return 'crypto.withdraw.failed';
+    case CRYPTO_TX_STATUS.PENDING:
+      return null;
+    default: {
+      const unreachable: never = event.status;
+      throw new Error(`Unhandled crypto status ${String(unreachable)}`);
+    }
+  }
 }
 
 /**
@@ -263,6 +307,9 @@ async function saveBalance(
   wallet: CryptoWallet,
   { token, occurredAt }: WalletEvent,
 ): Promise<void> {
+  const { balance } = token;
+  if (!balance) return;
+
   const asset = await tx.cryptoWalletAsset.findFirst({
     where: {
       cryptoWalletId: wallet.id,
@@ -283,7 +330,7 @@ async function saveBalance(
         contractAddress: token.contractAddress,
         decimals: token.decimals,
         isNative: token.isNative,
-        balance: token.balance,
+        balance,
         balanceAsOf: occurredAt,
       },
     });
@@ -294,7 +341,7 @@ async function saveBalance(
 
   await tx.cryptoWalletAsset.update({
     where: { id: asset.id },
-    data: { balance: token.balance, balanceAsOf: occurredAt },
+    data: { balance, balanceAsOf: occurredAt },
   });
 }
 

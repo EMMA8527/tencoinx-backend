@@ -68,6 +68,7 @@ CREATE TABLE "users" (
     "pin_hash" TEXT,
     "pin_created_at" TIMESTAMPTZ,
     "pin_reset_at" TIMESTAMPTZ,
+    "pin_sign_in_locked_at" TIMESTAMPTZ,
     "deleted_at" TIMESTAMPTZ,
     "created_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "last_active_at" TIMESTAMPTZ,
@@ -182,6 +183,8 @@ CREATE TABLE "user_devices" (
     "is_first_device" BOOLEAN NOT NULL DEFAULT false,
     "meta_data" JSONB,
     "created_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "push_token" TEXT,
+    "push_token_updated_at" TIMESTAMPTZ,
     "user_id" UUID NOT NULL,
 
     CONSTRAINT "user_devices_pkey" PRIMARY KEY ("id")
@@ -230,6 +233,7 @@ CREATE TABLE "otps" (
     "expires_at" TIMESTAMPTZ,
     "verified_at" TIMESTAMPTZ,
     "created_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "attempts" INTEGER NOT NULL DEFAULT 0,
     "user_id" UUID NOT NULL,
 
     CONSTRAINT "otps_pkey" PRIMARY KEY ("id")
@@ -459,6 +463,10 @@ CREATE TABLE "crypto_transactions" (
     "transaction_meta_data" JSONB,
     "webhook_meta_data" JSONB,
     "meta_data" JSONB,
+    "reconcile_attempts" INTEGER NOT NULL DEFAULT 0,
+    "next_reconcile_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "needs_review" BOOLEAN NOT NULL DEFAULT false,
+    "review_reason" TEXT,
     "created_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updated_at" TIMESTAMPTZ,
     "user_id" UUID NOT NULL,
@@ -485,6 +493,7 @@ CREATE TABLE "fiat_transactions" (
     "provider_transaction_id" TEXT,
     "provider_reference" TEXT,
     "processor_response" TEXT,
+    "provider_account" TEXT,
     "payment_type" TEXT,
     "authorization_model" TEXT,
     "narration" TEXT,
@@ -502,6 +511,10 @@ CREATE TABLE "fiat_transactions" (
     "meta_data" JSONB,
     "confirmed" BOOLEAN,
     "confirmed_at" TIMESTAMPTZ,
+    "reconcile_attempts" INTEGER NOT NULL DEFAULT 0,
+    "next_reconcile_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "needs_review" BOOLEAN NOT NULL DEFAULT false,
+    "review_reason" TEXT,
     "created_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updated_at" TIMESTAMPTZ,
     "user_id" UUID NOT NULL,
@@ -541,6 +554,7 @@ CREATE TABLE "notifications" (
     "read" BOOLEAN NOT NULL DEFAULT false,
     "meta_data" JSONB,
     "created_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "dedupe_key" TEXT,
     "user_id" UUID NOT NULL,
 
     CONSTRAINT "notifications_pkey" PRIMARY KEY ("id")
@@ -828,6 +842,9 @@ CREATE INDEX "user_profiles_kyc_status_idx" ON "user_profiles"("kyc_status");
 CREATE INDEX "kyc_histories_user_id_created_at_idx" ON "kyc_histories"("user_id", "created_at");
 
 -- CreateIndex
+CREATE UNIQUE INDEX "user_devices_push_token_key" ON "user_devices"("push_token");
+
+-- CreateIndex
 CREATE UNIQUE INDEX "user_devices_user_id_device_id_key" ON "user_devices"("user_id", "device_id");
 
 -- CreateIndex
@@ -924,6 +941,9 @@ CREATE INDEX "crypto_transactions_type_created_at_idx" ON "crypto_transactions"(
 CREATE INDEX "crypto_transactions_created_at_idx" ON "crypto_transactions"("created_at");
 
 -- CreateIndex
+CREATE INDEX "crypto_transactions_type_status_needs_review_next_reconcile_idx" ON "crypto_transactions"("type", "status", "needs_review", "next_reconcile_at", "id");
+
+-- CreateIndex
 CREATE UNIQUE INDEX "crypto_transactions_user_id_idempotency_key_key" ON "crypto_transactions"("user_id", "idempotency_key");
 
 -- CreateIndex
@@ -957,10 +977,16 @@ CREATE INDEX "fiat_transactions_status_created_at_idx" ON "fiat_transactions"("s
 CREATE INDEX "fiat_transactions_created_at_idx" ON "fiat_transactions"("created_at");
 
 -- CreateIndex
+CREATE INDEX "fiat_transactions_type_status_needs_review_next_reconcile_a_idx" ON "fiat_transactions"("type", "status", "needs_review", "next_reconcile_at", "id");
+
+-- CreateIndex
 CREATE INDEX "fiat_balance_histories_transaction_id_idx" ON "fiat_balance_histories"("transaction_id");
 
 -- CreateIndex
 CREATE UNIQUE INDEX "fiat_balance_histories_user_id_currency_sequence_key" ON "fiat_balance_histories"("user_id", "currency", "sequence");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "notifications_dedupe_key_key" ON "notifications"("dedupe_key");
 
 -- CreateIndex
 CREATE INDEX "notifications_user_id_created_at_idx" ON "notifications"("user_id", "created_at");
@@ -1147,6 +1173,7 @@ ALTER TABLE "crypto_trade_transactions" ADD CONSTRAINT "crypto_trade_transaction
 
 -- AddForeignKey
 ALTER TABLE "quidax_ramp_quotes" ADD CONSTRAINT "quidax_ramp_quotes_user_id_fkey" FOREIGN KEY ("user_id") REFERENCES "users"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+
 
 
 
