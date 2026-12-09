@@ -4,11 +4,14 @@ import { PlatformSettingsService } from 'src/services/platform-settings/platform
 export interface ApiKeyConfig {
   flutterWaveBaseUrl: string;
   flutterWaveSecretKey: string;
+  flutterWaveWebhookSecret: string;
   openxswitchApiKey: string;
   openxswitchAccountId: string;
+  openxswitchWebhookSecret: string;
   dojahWidgetId: string;
   dojahAppId: string;
   dojahSecretKey: string;
+  dojahWebhookSecret: string;
   dojahBaseUrl: string;
   yellowcardBaseUrl: string;
   yellowcardApiKey: string;
@@ -18,6 +21,9 @@ export interface ApiKeyConfig {
   termiiApiKey: string;
   termiiSenderId: string;
 }
+
+/** Providers that send us webhooks. */
+export type WebhookProvider = 'flutterWave' | 'openxswitch' | 'dojah';
 
 export interface PublicSettings {
   dojah_widget_id: string | null;
@@ -127,11 +133,14 @@ export class ApiKeyService {
     return {
       flutterWaveBaseUrl,
       flutterWaveSecretKey,
+      flutterWaveWebhookSecret: doc.flutterWaveWebhookSecret?.trim() || '',
       openxswitchApiKey,
       openxswitchAccountId,
+      openxswitchWebhookSecret: doc.openxswitchWebhookSecret?.trim() || '',
       dojahWidgetId,
       dojahAppId,
       dojahSecretKey,
+      dojahWebhookSecret: doc.dojahWebhookSecret?.trim() || '',
       dojahBaseUrl,
       yellowcardBaseUrl,
       yellowcardApiKey,
@@ -141,6 +150,12 @@ export class ApiKeyService {
       termiiApiKey,
       termiiSenderId,
     };
+  }
+
+  /** Secret used to check a provider's webhooks; empty when it is not configured. */
+  async getWebhookSecret(provider: WebhookProvider): Promise<string> {
+    const keys = await this.getApiKeys();
+    return keys[`${provider}WebhookSecret`];
   }
 
   async getFlutterWaveConfig(): Promise<IFlutterWaveApiKeysConfig> {

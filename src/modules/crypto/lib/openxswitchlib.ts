@@ -1,11 +1,7 @@
-import { HttpClient, httpMethods } from "src/services/http-client";
-import { CryptoWalletBalanceEntity, CryptoWalletEntity, EndUserEntity, OpenXSwitchFeeEstimate, OpenXSwitchTransactionObject, OpenXSwitchWebhookEvent } from "./types";
-import { hash, randomUUID } from "crypto";
-import { PrismaService } from "src/prisma/prisma.service";
-import { Logger } from "@nestjs/common";
-import { Prisma, TransactionType } from "@prisma/client";
-import { logUserActivity, USER_ACTIVITY } from 'src/utils/user-activity.util';
-import { NotificationService } from 'src/services/notification/notification.service';
+import { HttpClient } from "src/services/http-client";
+import { CryptoWalletBalanceEntity, CryptoWalletEntity, EndUserEntity, OpenXSwitchFeeEstimate, OpenXSwitchTransactionObject } from "./types";
+import { randomUUID } from "crypto";
+import { ProviderRejectedException } from "src/common/errors/provider-rejected.exception";
 
 export type OpenXSwitchConfig = { API_KEY: string; ACCOUNT_ID: string };
 export type OpenXSwitchConfigResolver = () => Promise<OpenXSwitchConfig>;
@@ -125,8 +121,16 @@ export class OpenXSwitchLib {
 
     }
 
+    /** Throws ProviderRejectedException when nothing was sent, so the caller can release the held amount. */
     async withdrawCrypto(payload: { idempotencyKey: string; walletId: string; address: string; amount: string; tokenSymbol: string; blockchain: string; }): Promise<OpenXSwitchTransactionObject> {
-        await this.ensureConfig();
+        try {
+            await this.ensureConfig();
+        } catch (error) {
+            throw new ProviderRejectedException('Crypto withdrawals are unavailable right now. Please try again later.', { cause: error });
+        }
+        if (!this.API_KEY) {
+            throw new ProviderRejectedException('Crypto withdrawals are unavailable right now. Please try again later.');
+        }
 
         const urlPath = "/v2/transactions/withdraw";
         const body = {
@@ -173,189 +177,4 @@ export class OpenXSwitchLib {
         return { success: true, baseCurrency: base, data };
     }
 
-    async handleWebhooks(
-        prisma: PrismaService,
-        logger: Logger,
-        data: OpenXSwitchWebhookEvent,
-        notifications?: NotificationService,
-    ) {
-
-        const { params } = data;
-
-        const { wallet } = params;
-
-        if (!wallet) return logger.warn('No wallet found in crypto webhook payload');
-
-        const blockchain = wallet.token.blockchain;
-
-        const cryptoWallet = await prisma.cryptoWallet.findFirst({
-            where: {
-                walletId: wallet?.id,
-                chain: {
-                    equals: blockchain,
-                    mode: "insensitive"
-                }
-            },
-            include: {
-                user: true
-            }
-        });
-
-        if (!cryptoWallet) return logger.warn('No crypto wallet found in crypto webhook payload');
-
-        const { txType, status } = data.params;
-
-        const token = wallet.token;
-        const transactionType = txType == "incoming" ? TransactionType.DEPOSIT : TransactionType.WITHDRAW;
-
-        // Create Transaction record
-        const txExist = await prisma.cryptoTransaction.findFirst({
-            where: {
-                hash: {
-                    equals: params.txHash,
-                    mode: "insensitive"
-                },
-                type: transactionType,
-            }
-        });
-
-        const confirmData = {
-            status,
-            confirmed: status?.toLowerCase() === 'success',
-            completedAt: status?.toLowerCase() === 'success' ? new Date() : null,
-        }
-        const isSuccessful = confirmData.confirmed;
-
-        if (txExist) {
-
-            if (txExist.confirmed && txExist.updatedAt) {
-                return logger.warn("Transaction already confirmed");
-            }
-
-            await prisma.cryptoTransaction.update({
-                where: {
-                    id: txExist.id,
-                },
-                data: confirmData,
-            });
-
-        } else {
-
-            const newTxData: Prisma.CryptoTransactionCreateInput = {
-                reference: params.refId,
-                idempotencyKey: params.idempotencyKey,
-
-                tokenName: token.name,
-                tokenSymbol: token.symbol,
-                tokenTicker: params.tokenTicker,
-                blockchain: token.blockchain,
-                protocol: params.protocol,
-                contractAddress: token.tokenAddress,
-                isNative: token.isNative,
-                decimals: token.decimals,
-
-                fromAddress: params.fromAddress,
-                toAddress: params.toAddress,
-                amount: String(params?.amount?.value),
-                totalAmount: String(params?.totalAmount?.value || params?.amount?.value),
-                hash: params.txHash,
-                note: params.note,
-
-                environment: params.environment,
-                network: params.network,
-                type: transactionType,
-
-                // Fee
-                totalFee: params?.totalFee?.value || "0",
-                // networkFee: params.networkFee,
-                // platformFee: params.platformFee,
-
-                confirmation: params.confirmation,
-
-                ...confirmData,
-
-                webhookMetaData: params as any,
-
-                createdAt: new Date(),
-
-                user: { connect: { id: cryptoWallet.userId } },
-                cryptoWallet: { connect: { id: cryptoWallet.id } },
-            };
-
-            const created = await prisma.cryptoTransaction.create({
-                data: newTxData
-            });
-
-            if (transactionType === TransactionType.DEPOSIT) {
-                await logUserActivity(prisma, {
-                    userId: cryptoWallet.userId,
-                    action: USER_ACTIVITY.CRYPTO_DEPOSIT_RECEIVED,
-                    description: `Deposit of ${created.amount} ${token.symbol} on ${token.blockchain} received`,
-                    meta: { reference: created.reference, hash: created.hash },
-                });
-            }
-        }
-
-        // Update wallet balance
-        const asset = await prisma.cryptoWalletAsset.findFirst({
-            where: {
-                cryptoWalletId: cryptoWallet.id,
-                tokenSymbol: {
-                    equals: token.symbol,
-                    mode: "insensitive"
-                },
-                chain: {
-                    equals: token.blockchain,
-                    mode: "insensitive"
-                }
-            }
-        });
-
-        if (!asset) {
-
-            await prisma.cryptoWalletAsset.create({
-                data: {
-                    ticker: `${token.symbol}-${token.blockchain}`,
-                    cryptoWalletId: cryptoWallet.id,
-                    tokenName: token.name,
-                    tokenSymbol: token.symbol,
-                    chain: token.blockchain,
-                    contractAddress: token.tokenAddress,
-                    decimals: token.decimals,
-                    isNative: token.isNative,
-                    balance: String(token.balance.value),
-                    userId: cryptoWallet.userId,
-                },
-            });
-        } else {
-
-            await prisma.cryptoWalletAsset.update({
-                where: {
-                    id: asset.id,
-                },
-                data: {
-                    balance: String(token.balance.value),
-                },
-            });
-
-        }
-
-        if (
-            isSuccessful &&
-            transactionType === TransactionType.DEPOSIT &&
-            notifications
-        ) {
-            await notifications.depositCryptoNotification({
-                userId: cryptoWallet.userId,
-                amount: String(params?.amount?.value || 0),
-                currency: token.symbol,
-                network: token.blockchain,
-                reference: params.refId,
-            });
-        }
-
-        return { message: 'Webhook processed successfully' };
-    }
-
 }
-

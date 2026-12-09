@@ -4,9 +4,12 @@ import {
   Logger,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { redactForLog } from '../../utils/text.util';
 import { ApiKeyService } from '../api-key/api-key.service';
 
 type TermiiJson = Record<string, unknown>;
+
+const REQUEST_TIMEOUT_MS = 15_000;
 
 @Injectable()
 export class TermiiService {
@@ -26,7 +29,7 @@ export class TermiiService {
 
     if (!config.apiKey) {
       this.logger.warn(
-        `[dev sms] verification code for ${to} was not sent (configure Termii in admin integrations or set TERMII_API_KEY)`,
+        `[dev sms] verification code was not sent (configure Termii in admin integrations or set TERMII_API_KEY)`,
       );
       return;
     }
@@ -47,10 +50,6 @@ export class TermiiService {
 
     const messageId = payload.message_id;
 
-    console.log({
-      action: "Send SMS",
-      payload
-    })
     if (!messageId && payload.code !== 'ok') {
       throw new BadGatewayException('Unable to send verification SMS');
     }
@@ -68,17 +67,28 @@ export class TermiiService {
       );
     }
 
-    const response = await fetch(`${baseUrl}/api/${path}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
+    let response: Response;
+    try {
+      response = await fetch(`${baseUrl}/api/${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        // An SMS that cannot be sent in time is reported as failed instead of holding the request open.
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+    } catch (error) {
+      // The error can quote the request URL; log its message only.
+      this.logger.warn(
+        `Termii request ${path} did not complete: ${redactForLog(error)}`,
+      );
+      throw new BadGatewayException('Unable to send SMS. Please try again.');
+    }
 
     const payload = (await response.json().catch(() => ({}))) as TermiiJson;
 
     if (!response.ok) {
       this.logger.warn(
-        `Termii request failed (${response.status}) ${path}: ${JSON.stringify(payload)}`,
+        `Termii request failed (${response.status}) ${path}: ${redactForLog(payload)}`,
       );
       throw new BadGatewayException(
         typeof payload.message === 'string'

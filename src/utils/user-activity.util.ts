@@ -24,7 +24,8 @@ const logger = new Logger('UserActivity');
 
 /**
  * Records a customer activity. Pass the transaction client when inside `$transaction`.
- * Outside a transaction, failures are logged and never break the main flow.
+ * Outside a transaction, failures are logged and never break the main flow. Inside one they are rethrown: Postgres has
+ * already aborted the transaction, so swallowing the error would roll everything back while the caller reports success.
  */
 export async function logUserActivity(
   db: Pick<Prisma.TransactionClient, 'userAuditLog'>,
@@ -39,6 +40,9 @@ export async function logUserActivity(
   try {
     await db.userAuditLog.create({ data });
   } catch (error) {
+    // Prisma removes $connect from transaction clients.
+    const inTransaction = typeof (db as { $connect?: unknown }).$connect !== 'function';
+    if (inTransaction) throw error;
     logger.warn(`Failed to record ${data.action} for ${data.userId}: ${error?.message}`);
   }
 }

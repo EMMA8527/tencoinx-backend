@@ -6,6 +6,7 @@ import {
   HttpCode,
   HttpStatus,
   Param,
+  ParseUUIDPipe,
   Post,
   Put,
   Req,
@@ -148,7 +149,7 @@ export class ProfileController {
   @ApiUnauthorizedResponse({ type: ApiErrorResponseDto })
   deletePayoutAccount(
     @Req() req: AuthRequest,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
   ) {
     return this.profileService.deletePayoutAccount(req.user.id, id);
   }

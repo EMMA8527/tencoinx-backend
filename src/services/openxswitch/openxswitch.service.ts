@@ -1,5 +1,4 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { PrismaService } from 'src/prisma/prisma.service';
 import { ApiKeyService } from '../api-key/api-key.service';
 import { OpenXSwitchLib } from 'src/modules/crypto/lib/openxswitchlib';
 import {
@@ -7,7 +6,6 @@ import {
   CryptoWalletEntity,
   EndUserEntity,
   OpenXSwitchTransactionObject,
-  OpenXSwitchWebhookEvent,
 } from 'src/modules/crypto/lib/types';
 
 @Injectable()
@@ -16,7 +14,6 @@ export class OpenXSwitchService {
   private lib: OpenXSwitchLib;
 
   constructor(
-    private readonly prisma: PrismaService,
     private readonly apiKeyService: ApiKeyService,
   ) {
     this.lib = new OpenXSwitchLib(async () => {
@@ -93,9 +90,5 @@ export class OpenXSwitchService {
       }
       throw error;
     }
-  }
-
-  async handleWebhooks(data: OpenXSwitchWebhookEvent) {
-    return this.lib.handleWebhooks(this.prisma, this.logger, data);
   }
 }

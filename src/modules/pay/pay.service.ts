@@ -7,26 +7,20 @@ import {
 } from '@nestjs/common';
 import {
   BeneficiaryType,
+  FiatTransaction,
   GenericStatus,
   KycStatus,
   PaymentMethodType,
+  Prisma,
+  TransactionStatus,
+  TransactionType,
   User,
   VirtualAccountStatus,
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { FlutterWaveService } from '../../services/flutterwave/flutterwave.service';
-import { WalletTransactionRecord } from '../../common/types/pay-delegates.types';
 import { PayoutAccountRecord } from '../../common/types/payout-account-delegate.types';
-import {
-  addMoney,
-  formatMoney,
-  generateReference,
-  isWithinRange,
-  maskAccountNumber,
-  multiplyMoney,
-  parseMoney,
-  subtractMoney,
-} from '../../utils/money.util';
+import { generateReference, maskAccountNumber } from '../../utils/money.util';
 import {
   DepositMethodKey,
   RecipientSearchKey,
@@ -54,8 +48,19 @@ import { ProfileService } from '../profile/profile.service';
 import { WithdrawalRateLimitService } from '../../common/interceptor/withdrawal-rate-limit.service';
 import { AuthRequest } from 'src/common/types/guards.types';
 import { logUserActivity, USER_ACTIVITY } from 'src/utils/user-activity.util';
-import { FlutterWavePaymentMethodType } from 'src/services/flutterwave/flutterwave.types';
+import {
+  FlutterWavePaymentMethodType,
+  type FlutterWaveTransferResult,
+} from 'src/services/flutterwave/flutterwave.types';
 import { formatUserName } from '../../utils/user-name.util';
+import { ProviderRejectedException } from '../../common/errors/provider-rejected.exception';
+import { bestEffort } from '../../utils/best-effort.util';
+import { fiatPercentage, fiatString, parseDecimal } from '../../utils/decimal.util';
+import { findProfileFiatConfig } from '../../utils/fiat-config.util';
+import { redactForLog } from '../../utils/text.util';
+import { getFiatBalance, postFiatEntries } from './ledger/fiat-ledger';
+import { settleFiatWithdrawal } from './ledger/fiat-withdrawal';
+import { containsIgnoreCase, equalsIgnoreCase } from '../../utils/query.util';
 
 type PayUserContext = {
   userId: string;
@@ -76,10 +81,34 @@ type PayUserContext = {
   lastName: string;
   otherName: string | null;
   username: string | null;
+  phone: string | null;
   hasVirtualAccount: boolean;
   hasMobileMoneyAccount: boolean;
   identityVerified: boolean;
 };
+
+const isTransactionStatus = (value: string): value is TransactionStatus =>
+  Object.hasOwn(TransactionStatus, value);
+
+/** A wallet amount as typed by the customer. More than two decimals is refused, never rounded into a different amount. */
+function parsePayAmount(value: string): Prisma.Decimal {
+  const amount = parseDecimal(value);
+  if (!amount) {
+    throw new BadRequestException('Enter a valid amount');
+  }
+  if (amount.decimalPlaces() > 2) {
+    throw new BadRequestException('Amount can have at most 2 decimal places');
+  }
+  return amount;
+}
+
+/** Outgoing money in the history summary. Failed and cancelled transactions moved nothing, so they are left out. */
+const OUTGOING_TYPES = new Set<TransactionType>([TransactionType.WITHDRAW, TransactionType.SEND]);
+const SETTLED_OR_OPEN = new Set<TransactionStatus>([
+  TransactionStatus.PENDING,
+  TransactionStatus.PROCESSING,
+  TransactionStatus.COMPLETED,
+]);
 
 @Injectable()
 export class PayService {
@@ -98,7 +127,7 @@ export class PayService {
     const { user } = req;
     const userId = user.id;
     const ctx = await this.getUserContext(user);
-    const wallet = await this.getFiatWallet(userId, ctx.currencyCode);
+    const balance = await getFiatBalance(this.prisma, userId, ctx.currencyCode);
 
     if (ctx?.identityVerified) {
       // setup payment account if not exists — provisioning must never break the overview
@@ -119,7 +148,7 @@ export class PayService {
     return {
       currency: ctx.currencyCode,
       symbol: ctx.symbol,
-      balance: wallet.balance,
+      balance,
       kyc: {
         status: ctx.kycStatus,
         level: ctx.kycLevel,
@@ -129,10 +158,6 @@ export class PayService {
       accountStatus: ctx.accountStatus,
       quickSend,
     };
-  }
-
-  async getFiatBalance(userId: string, currency: string): Promise<string> {
-    return (await this.getFiatWallet(userId, currency)).balance;
   }
 
   async getDepositDetails(req: AuthRequest) {
@@ -200,34 +225,30 @@ export class PayService {
     const withdrawMethod = this.resolveWithdrawMethodKey(payoutAccount.methodType);
     this.assertWithdrawMethodSupported(ctx.countryCode, withdrawMethod);
 
+    const amount = parsePayAmount(dto.amount);
     if (
-      !isWithinRange(dto.amount, ctx.minWithdraw, ctx.maxWithdraw)
+      !amount ||
+      !amount.greaterThan(0) ||
+      amount.lessThan(ctx.minWithdraw) ||
+      amount.greaterThan(ctx.maxWithdraw)
     ) {
       throw new BadRequestException(
         `Amount must be between ${ctx.symbol}${ctx.minWithdraw.toLocaleString()} and ${ctx.symbol}${ctx.maxWithdraw.toLocaleString()}`,
       );
     }
 
-    const wallet = await this.getFiatWallet(userId, ctx.currencyCode);
-    const spendableBalance = wallet.balance;
-
-    const amount = parseMoney(dto.amount);
-    const feePercent = req.platformSettings.fiatWithdrawFeePercent;
-    const fee = parseMoney(multiplyMoney(amount, feePercent));
-    const totalDebit = amount + fee;
-
-    if (parseMoney(spendableBalance) < totalDebit) {
-      throw new BadRequestException('Insufficient wallet balance');
+    // Mobile money pays whole units only. Rounding would send a different amount than the one debited.
+    if (withdrawMethod === 'mobile_money' && !amount.isInteger()) {
+      throw new BadRequestException('Mobile money withdrawals must be a whole amount');
     }
 
     return this.withdrawToExternal(
       userId,
       ctx,
       amount,
-      fee,
+      fiatPercentage(amount, req.platformSettings.fiatWithdrawFeePercent),
       payoutAccount,
       withdrawMethod,
-      spendableBalance,
     );
   }
 
@@ -307,23 +328,15 @@ export class PayService {
       throw new BadRequestException('You cannot send money to yourself');
     }
 
-    const amount = parseMoney(dto.amount);
-    if (amount <= 0) {
+    const amount = parsePayAmount(dto.amount);
+    if (!amount?.greaterThan(0)) {
       throw new BadRequestException('Amount must be greater than zero');
     }
 
     //TODO - remove platform fee if required - pls ignore this for now
-    const platformFee = parseMoney(
-      multiplyMoney(amount, SEND_PLATFORM_FEE_PERCENT),
-    );
-    const totalDebit = amount + platformFee;
-
-    const senderWallet = await this.getFiatWallet(userId, ctx.currencyCode);
-    const spendableBalance = senderWallet.balance;
-
-    if (parseMoney(spendableBalance) < totalDebit) {
-      throw new BadRequestException('Insufficient wallet balance');
-    }
+    const platformFee = fiatPercentage(amount, SEND_PLATFORM_FEE_PERCENT);
+    const totalDebit = amount.plus(platformFee);
+    const currency = ctx.currencyCode;
 
     const recipient = await this.prisma.user.findUnique({
       where: { id: dto.receiverId },
@@ -342,28 +355,19 @@ export class PayService {
       throw new NotFoundException('Recipient not found');
     }
 
-    const recipientCurrency = recipient.profile?.currencyCode ?? ctx.currencyCode;
+    // There is no conversion: crediting the same number in another currency would create or destroy money.
+    const recipientCurrency = recipient.profile?.currencyCode;
+    if (recipientCurrency !== currency) {
+      throw new BadRequestException(
+        `You can only send ${currency} to members with a ${currency} wallet. This recipient's wallet is in ${recipientCurrency ?? 'another currency'}.`,
+      );
+    }
 
     const reference = generateReference('SND');
     const transactionGroupId = generateReference('SND-G');
-    const formattedAmount = formatMoney(amount);
-    const formattedFee = formatMoney(platformFee);
-    const formattedTotalDebit = formatMoney(totalDebit);
-
-    const recipientWallet = await this.getFiatWallet(recipient.id, recipientCurrency);
-    const recipientSpendableBalance = recipientWallet.balance;
+    const formattedAmount = fiatString(amount);
 
     await this.prisma.$transaction(async (tx) => {
-
-      const sendAfterBalance = subtractMoney(
-        spendableBalance,
-        formattedTotalDebit,
-      );
-      const recipientAfterBalance = addMoney(
-        recipientSpendableBalance,
-        formattedAmount,
-      );
-
       const sendTransaction = await tx.fiatTransaction.create({
         data: {
           reference,
@@ -371,11 +375,11 @@ export class PayService {
           type: PayTxType.SEND,
           status: PayTxStatus.COMPLETED,
           method: PayTxMethod.TCX_USER,
-          amount: formattedAmount,
-          totalAmount: formattedTotalDebit,
-          fee: formattedFee,
+          amount,
+          totalAmount: totalDebit,
+          fee: platformFee,
           transactionGroupId,
-          currency: ctx.currencyCode,
+          currency,
           description: dto.note ?? 'Member transfer',
           provider: "TENCOINX",
           providerTransactionId: reference,
@@ -390,36 +394,15 @@ export class PayService {
           confirmedAt: new Date(),
           counterpartyId: recipient.id,
           counterpartyLabel: recipient.username ?? formatUserName(recipient),
-          updateAt: new Date(),
+          updatedAt: new Date(),
         },
       });
 
       await logUserActivity(tx, {
         userId,
         action: USER_ACTIVITY.FIAT_TRANSFER_SENT,
-        description: `Sent ${formattedAmount} ${ctx.currencyCode} to ${recipient.username ?? formatUserName(recipient)}`,
+        description: `Sent ${formattedAmount} ${currency} to ${recipient.username ?? formatUserName(recipient)}`,
         meta: { reference, transactionId: sendTransaction.id },
-      });
-
-      // Create sender balance history
-      await tx.fiatBalanceHistory.create({
-        data: {
-          userId,
-          amount: String(totalDebit),
-          rawAmount: String(totalDebit),
-          currency: ctx.currencyCode,
-          decimals: 2,
-          beforeBalance: spendableBalance,
-          afterBalance: sendAfterBalance,
-          transactionSource: PayTxType.SEND,
-          transactionId: sendTransaction.id,
-          transactionGroupId,
-          description: dto.note ?? 'Member transfer',
-          metaData: {
-            transactionId: sendTransaction.id,
-            transactionGroupId: reference,
-          },
-        },
       });
 
       /**
@@ -433,10 +416,10 @@ export class PayService {
           type: PayTxType.RECEIVE,
           status: PayTxStatus.COMPLETED,
           method: PayTxMethod.TCX_USER,
-          amount: formattedAmount,
-          totalAmount: formattedAmount,
-          fee: '0.00',
-          currency: recipientCurrency,
+          amount,
+          totalAmount: amount,
+          fee: 0,
+          currency,
           description: dto.note ?? 'Member transfer received',
           transactionGroupId,
           provider: "TENCOINX",
@@ -450,34 +433,36 @@ export class PayService {
           },
           counterpartyId: userId,
           counterpartyLabel: ctx.username ?? ctx.displayName,
-          updateAt: new Date(),
-          metaData: dto as any,
+          updatedAt: new Date(),
         },
       });
 
-      await tx.fiatBalanceHistory.create({
-        data: {
+      await postFiatEntries(tx, [
+        {
+          userId,
+          currency,
+          direction: 'debit',
+          amount: totalDebit,
+          source: PayTxType.SEND,
+          transactionId: sendTransaction.id,
+          transactionGroupId,
+          reference,
+          description: dto.note ?? 'Member transfer',
+        },
+        {
           userId: recipient.id,
-          amount: String(amount),
-          rawAmount: String(amount),
-          currency: recipientCurrency,
-          decimals: 2,
-          beforeBalance: recipientSpendableBalance,
-          afterBalance: recipientAfterBalance,
-          transactionSource: PayTxType.RECEIVE,
+          currency,
+          direction: 'credit',
+          amount,
+          source: PayTxType.RECEIVE,
           transactionId: recipientTransaction.id,
           transactionGroupId,
+          reference,
           description: dto.note ?? 'Member transfer',
-          metaData: {
-            transactionId: recipientTransaction.id,
-            transactionGroupId: reference,
-          },
         },
-      });
+      ]);
 
     });
-
-    await this.saveSendBeneficiary(userId, recipient);
 
     const senderLabel = recipient.username
       ? `@${recipient.username}`
@@ -485,20 +470,27 @@ export class PayService {
     const receiverLabel = ctx.username ? `@${ctx.username}` : ctx.displayName;
 
     await Promise.all([
-      this.notifications.notifyMoneySent({
-        userId,
-        amount: formattedAmount,
-        currency: ctx.currencyCode,
-        reference,
-        counterpartyLabel: senderLabel,
-      }),
-      this.notifications.notifyMoneyReceived({
-        userId: recipient.id,
-        amount: formattedAmount,
-        currency: recipientCurrency,
-        reference: `${reference}-RCV`,
-        counterpartyLabel: receiverLabel,
-      }),
+      bestEffort(this.logger, `Saving beneficiary for ${reference}`, () =>
+        this.saveSendBeneficiary(userId, recipient),
+      ),
+      bestEffort(this.logger, `Sender notification for ${reference}`, () =>
+        this.notifications.notifyMoneySent({
+          userId,
+          amount: formattedAmount,
+          currency,
+          reference,
+          counterpartyLabel: senderLabel,
+        }),
+      ),
+      bestEffort(this.logger, `Recipient notification for ${reference}`, () =>
+        this.notifications.notifyMoneyReceived({
+          userId: recipient.id,
+          amount: formattedAmount,
+          currency,
+          reference: `${reference}-RCV`,
+          counterpartyLabel: receiverLabel,
+        }),
+      ),
     ]);
 
     return {
@@ -541,24 +533,23 @@ export class PayService {
     };
   }
 
+  /** Start of the current week (Monday), month or year, in UTC like every stored timestamp. */
   private getPeriodStartDate(period?: string): Date | null {
-    if (!period || period === 'all') return null;
     const now = new Date();
-    if (period === 'week') {
-      const start = new Date(now);
-      const day = start.getDay();
-      const daysSinceMonday = day === 0 ? 6 : day - 1;
-      start.setDate(start.getDate() - daysSinceMonday);
-      start.setHours(0, 0, 0, 0);
-      return start;
+    const year = now.getUTCFullYear();
+    const month = now.getUTCMonth();
+    switch (period) {
+      case 'week': {
+        const daysSinceMonday = (now.getUTCDay() + 6) % 7;
+        return new Date(Date.UTC(year, month, now.getUTCDate() - daysSinceMonday));
+      }
+      case 'month':
+        return new Date(Date.UTC(year, month, 1));
+      case 'year':
+        return new Date(Date.UTC(year, 0, 1));
+      default:
+        return null;
     }
-    if (period === 'month') {
-      return new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0);
-    }
-    if (period === 'year') {
-      return new Date(now.getFullYear(), 0, 1, 0, 0, 0);
-    }
-    return null;
   }
 
   async getTransactions(req: AuthRequest, query: TransactionHistoryQueryDto = {}) {
@@ -568,7 +559,7 @@ export class PayService {
     const ctx = await this.getUserContext(user);
     const limit = Math.min(query.limit ?? 10, 100);
 
-    const where: any = { userId };
+    const where: Prisma.FiatTransactionWhereInput = { userId };
     const periodStart = this.getPeriodStartDate(query.period);
     if (periodStart) {
       where.createdAt = { gte: periodStart };
@@ -576,24 +567,32 @@ export class PayService {
 
     if (query.type) where.type = query.type;
     if (query.status && query.status !== 'all') {
-      where.status = query.status.toUpperCase();
+      const status = query.status.toUpperCase();
+      if (!isTransactionStatus(status)) {
+        throw new BadRequestException('Unknown transaction status');
+      }
+      where.status = status;
     }
 
     if (query.search?.trim()) {
       const q = query.search.trim();
       where.OR = [
-        { reference: { contains: q, mode: 'insensitive' } },
-        { description: { contains: q, mode: 'insensitive' } },
-        { note: { contains: q, mode: 'insensitive' } },
-        { senderLabel: { contains: q, mode: 'insensitive' } },
-        { counterpartyLabel: { contains: q, mode: 'insensitive' } },
+        { reference: containsIgnoreCase(q) },
+        { description: containsIgnoreCase(q) },
+        { counterpartyLabel: containsIgnoreCase(q) },
       ];
     }
 
     const page = Math.max(1, Number(query.page) || 1);
     const skip = (page - 1) * limit;
 
-    const [transactions, total, allPeriodTxs] = await Promise.all([
+    const periodWhere: Prisma.FiatTransactionWhereInput = {
+      userId,
+      ...(periodStart ? { createdAt: { gte: periodStart } } : {}),
+    };
+
+    // One row per type and status instead of every transaction in the period: O(1) rows back, whatever the history size.
+    const [transactions, total, periodTotals] = await Promise.all([
       this.prisma.fiatTransaction.findMany({
         where,
         orderBy: { createdAt: 'desc' },
@@ -601,29 +600,25 @@ export class PayService {
         skip,
       }),
       this.prisma.fiatTransaction.count({ where }),
-      this.prisma.fiatTransaction.findMany({
-        where: {
-          userId,
-          ...(periodStart ? { createdAt: { gte: periodStart } } : {}),
-        },
-        select: {
-          totalAmount: true,
-          amount: true,
-          type: true,
-          status: true,
-        },
+      this.prisma.fiatTransaction.groupBy({
+        by: ['type', 'status'],
+        where: periodWhere,
+        _sum: { totalAmount: true },
+        _count: { _all: true },
       }),
     ]);
 
-    let totalSent = 0;
-    let totalReceived = 0;
-    for (const tx of allPeriodTxs) {
-      const amt = Math.abs(parseFloat(tx.totalAmount || tx.amount || '0')) || 0;
-      const isOutgoing = tx.type === 'WITHDRAW' || tx.type === 'SEND';
-      if (isOutgoing) {
-        totalSent += amt;
+    let totalSent = new Prisma.Decimal(0);
+    let totalReceived = new Prisma.Decimal(0);
+    let txCount = 0;
+    for (const group of periodTotals) {
+      txCount += group._count._all;
+      if (!SETTLED_OR_OPEN.has(group.status)) continue;
+      const sum = group._sum.totalAmount ?? new Prisma.Decimal(0);
+      if (OUTGOING_TYPES.has(group.type)) {
+        totalSent = totalSent.plus(sum);
       } else {
-        totalReceived += amt;
+        totalReceived = totalReceived.plus(sum);
       }
     }
 
@@ -640,11 +635,12 @@ export class PayService {
         page,
         limit,
         totalPages: Math.ceil(total / limit),
+        // Numbers, as the app expects; summed exactly as decimals first.
         analytics: {
-          totalSent,
-          totalReceived,
-          netFlow: totalReceived - totalSent,
-          txCount: allPeriodTxs.length,
+          totalSent: totalSent.toNumber(),
+          totalReceived: totalReceived.toNumber(),
+          netFlow: totalReceived.minus(totalSent).toNumber(),
+          txCount,
         },
       },
     };
@@ -669,182 +665,186 @@ export class PayService {
     };
   }
 
+  /**
+   * The withdrawal and its debit are committed before the provider is called, so the money is held whatever happens next.
+   * Only a definite refusal returns it. After a timeout or an unclear answer the withdrawal stays PROCESSING, because the
+   * payout may still go through: the transfer webhook closes it.
+   */
   private async withdrawToExternal(
     userId: string,
     ctx: PayUserContext,
-    amount: number,
-    fee: number,
+    amount: Prisma.Decimal,
+    fee: Prisma.Decimal,
     payoutAccount: PayoutAccountRecord,
     withdrawMethod: WithdrawMethodKey,
-    spendableBalance: string,
   ) {
-
-    const wallet = await this.getFiatWallet(userId, ctx.currencyCode);
-
-    if (!wallet) {
-      throw new NotFoundException('Wallet not found');
-    }
-
-    if (withdrawMethod === 'bank_transfer' && !payoutAccount.bankCode?.trim()
-    ) {
+    if (withdrawMethod === 'bank_transfer' && !payoutAccount.bankCode?.trim()) {
       throw new BadRequestException(
         'Payout account is missing a bank code required for transfer',
       );
     }
 
-    const user = await this.prisma.user.findUnique({
-      where: { id: userId },
-      select: {
-        firstName: true,
-        lastName: true,
-        otherName: true,
-        phone: true,
-      },
-    });
-
-    const totalDebit = amount + fee;
-    const formattedAmount = formatMoney(amount);
-    const formattedFee = formatMoney(fee);
-    const formattedTotal = formatMoney(totalDebit);
-    const reference = generateReference('WDR');
-    const transactionGroupId = generateReference('TCX');
-    const method = this.mapWithdrawMethod(withdrawMethod);
-    const counterpartyLabel = `${payoutAccount.bankName} ${maskAccountNumber(payoutAccount.accountNumber)}`;
-    const countryCode = ctx.countryCode;
-
-    let transaction: WalletTransactionRecord | {} = {}
-
-    const firstName = user?.firstName ?? ctx.displayName;
-    const lastName = [user?.otherName, user?.lastName]
-      .filter(Boolean)
-      .join(' ');
+    const withdrawal = await this.recordWithdrawal(
+      userId,
+      ctx,
+      amount,
+      fee,
+      payoutAccount,
+      withdrawMethod,
+    );
+    const { reference } = withdrawal;
 
     try {
+      const transfer = await this.submitPayout(withdrawal, ctx, payoutAccount, withdrawMethod);
 
-      let transfer: any = {};
-
-      if (withdrawMethod === 'bank_transfer') {
-
-        transfer = await this.flutterWave.initiateTransfer({
-          reference,
-          amount,
-          currency: ctx.currencyCode,
-          beneficiaryName: payoutAccount.accountName,
-          narration: `TenCoinX ${WITHDRAW_METHODS[withdrawMethod].label} withdrawal`,
-          type: withdrawMethod as FlutterWavePaymentMethodType.BANK_TRANSFER,
-          accountNumber: payoutAccount.accountNumber,
-          countryCode,
-          bankCode: payoutAccount.bankCode,
-          mobileMoneyProvider: payoutAccount.bankName,
-          senderName: user ? formatUserName(user) : payoutAccount.accountName,
-          senderCountry: countryCode,
-          senderMobile: user?.phone ?? payoutAccount.accountNumber,
-        });
-
-      } else {
-
-        transfer = await this.flutterWave.initiateDirectMobileMoneyTransfer({
-          reference,
-          amount,
-          currency: ctx.currencyCode,
-          narration: `TenCoinX ${WITHDRAW_METHODS[withdrawMethod].label} withdrawal`,
-          destinationCurrency: ctx.currencyCode,
-          firstName,
-          lastName,
-          network: payoutAccount.bankName,
-          phoneNumber: payoutAccount.accountNumber,
-          countryCode: countryCode,
-        });
-
-      }
-
-      await this.withdrawalRateLimit.recordSuccessfulWithdrawal(
-        userId,
-        'fiat',
-      );
-
-      transaction = await this.prisma.$transaction(async (tx) => {
-
-        const spendableAfterHold = subtractMoney(spendableBalance, formattedTotal);
-
-        const _transaction = await tx.fiatTransaction.create({
+      await bestEffort(this.logger, `Saving the provider answer for ${reference}`, () =>
+        this.prisma.fiatTransaction.updateMany({
+          // The webhook can arrive first; keep what it saved.
+          where: { id: withdrawal.id, confirmedAt: null },
           data: {
-            reference,
-            userId,
-            type: PayTxType.WITHDRAW,
-            status: PayTxStatus.PROCESSING,
-            method,
-            amount: formattedAmount,
-            totalAmount: formattedTotal,
-            fee: formattedFee,
-            currency: ctx.currencyCode,
-            description: `${WITHDRAW_METHODS[withdrawMethod].label} withdrawal`,
-            payoutAccountId: payoutAccount.id,
-            transactionGroupId,
-            counterpartyLabel,
-            provider: 'flutterWave',
-            customer: {
-              id: ctx.userId,
-              firstName: ctx.firstName,
-              lastName: ctx.lastName,
-              otherName: ctx.otherName,
-              userName: ctx.username,
-            },
             providerTransactionId: String(transfer.id),
             metaData: transfer,
           },
-        });
-
-        await logUserActivity(tx, {
-          userId,
-          action: USER_ACTIVITY.FIAT_WITHDRAWAL_REQUESTED,
-          description: `Withdrawal of ${formattedAmount} ${ctx.currencyCode} to ${counterpartyLabel}`,
-          meta: { reference, transactionId: _transaction.id },
-        });
-
-        await tx.fiatBalanceHistory.create({
-          data: {
-            userId,
-            amount: formattedTotal,
-            rawAmount: formattedTotal,
-            currency: ctx.currencyCode,
-            decimals: 2,
-            beforeBalance: spendableBalance,
-            afterBalance: spendableAfterHold,
-            transactionSource: PayTxType.WITHDRAW,
-            transactionId: _transaction.id,
-            transactionGroupId,
-            description: `${WITHDRAW_METHODS[withdrawMethod].label} withdrawal`,
-            metaData: {
-              transactionId: _transaction.id,
-              transactionGroupId: reference,
-            },
-          },
-        });
-
-        return _transaction;
-
-      });
-
+        }),
+      );
     } catch (error) {
-      const reason =
-        error instanceof Error ? error.message : 'FlutterWave transfer failed';
-
-      throw error;
+      if (error instanceof ProviderRejectedException) {
+        this.logger.warn(`Payout ${reference} refused: ${redactForLog(error)}`);
+        await settleFiatWithdrawal(this.prisma, withdrawal, {
+          result: 'failed',
+          message: error.message,
+        });
+        throw error;
+      }
+      this.logger.error(
+        `Payout ${reference} has no clear result, left PROCESSING: ${redactForLog(error)}`,
+      );
     }
 
-    await this.notifications.notifyWithdrawInitiated({
-      userId,
-      amount: formattedAmount,
-      currency: ctx.currencyCode,
-      reference,
-      method: withdrawMethod,
-    });
+    await this.withdrawalRateLimit.recordSuccessfulWithdrawal(userId, 'fiat');
+
+    await bestEffort(this.logger, `Withdrawal notification for ${reference}`, () =>
+      this.notifications.notifyWithdrawInitiated({
+        userId,
+        amount: fiatString(amount),
+        currency: ctx.currencyCode,
+        reference,
+        method: withdrawMethod,
+      }),
+    );
 
     return {
       message: 'Withdrawal initiated successfully',
       data: {},
     };
+  }
+
+  private recordWithdrawal(
+    userId: string,
+    ctx: PayUserContext,
+    amount: Prisma.Decimal,
+    fee: Prisma.Decimal,
+    payoutAccount: PayoutAccountRecord,
+    withdrawMethod: WithdrawMethodKey,
+  ): Promise<FiatTransaction> {
+    const reference = generateReference('WDR');
+    const transactionGroupId = generateReference('TCX');
+    const totalDebit = amount.plus(fee);
+    const counterpartyLabel = `${payoutAccount.bankName} ${maskAccountNumber(payoutAccount.accountNumber)}`;
+    const description = `${WITHDRAW_METHODS[withdrawMethod].label} withdrawal`;
+
+    return this.prisma.$transaction(async (tx) => {
+      const withdrawal = await tx.fiatTransaction.create({
+        data: {
+          reference,
+          userId,
+          type: PayTxType.WITHDRAW,
+          status: PayTxStatus.PROCESSING,
+          method: this.mapWithdrawMethod(withdrawMethod),
+          amount,
+          totalAmount: totalDebit,
+          fee,
+          currency: ctx.currencyCode,
+          description,
+          payoutAccountId: payoutAccount.id,
+          transactionGroupId,
+          counterpartyLabel,
+          provider: 'flutterWave',
+          customer: {
+            id: ctx.userId,
+            firstName: ctx.firstName,
+            lastName: ctx.lastName,
+            otherName: ctx.otherName,
+            userName: ctx.username,
+          },
+        },
+      });
+
+      await postFiatEntries(tx, [
+        {
+          userId,
+          currency: ctx.currencyCode,
+          direction: 'debit',
+          amount: totalDebit,
+          source: PayTxType.WITHDRAW,
+          transactionId: withdrawal.id,
+          transactionGroupId,
+          reference,
+          description,
+        },
+      ]);
+
+      await logUserActivity(tx, {
+        userId,
+        action: USER_ACTIVITY.FIAT_WITHDRAWAL_REQUESTED,
+        description: `Withdrawal of ${fiatString(amount)} ${ctx.currencyCode} to ${counterpartyLabel}`,
+        meta: { reference, transactionId: withdrawal.id },
+      });
+
+      return withdrawal;
+    });
+  }
+
+  private submitPayout(
+    withdrawal: FiatTransaction,
+    ctx: PayUserContext,
+    payoutAccount: PayoutAccountRecord,
+    withdrawMethod: WithdrawMethodKey,
+  ): Promise<FlutterWaveTransferResult> {
+    const { reference, currency } = withdrawal;
+    const amount = withdrawal.amount.toNumber();
+    const narration = `TenCoinX ${WITHDRAW_METHODS[withdrawMethod].label} withdrawal`;
+
+    if (withdrawMethod === 'bank_transfer') {
+      return this.flutterWave.initiateTransfer({
+        reference,
+        amount,
+        currency,
+        beneficiaryName: payoutAccount.accountName,
+        narration,
+        type: FlutterWavePaymentMethodType.BANK_TRANSFER,
+        accountNumber: payoutAccount.accountNumber,
+        countryCode: ctx.countryCode,
+        bankCode: payoutAccount.bankCode,
+        mobileMoneyProvider: payoutAccount.bankName,
+        senderName: ctx.displayName,
+        senderCountry: ctx.countryCode,
+        senderMobile: ctx.phone ?? payoutAccount.accountNumber,
+      });
+    }
+
+    return this.flutterWave.initiateDirectMobileMoneyTransfer({
+      reference,
+      amount,
+      currency,
+      narration,
+      destinationCurrency: currency,
+      firstName: ctx.firstName,
+      lastName: [ctx.otherName, ctx.lastName].filter(Boolean).join(' '),
+      network: payoutAccount.bankName,
+      phoneNumber: payoutAccount.accountNumber,
+      countryCode: ctx.countryCode,
+    });
   }
 
   private async saveSendBeneficiary(
@@ -931,18 +931,15 @@ export class PayService {
   ) {
     switch (searchBy) {
       case 'email':
-        return { email: { equals: query, mode: 'insensitive' as const } };
+        return { email: equalsIgnoreCase(query) };
       case 'phone':
         return { phone: query };
       case 'uid':
-        return { uid: { equals: query, mode: 'insensitive' as const } };
+        return { uid: equalsIgnoreCase(query) };
       case 'username':
       default:
         return {
-          username: {
-            equals: query.replace(/^@/, ''),
-            mode: 'insensitive' as const,
-          },
+          username: equalsIgnoreCase(query.replace(/^@/, '')),
         };
     }
   }
@@ -1043,19 +1040,7 @@ export class PayService {
     const currencyCode = profile.currencyCode ?? 'NGN';
     const countryCode = profile.countryCode ?? 'NG';
 
-    const fiatConfig = await this.prisma.fiatCurrencyConfig.findFirst({
-      where: {
-        OR: [{ currencyCode }, { countryCode }],
-        isActive: true,
-      },
-      select: {
-        symbol: true,
-        minDeposit: true,
-        maxDeposit: true,
-        minWithdraw: true,
-        maxWithdraw: true,
-      },
-    });
+    const fiatConfig = await findProfileFiatConfig(this.prisma, profile);
 
     return {
       userId: user.id,
@@ -1076,25 +1061,12 @@ export class PayService {
       lastName: user.lastName,
       otherName: user.otherName,
       username: user.username,
+      phone: user.phone,
       identityVerified: profile.identityVerified ?? false,
       hasVirtualAccount: profile.hasVirtualAccount ?? false,
       hasMobileMoneyAccount: profile.hasMobileMoneyAccount ?? false,
     };
   }
 
-  private async getFiatWallet(userId: string, currency: string): Promise<{ balance: string }> {
-
-    const latest = await this.prisma.fiatBalanceHistory.findFirst({
-      where: { userId, currency },
-      orderBy: { createdAt: 'desc' },
-    });
-
-    if (latest) {
-      return { balance: latest.afterBalance };
-    }
-
-    return { balance: "0" }
-
-  }
 
 }

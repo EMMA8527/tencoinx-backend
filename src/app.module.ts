@@ -5,7 +5,7 @@ import { PrismaModule } from './prisma/prisma.module';
 import { UserModule } from './modules/user/user.module';
 import { ProfileModule } from './modules/profile/profile.module';
 import { KycModule } from './modules/kyc/kyc.module';
-import { APP_INTERCEPTOR } from '@nestjs/core';
+import { APP_INTERCEPTOR, APP_PIPE } from '@nestjs/core';
 import { ResponseInterceptor } from './common/interceptor/response.interceptor';
 import { MiscModule } from './modules/misc/misc.module';
 import { PayModule } from './modules/pay/pay.module';
@@ -18,6 +18,7 @@ import { PlatformSettingsModule } from './services/platform-settings/platform-se
 import { TradeableAssetModule } from './services/tradeable-asset/tradeable-asset.module';
 import { ExchangeRateModule } from './services/exchange-rate/exchange-rate.module';
 import { MarketModule } from './modules/market/market.module';
+import { StorableTextPipe } from './common/pipes/storable-text.pipe';
 import { AppController } from './app.controller';
 
 @Module({
@@ -41,6 +42,9 @@ import { AppController } from './app.controller';
     MarketModule,
   ],
   controllers: [AppController],
-  providers: [{ provide: APP_INTERCEPTOR, useClass: ResponseInterceptor }],
+  providers: [
+    { provide: APP_INTERCEPTOR, useClass: ResponseInterceptor },
+    { provide: APP_PIPE, useClass: StorableTextPipe },
+  ],
 })
 export class AppModule { }

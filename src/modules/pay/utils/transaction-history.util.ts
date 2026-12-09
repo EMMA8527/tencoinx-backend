@@ -1,5 +1,6 @@
-import type { WalletTransactionRecord } from '../../../common/types/pay-delegates.types';
+import type { FiatTransaction } from '@prisma/client';
 import { PayTxStatus, PayTxType } from '../constants/pay.enums';
+import { fiatString } from '../../../utils/decimal.util';
 
 export type HistoryIcon = 'deposit' | 'withdraw' | 'send' | 'receive';
 
@@ -53,12 +54,12 @@ function formatHandle(label?: string | null): string | null {
   return trimmed.startsWith('@') ? trimmed : `@${trimmed}`;
 }
 
-function isRequestPayment(tx: WalletTransactionRecord): boolean {
+function isRequestPayment(tx: FiatTransaction): boolean {
   const text = `${tx.description ?? ''}`.toLowerCase();
   return text.includes('request');
 }
 
-function resolveTitle(tx: WalletTransactionRecord): string {
+function resolveTitle(tx: FiatTransaction): string {
   const handle = formatHandle(tx.counterpartyLabel);
 
   switch (tx.type) {
@@ -78,7 +79,7 @@ function resolveTitle(tx: WalletTransactionRecord): string {
   }
 }
 
-function resolveSubtitle(tx: WalletTransactionRecord): string {
+function resolveSubtitle(tx: FiatTransaction): string {
   switch (tx.method) {
     case 'BANK_TRANSFER':
       return tx.type === PayTxType.WITHDRAW
@@ -96,7 +97,7 @@ function resolveSubtitle(tx: WalletTransactionRecord): string {
   }
 }
 
-function resolveIcon(tx: WalletTransactionRecord): HistoryIcon {
+function resolveIcon(tx: FiatTransaction): HistoryIcon {
   switch (tx.type) {
     case PayTxType.DEPOSIT:
       return 'deposit';
@@ -111,7 +112,7 @@ function resolveIcon(tx: WalletTransactionRecord): HistoryIcon {
   }
 }
 
-function resolveDirection(tx: WalletTransactionRecord): 'credit' | 'debit' {
+function resolveDirection(tx: FiatTransaction): 'credit' | 'debit' {
   return tx.type === PayTxType.DEPOSIT || tx.type === PayTxType.RECEIVE
     ? 'credit'
     : 'debit';
@@ -151,12 +152,13 @@ function formatSignedAmount(
 }
 
 export function formatTransactionHistoryItem(
-  tx: WalletTransactionRecord,
+  tx: FiatTransaction,
   symbol: string,
 ): TransactionHistoryItem {
   const createdAt =
     tx.createdAt instanceof Date ? tx.createdAt : new Date(tx.createdAt);
   const direction = resolveDirection(tx);
+  const totalAmount = fiatString(tx.totalAmount);
 
   return {
     id: tx.id,
@@ -167,10 +169,10 @@ export function formatTransactionHistoryItem(
     sub: resolveSubtitle(tx),
     status: tx.status,
     statusLabel: resolveStatusLabel(tx.status),
-    amountLocal: tx.amount,
-    totalAmount: tx.totalAmount,
-    fee: tx.fee,
-    formattedAmount: formatSignedAmount(tx.totalAmount, symbol, direction),
+    amountLocal: fiatString(tx.amount),
+    totalAmount,
+    fee: fiatString(tx.fee),
+    formattedAmount: formatSignedAmount(totalAmount, symbol, direction),
     direction,
     currency: tx.currency,
     symbol,

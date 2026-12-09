@@ -1,3 +1,4 @@
+import { redactForLog } from 'src/utils/text.util';
 import { BadRequestException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import {
   YellowCardBuyCryptoRequest,
@@ -262,12 +263,6 @@ export class YellowCardService {
       settlementInfo: this._settlementMetadata({walletAddress, cryptoCurrency, cryptoNetwork}, config)
     };
 
-    console.log({
-      requestData
-    })
-
-    this.logger.debug(`YellowCard buyCrypto request: ${JSON.stringify(requestData)}`);
-
     const path = '/business/receive';
     const headers = this.getAuthHeaders(config, 'POST', path, requestData);
 
@@ -275,7 +270,7 @@ export class YellowCardService {
       const res = await client.post(path, requestData, { headers });
       return res;
     } catch (apiError: any) {
-      this.logger.error(`Error in YellowCard buyCrypto': ${JSON.stringify(apiError)}`);
+      this.logger.error(`YellowCard buyCrypto failed: ${redactForLog(apiError)}`);
       // Return simulated sandbox response so dev/test users can test end-to-end
       throw new BadRequestException(apiError?.message || "Unable to process your purchase right now. Please try again later")
     }
@@ -319,12 +314,6 @@ export class YellowCardService {
       },
     };
 
-    console.log({
-      requestData,
-    })
-
-    this.logger.debug(`YellowCard sellCrypto request: ${JSON.stringify(requestData)}`);
-
     const path = '/business/send';
     const headers = this.getAuthHeaders(config, 'POST', path, requestData);
 
@@ -332,7 +321,7 @@ export class YellowCardService {
       const res = await client.post(path, requestData, { headers });
       return res.data;
     } catch (apiError: any) {
-      this.logger.error(`YellowCard direct API error, returning simulated sandbox trade receipt: ${JSON.stringify(apiError)}`);
+      this.logger.error(`YellowCard sellCrypto failed: ${redactForLog(apiError)}`);
       // Return simulated sandbox response so dev/test users can test end-to-end
       throw new BadRequestException(apiError?.message || "Unable to process your purchase right now. Please try again later")
     }

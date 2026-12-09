@@ -1,4 +1,8 @@
+import { Logger } from "@nestjs/common";
+import { cleanJson, redactForLog } from "../utils/text.util";
 import axios, { AxiosInstance, AxiosRequestConfig, AxiosResponse } from "axios";
+
+const REQUEST_TIMEOUT_MS = 30_000;
 
 export interface HttpClientProviderConfig {
     baseURL: string;
@@ -12,6 +16,7 @@ export type httpMethods = 'get' | 'post';
  * Includes request and response interceptors for logging and error normalization.
  */
 export class HttpClient {
+    private readonly logger = new Logger(HttpClient.name);
     private client: AxiosInstance;
 
     /**
@@ -22,27 +27,26 @@ export class HttpClient {
         this.client = axios.create({
             baseURL: config.baseURL,
             headers: config.headers,
+            timeout: REQUEST_TIMEOUT_MS,
         });
 
         this.setupInterceptors();
     }
 
     private setupInterceptors() {
-        this.client.interceptors.request.use((config) => {
-            // Add logging / tracing if needed
-            // console.log({
-            //     req: config
-            // })
-            return config;
-        });
-
         this.client.interceptors.response.use(
-            (res) => res,
+            (res) => {
+                res.data = cleanJson(res.data);
+                return res;
+            },
             (err) => {
-                // Normalize errors
-                console.log(err?.response?.data)
+                // Normalize errors. The axios error itself carries the request headers and body: never log it.
+                const data = cleanJson(err.response?.data);
+                this.logger.warn(
+                    `${err.config?.method?.toUpperCase()} ${String(err.config?.url).split('?')[0]} failed (${err.response?.status ?? err.code}): ${redactForLog(data)}`,
+                );
                 return Promise.reject({
-                    message: err.response?.data || err.message,
+                    message: data || err.message,
                     status: err.response?.status,
                 });
             }

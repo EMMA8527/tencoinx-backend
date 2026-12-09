@@ -30,7 +30,11 @@ export class PlatformService {
         });
 
         return {
-            data: kycRules
+            data: kycRules.map((rule) => ({
+                ...rule,
+                dailyLimitLocal: rule.dailyLimitLocal?.toNumber() ?? null,
+                monthlyLimitLocal: rule.monthlyLimitLocal?.toNumber() ?? null,
+            }))
         }
     }
 

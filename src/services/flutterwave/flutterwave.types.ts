@@ -1,3 +1,5 @@
+import type { Prisma } from '@prisma/client';
+
 export type FlutterWaveJson = Record<string, any>;
 
 export type FlutterWaveBank = {
@@ -110,13 +112,41 @@ export interface FlutterWaveCustomer {
   created_at: string;
 }
 
+/** A charge as fetched from Flutterwave's API: the only source for what a deposit is worth and who it belongs to. */
 export interface FlutterWaveVerifiedTransaction {
   id: number;
   tx_ref: string;
   flw_ref: string;
   amount: number;
+  /** Upper case. */
   currency: string;
+  /** Lower case; only "successful" is paid. */
   status: string;
+  payment_type?: string;
+  /** Lower case. */
+  customerEmail?: string;
+  processor_response?: string;
+  auth_model?: string;
+  narration?: string;
+  ip?: string;
+  device_fingerprint?: string;
+  raw: Prisma.InputJsonObject;
+}
+
+/** A payout as fetched from Flutterwave's API. */
+export interface FlutterWaveVerifiedTransfer {
+  id: number;
+  reference: string;
+  amount: number;
+  /** Upper case. */
+  currency: string;
+  /** Upper case: NEW, PENDING, SUCCESSFUL or FAILED. */
+  status: string;
+  complete_message?: string;
+  narration?: string;
+  requires_approval: boolean;
+  is_approved: boolean;
+  raw: Prisma.InputJsonObject;
 }
 
 export interface FlutterWaveChargeData {

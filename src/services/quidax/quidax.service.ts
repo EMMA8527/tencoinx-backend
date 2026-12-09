@@ -6,6 +6,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { User } from '@prisma/client';
+import { redactForLog } from '../../utils/text.util';
 import { ApiKeyService } from '../api-key/api-key.service';
 import { HttpClient } from '../http-client';
 import {
@@ -273,16 +274,12 @@ export class QuidaxService {
         },
       };
 
-      console.log({
-        config
-      })
-
       return method === 'GET'
         ? await this.client.get<T>(path, requestConfig)
         : await this.client.post<T>(path, body, requestConfig);
     } catch (error: unknown) {
       const message = this.getErrorMessage(error) || 'Quidax request failed';
-      this.logger.error(`Quidax request failed: ${message}`);
+      this.logger.error(`Quidax ${method} request failed: ${redactForLog(message)}`);
       throw new BadGatewayException(message);
     }
   }
@@ -299,7 +296,7 @@ export class QuidaxService {
     ) {
       const message =
         response?.message || 'Quidax returned an invalid response';
-      this.logger.error(`Quidax response invalid: ${message}`);
+      this.logger.error(`Quidax response invalid: ${redactForLog(message)}`);
       throw new BadGatewayException(message);
     }
   }

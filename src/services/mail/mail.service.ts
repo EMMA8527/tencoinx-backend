@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import nodemailer, { type Transporter } from 'nodemailer';
+import { redactForLog } from '../../utils/text.util';
 import { MAIL_FROM, SMTP_HOST, SMTP_PASSWORD, SMTP_PORT, SMTP_USER } from 'src/common/constants/general';
 
 @Injectable()
@@ -77,13 +78,13 @@ export class MailService {
       } catch (error) {
         const message =
           error instanceof Error ? error.message : 'unknown SMTP error';
-        this.logger.error(`failed to send ${purpose} email to ${to}: ${message}`);
+        this.logger.error(`failed to send ${purpose} email: ${redactForLog(message)}`);
         throw new Error(`could not send ${purpose} code`);
       }
     }
 
     this.logger.warn(
-      `[dev mail] ${purpose} code for ${to} was not sent (configure SMTP_* and MAIL_FROM to send via Mailtrap)`,
+      `[dev mail] ${purpose} code was not sent (configure SMTP_* and MAIL_FROM to send via Mailtrap)`,
     );
 
     /*

@@ -1,4 +1,4 @@
-import { BadRequestException, Inject, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Inject, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { GetAssetsDto, GetTokensDto, GetWalletsDto } from './dto/wallets.dto';
 import { OpenXSwitchLib } from './lib/openxswitchlib';
 import { PrismaService } from 'src/prisma/prisma.service';
@@ -10,6 +10,8 @@ import { formatCryptoTransactionHistoryItem } from './utils/crypto-transaction-h
 import { applyPlatformFeeToRate } from './utils/trade-rate.util';
 import {
     CryptoTradeTransaction,
+    CryptoTransaction,
+    CryptoWallet,
     GenericStatus,
     PaymentMethodType,
     Prisma,
@@ -34,6 +36,13 @@ import {
     QuidaxRampTransaction,
 } from 'src/services/quidax/quidax.interfaces';
 import { createHash, randomUUID } from 'node:crypto';
+import { decimalString, parseDecimal } from 'src/utils/decimal.util';
+import { containsIgnoreCase, equalsIgnoreCase } from 'src/utils/query.util';
+import { bestEffort } from 'src/utils/best-effort.util';
+import { generateReference } from 'src/utils/money.util';
+import { redactForLog } from 'src/utils/text.util';
+import { isDefiniteRefusal, ProviderRejectedException } from 'src/common/errors/provider-rejected.exception';
+import { CRYPTO_TX_STATUS, lockCryptoWallet } from './lib/crypto-wallet-lock';
 
 export interface CryptoPortfolioAsset {
     tokenName: string;
@@ -41,6 +50,8 @@ export interface CryptoPortfolioAsset {
     balance: string;
     balanceInUsd: string;
 }
+
+const isTransactionType = (value: string): value is TransactionType => Object.hasOwn(TransactionType, value);
 
 @Injectable()
 export class CryptoService {
@@ -66,56 +77,32 @@ export class CryptoService {
     /** Crypto holdings grouped by token, valued at live USD prices. */
     async getPortfolio(userId: string): Promise<{ assets: CryptoPortfolioAsset[]; totalInUsd: number }> {
 
-        // Define Aggregation Pipeline
-        const pipeline = [
-            // Stage 1: Filter by userId and optional fields
-            {
-                $match: {
-                    userId: { $oid: userId },
-                }
-            },
-            // Stage 2: Group by tokenSymbol and sum balance
-            {
-                $group: {
-                    _id: "$tokenSymbol",
-                    tokenName: { $first: "$tokenName" }, // Returns tokenName without including it in group key
-                    totalBalance: {
-                        $sum: { $toDouble: "$balance" } // Use $toDecimal for higher precision if supported
-                    }
-                }
-            },
-            // Stage 3: Project clean result shape
-            {
-                $project: {
-                    _id: 0,
-                    tokenSymbol: "$_id",
-                    tokenName: 1,
-                    balance: { $toString: "$totalBalance" }, // Convert back to string if needed
-                }
-            }
-        ];
-
-        // Execute Pipeline (Mongoose example)
-        const result = (await this.prisma.cryptoWalletAsset.aggregateRaw({
-            pipeline: pipeline,
-        })) as any;
+        const holdings = await this.prisma.cryptoWalletAsset.groupBy({
+            by: ['tokenSymbol'],
+            where: { userId },
+            _sum: { balance: true },
+            _min: { tokenName: true },
+            orderBy: { tokenSymbol: 'asc' },
+        });
 
         // Fetch live fiat prices from OpenXSwitch
         const fiatPricesRes = await this.openXSwitchService.getFiatPrices({ baseCurrency: 'USD' }).catch(() => null);
         const livePrices = fiatPricesRes?.data || {};
 
-        const assetsWithUsdBalance: CryptoPortfolioAsset[] = (result ?? []).map((r: any) => {
-            const sym = r?.tokenSymbol?.toUpperCase() || 'USD';
+        const assetsWithUsdBalance: CryptoPortfolioAsset[] = holdings.map((holding) => {
+            const sym = holding.tokenSymbol.toUpperCase();
             let unitPrice = 0;
             if (livePrices[sym]) {
                 unitPrice = Number(livePrices[sym]) || 0;
             } else if (['USDT', 'USDC', 'USD'].includes(sym)) {
                 unitPrice = 1;
             }
-            const balanceInUsd = String(Number(r.balance || 0) * unitPrice);
+            const balance = holding._sum.balance ?? new Prisma.Decimal(0);
             return {
-                ...r,
-                balanceInUsd,
+                tokenName: holding._min.tokenName ?? holding.tokenSymbol,
+                tokenSymbol: holding.tokenSymbol,
+                balance: decimalString(balance),
+                balanceInUsd: String(balance.toNumber() * unitPrice),
             };
         });
 
@@ -133,10 +120,7 @@ export class CryptoService {
         let wallet = await this.prisma.cryptoWallet.findFirst({
             where: {
                 userId,
-                chain: {
-                    equals: payload.chain,
-                    mode: "insensitive"
-                }
+                chain: equalsIgnoreCase(payload.chain)
             }
         })
 
@@ -189,9 +173,7 @@ export class CryptoService {
         const assets = await this.prisma.cryptoWalletAsset.findMany({
             where: {
                 userId: user.id,
-                balance: {
-                    not: "0",
-                },
+                balance: { not: 0 },
             },
         });
 
@@ -209,7 +191,7 @@ export class CryptoService {
             const token = tokensMap.get(asset.tokenSymbol);
             const isBlockchainAlreadyAdded = token?.blockchains?.find((x: any) => x?.name === asset?.chain);
             if (!isBlockchainAlreadyAdded) {
-                token?.blockchains?.push({ name: asset.chain, balance: asset.balance });
+                token?.blockchains?.push({ name: asset.chain, balance: decimalString(asset.balance) });
             }
         }
 
@@ -223,149 +205,206 @@ export class CryptoService {
 
         const user = req.user;
 
-        const tokenSymbol = payload.token?.toUpperCase();
-        const blockchain = payload.chain?.toUpperCase();
-        const address = payload.address;
-        const amount = payload.amount;
-        const idempotencyKey = payload.idempotencyKey;
-        const note = payload.note;
+        const tokenSymbol = payload.token.toUpperCase();
+        const blockchain = payload.chain.toUpperCase();
+        const { address } = payload;
 
-        const txExist = await this.prisma.cryptoTransaction.findFirst({
-            where: {
-                idempotencyKey: {
-                    equals: idempotencyKey,
-                    mode: "insensitive"
-                },
-            }
-        });
-
-        if (txExist) {
-            throw new BadRequestException('Duplicate transaction');
+        const amount = parseDecimal(payload.amount);
+        if (!amount?.greaterThan(0)) {
+            throw new BadRequestException('Amount must be greater than zero');
         }
 
         const wallet = await this.prisma.cryptoWallet.findFirst({
             where: {
                 userId: user.id,
-                chain: {
-                    equals: blockchain,
-                    mode: "insensitive"
-                },
+                chain: equalsIgnoreCase(blockchain),
             }
         });
 
         if (!wallet) throw new BadRequestException('Wallet not found');
 
-        const whereAsset: Prisma.CryptoWalletAssetWhereInput = {
-            cryptoWalletId: wallet.id,
-            tokenSymbol: {
-                equals: payload.token,
-                mode: "insensitive"
-            },
-            chain: {
-                equals: blockchain,
-                mode: "insensitive"
-            }
-        };
-
-        const asset = await this.prisma.cryptoWalletAsset.findFirst({
-            where: whereAsset
-        });
-
-        if (!asset) {
-            throw new BadRequestException('Insufficient balance');
-        }
-
-        if (Number(asset.balance) < Number(amount)) {
-            throw new BadRequestException('Insufficient balance');
-        }
-
-        const tokenName = asset.tokenName;
-        let withdrawalReference = '';
+        const withdrawal = await this.recordWithdrawal(wallet, payload, amount);
+        const { reference } = withdrawal;
 
         try {
-
             const txData = await this.openXSwitchLib.withdrawCrypto({
-                idempotencyKey,
+                // Ours, not the app's: two customers could send the same key. The webhook returns it, and finds the row by it.
+                idempotencyKey: withdrawal.id,
                 walletId: wallet.walletId,
-                address: payload.address,
-                amount: payload.amount,
+                address,
+                amount: decimalString(amount),
                 tokenSymbol,
                 blockchain: payload.chain
-            })
+            });
 
-            await this.withdrawalRateLimit.recordSuccessfulWithdrawal(
-                user.id,
-                'crypto',
+            await bestEffort(this.logger, `Saving the provider answer for ${reference}`, () =>
+                this.prisma.cryptoTransaction.updateMany({
+                    // The webhook can arrive first; keep what it saved.
+                    where: { id: withdrawal.id, providerTransactionId: null },
+                    data: {
+                        providerTransactionId: txData.id,
+                        hash: txData.txHash,
+                        environment: txData.environment,
+                        network: txData.network,
+                        totalFee: parseDecimal(txData.totalFee?.formatted) ?? 0,
+                        transactionMetaData: { ...txData } as unknown as Prisma.InputJsonObject,
+                    },
+                }),
             );
-
-            const ticker = `${tokenName}_${blockchain}`;
-
-            const newTxData = {
-                reference: txData.refId,
-                idempotencyKey: txData.idempotencyKey,
-
-                tokenName: tokenName,
-                tokenSymbol: tokenSymbol,
-                tokenTicker: ticker,
-                blockchain: blockchain,
-                protocol: wallet.protocol,
-                contractAddress: asset.contractAddress,
-                isNative: asset.isNative,
-                decimals: asset.decimals,
-
-                fromAddress: wallet.address,
-                toAddress: address,
-                amount: String(amount),
-                hash: txData.txHash,
-                note: note,
-
-                environment: txData.environment,
-                network: txData.network,
-                type: TransactionType.WITHDRAW,
-
-                totalFee: String(txData?.totalFee?.formatted || 0),
-
-                transactionMetaData: txData as any,
-
-                confirmation: "0",
-
-                status: "pending",
-
-                createdAt: new Date(),
-
-                userId: wallet.userId,
-                cryptoWalletId: wallet.id,
+        } catch (error: unknown) {
+            const refusal = this.withdrawalRefusal(error);
+            if (refusal) {
+                this.logger.warn(`Crypto withdrawal ${reference} refused: ${redactForLog(error)}`);
+                await this.prisma.cryptoTransaction.updateMany({
+                    where: { id: withdrawal.id, status: CRYPTO_TX_STATUS.PENDING, providerTransactionId: null },
+                    // Nothing was sent, so the key is released: the app reuses it when the customer tries again.
+                    data: { status: CRYPTO_TX_STATUS.FAILED, confirmed: false, idempotencyKey: null },
+                });
+                throw refusal;
             }
-
-            await this.prisma.cryptoTransaction.create({
-                data: newTxData
-            });
-
-            await logUserActivity(this.prisma, {
-                userId: wallet.userId,
-                action: USER_ACTIVITY.CRYPTO_WITHDRAWAL_REQUESTED,
-                description: `Withdrawal of ${amount} ${tokenSymbol} on ${blockchain} to ${address}`,
-                meta: { reference: newTxData.reference, hash: newTxData.hash },
-            });
-            withdrawalReference = newTxData.reference;
-
-        } catch (error: any) {
-            const msg = error?.response?.message || error?.message || "Failed to withdraw assets";
-            throw new BadRequestException(msg);
+            // It may still go through. The row stays pending and keeps the amount on hold until the webhook closes it.
+            this.logger.error(`Crypto withdrawal ${reference} has no clear result, left pending: ${redactForLog(error)}`);
         }
 
-        await this.notifications.withdrawCrypto({
-            userId: user.id,
-            amount: String(amount),
-            currency: tokenSymbol,
-            network: blockchain,
-            address,
-            reference: withdrawalReference,
-        });
+        await this.withdrawalRateLimit.recordSuccessfulWithdrawal(user.id, 'crypto');
+
+        await bestEffort(this.logger, `Withdrawal notification for ${reference}`, () =>
+            this.notifications.withdrawCrypto({
+                userId: user.id,
+                amount: decimalString(amount),
+                currency: tokenSymbol,
+                network: blockchain,
+                address,
+                reference,
+            }),
+        );
 
         return {
             data: {}
         }
+    }
+
+    /**
+     * Checks the balance and saves the pending withdrawal before anything is sent. The wallet lock makes simultaneous
+     * requests wait for each other, and withdrawals still pending count as spent.
+     */
+    private async recordWithdrawal(
+        wallet: CryptoWallet,
+        payload: GetWithdrawAssetsDto,
+        amount: Prisma.Decimal,
+    ): Promise<CryptoTransaction> {
+        const { userId } = wallet;
+        const { idempotencyKey, address, note } = payload;
+        const tokenSymbol = payload.token.toUpperCase();
+        const blockchain = payload.chain.toUpperCase();
+
+        try {
+            return await this.prisma.$transaction(async (tx) => {
+                await lockCryptoWallet(tx, wallet.id);
+
+                const duplicate = await tx.cryptoTransaction.findUnique({
+                    where: { userId_idempotencyKey: { userId, idempotencyKey } },
+                    select: { id: true },
+                });
+                if (duplicate) throw new BadRequestException('Duplicate transaction');
+
+                const asset = await tx.cryptoWalletAsset.findFirst({
+                    where: {
+                        cryptoWalletId: wallet.id,
+                        tokenSymbol: equalsIgnoreCase(tokenSymbol),
+                        chain: equalsIgnoreCase(blockchain),
+                    },
+                });
+                if (!asset) throw new BadRequestException('Insufficient balance');
+
+                const available = await this.availableBalance(tx, wallet.id, asset.balance, tokenSymbol, blockchain);
+                if (available.lessThan(amount)) {
+                    throw new BadRequestException('Insufficient balance');
+                }
+
+                if (amount.decimalPlaces() > asset.decimals) {
+                    throw new BadRequestException(`Amount can have at most ${asset.decimals} decimal places`);
+                }
+
+                const withdrawal = await tx.cryptoTransaction.create({
+                    data: {
+                        reference: generateReference('CWD'),
+                        idempotencyKey,
+                        tokenName: asset.tokenName,
+                        tokenSymbol,
+                        tokenTicker: `${asset.tokenName}_${blockchain}`,
+                        blockchain,
+                        protocol: wallet.protocol,
+                        contractAddress: asset.contractAddress,
+                        isNative: asset.isNative,
+                        decimals: asset.decimals,
+                        fromAddress: wallet.address,
+                        toAddress: address,
+                        amount,
+                        note,
+                        type: TransactionType.WITHDRAW,
+                        status: CRYPTO_TX_STATUS.PENDING,
+                        confirmation: '0',
+                        userId,
+                        cryptoWalletId: wallet.id,
+                    },
+                });
+
+                await logUserActivity(tx, {
+                    userId,
+                    action: USER_ACTIVITY.CRYPTO_WITHDRAWAL_REQUESTED,
+                    description: `Withdrawal of ${decimalString(amount)} ${tokenSymbol} on ${blockchain} to ${address}`,
+                    meta: { reference: withdrawal.reference, transactionId: withdrawal.id },
+                });
+
+                return withdrawal;
+            });
+        } catch (error) {
+            // Same key at the same moment from another of the customer's wallets, which the wallet lock does not cover.
+            if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+                throw new BadRequestException('Duplicate transaction');
+            }
+            throw error;
+        }
+    }
+
+    /**
+     * What the customer can still spend: OpenXSwitch's last reported balance minus withdrawals not yet settled. Only a
+     * figure to act on when read under the wallet lock.
+     */
+    private async availableBalance(
+        db: Pick<Prisma.TransactionClient, 'cryptoTransaction'>,
+        cryptoWalletId: string,
+        balance: Prisma.Decimal,
+        tokenSymbol: string,
+        blockchain: string,
+    ): Promise<Prisma.Decimal> {
+        const pending = await db.cryptoTransaction.aggregate({
+            where: {
+                cryptoWalletId,
+                type: TransactionType.WITHDRAW,
+                status: CRYPTO_TX_STATUS.PENDING,
+                tokenSymbol: equalsIgnoreCase(tokenSymbol),
+                blockchain: equalsIgnoreCase(blockchain),
+            },
+            _sum: { amount: true },
+        });
+        return balance.minus(pending._sum.amount ?? 0);
+    }
+
+    /** The error to show when OpenXSwitch definitely refused the withdrawal; null when the result is unclear. */
+    private withdrawalRefusal(error: unknown): ProviderRejectedException | null {
+        if (error instanceof ProviderRejectedException) return error;
+
+        // HttpClient rejects with { status, message }, where message is the response body.
+        const { status, message: body } = (error ?? {}) as { status?: number; message?: unknown };
+        const isProviderAnswer = Boolean(body) && typeof body === 'object';
+        if (!isDefiniteRefusal(status) || (!isProviderAnswer && status !== 429)) return null;
+
+        // Other statuses are about our account or API key, which is not the customer's business.
+        const reason = isProviderAnswer ? (body as { message?: unknown }).message : undefined;
+        const canShow = (status === 400 || status === 422) && typeof reason === 'string';
+        return new ProviderRejectedException(canShow ? reason : 'Unable to process this withdrawal. Please try again later.');
     }
 
     async estimateWithdrawFee(req: AuthRequest, payload: EstimateWithdrawFeeDto) {
@@ -376,7 +415,7 @@ export class CryptoService {
         const wallet = await this.prisma.cryptoWallet.findFirst({
             where: {
                 userId: req.user.id,
-                chain: { equals: payload.chain, mode: 'insensitive' },
+                chain: equalsIgnoreCase(payload.chain),
             },
         });
         if (!wallet) throw new BadRequestException('Wallet not found');
@@ -463,7 +502,7 @@ export class CryptoService {
             const wallet = await this.prisma.cryptoWallet.findFirst({
                 where: {
                     userId: user.id,
-                    chain: { equals: network, mode: 'insensitive' },
+                    chain: equalsIgnoreCase(network),
                 },
             }) ?? await this.createWallet(user, { chain: network } as GetWalletsDto);
             walletAddress = wallet.address;
@@ -588,7 +627,7 @@ export class CryptoService {
         const wallet = await this.prisma.cryptoWallet.findFirst({
             where: {
                 userId,
-                chain: { equals: network, mode: 'insensitive' }
+                chain: equalsIgnoreCase(network)
             }
         }) ?? await this.createWallet(user, { chain: network } as GetWalletsDto);
         const walletAddress = payload.walletAddress || wallet.address;
@@ -608,7 +647,7 @@ export class CryptoService {
             };
         }
 
-        let quote = await this.findRecentQuidaxQuote(
+        let quote = await this.claimQuote(await this.findRecentQuidaxQuote(
             userId,
             TransactionType.BUY_CRYPTO,
             token,
@@ -616,7 +655,7 @@ export class CryptoService {
             currency,
             String(payload.amount),
             walletAddress,
-        );
+        ));
         let quidaxResponse: QuidaxRampResponse;
         if (quote) {
             quidaxResponse = this.toQuidaxRampResponse(quote);
@@ -638,6 +677,7 @@ export class CryptoService {
                 amount: String(payload.amount),
                 walletAddress,
                 response: quidaxResponse,
+                used: true,
             });
         }
         const transaction = quidaxResponse.data;
@@ -659,9 +699,9 @@ export class CryptoService {
             provider: 'QUIDAX',
             type: TransactionType.BUY_CRYPTO,
             status: 'PENDING',
-            fiatAmount: confirmation.data.amount || transaction.from_amount,
+            fiatAmount: parseDecimal(confirmation.data.amount) ?? transaction.from_amount,
             fiatCurrency: transaction.from_currency.toUpperCase(),
-            fee: confirmation.data.processor_fee || '0',
+            fee: parseDecimal(confirmation.data.processor_fee) ?? 0,
             totalFeeUSD: '0',
             networkFee: '0',
             networkFeeUSD: '0',
@@ -682,28 +722,23 @@ export class CryptoService {
             user: { connect: { id: userId } },
         };
 
-        const trade = await this.prisma.cryptoTradeTransaction.create({
-            data: newTradeData
-        });
-        if (quote) {
-            await this.prisma.quidaxRampQuote.update({
-                where: { id: quote.id },
-                data: { usedAt: new Date() },
-            });
+        const { trade, created } = await this.createTrade(newTradeData);
+        if (!created) {
+            return { message: 'Buy crypto initiated successfully', data: this.toTradeResponse(trade) };
         }
 
         await logUserActivity(this.prisma, {
             userId,
             action: USER_ACTIVITY.CRYPTO_BUY_PLACED,
-            description: `Buy order for ${trade.cryptoAmount} ${token} on ${network} (${trade.fiatAmount} ${trade.fiatCurrency})`,
+            description: `Buy order for ${decimalString(trade.cryptoAmount)} ${token} on ${network} (${decimalString(trade.fiatAmount, 2)} ${trade.fiatCurrency})`,
             meta: { reference: trade.reference },
         });
 
         await this.notifications.buyCryptoNotiification({
             userId,
-            fiatAmount: trade.fiatAmount,
+            fiatAmount: decimalString(trade.fiatAmount, 2),
             fiatCurrency: trade.fiatCurrency,
-            cryptoAmount: trade.cryptoAmount,
+            cryptoAmount: decimalString(trade.cryptoAmount),
             cryptoCurrency: trade.cryptoCurrency,
             cryptoNetwork: trade.cryptoNetwork,
             reference: trade.reference,
@@ -743,10 +778,7 @@ export class CryptoService {
         const wallet = await this.prisma.cryptoWallet.findFirst({
             where: {
                 userId: user.id,
-                chain: {
-                    equals: payload.network,
-                    mode: "insensitive"
-                }
+                chain: equalsIgnoreCase(payload.network)
             }
         });
 
@@ -754,13 +786,22 @@ export class CryptoService {
 
         const heldAsset = await this.prisma.cryptoWalletAsset.findFirst({
             where: {
-                userId: user.id,
-                tokenSymbol: { equals: token, mode: 'insensitive' },
-                chain: { equals: payload.network, mode: 'insensitive' },
+                cryptoWalletId: wallet.id,
+                tokenSymbol: equalsIgnoreCase(token),
+                chain: equalsIgnoreCase(payload.network),
             },
         });
 
-        if (!heldAsset || Number(heldAsset.balance) < payload.amount) {
+        // A pre-check only: placing the order moves no crypto. Whatever later sends it to Quidax must go through the
+        // locked withdrawal path, which checks the balance again.
+        const sellAmount = parseDecimal(payload.amount);
+        if (!sellAmount?.greaterThan(0)) {
+            throw new BadRequestException('Amount must be greater than zero');
+        }
+        const available = heldAsset
+            ? await this.availableBalance(this.prisma, wallet.id, heldAsset.balance, token, payload.network)
+            : new Prisma.Decimal(0);
+        if (available.lessThan(sellAmount)) {
             throw new BadRequestException('Insufficient balance');
         }
 
@@ -787,7 +828,7 @@ export class CryptoService {
                 methodType: PaymentMethodType.BANK_TRANSFER,
                 isVerified: true,
                 OR: [
-                    { currencyCode: { equals: currency, mode: 'insensitive' } },
+                    { currencyCode: equalsIgnoreCase(currency) },
                     { currencyCode: null },
                 ],
             },
@@ -801,7 +842,7 @@ export class CryptoService {
             payoutAccount.bankName,
             payoutAccount.bankCode,
         );
-        let quote = await this.findRecentQuidaxQuote(
+        let quote = await this.claimQuote(await this.findRecentQuidaxQuote(
             userId,
             TransactionType.SELL_CRYPTO,
             token,
@@ -809,7 +850,7 @@ export class CryptoService {
             currency,
             String(payload.amount),
             null,
-        );
+        ));
         let quidaxResponse: QuidaxRampResponse;
         if (quote) {
             quidaxResponse = this.toQuidaxRampResponse(quote);
@@ -830,6 +871,7 @@ export class CryptoService {
                 amount: String(payload.amount),
                 walletAddress: null,
                 response: quidaxResponse,
+                used: true,
             });
         }
         const transaction = quidaxResponse.data;
@@ -881,20 +923,15 @@ export class CryptoService {
             user: { connect: { id: userId } },
         };
 
-        const trade = await this.prisma.cryptoTradeTransaction.create({
-            data: newTradeData
-        });
-        if (quote) {
-            await this.prisma.quidaxRampQuote.update({
-                where: { id: quote.id },
-                data: { usedAt: new Date() },
-            });
+        const { trade, created } = await this.createTrade(newTradeData);
+        if (!created) {
+            return { message: 'Sell crypto initiated successfully', data: this.toTradeResponse(trade) };
         }
 
         await logUserActivity(this.prisma, {
             userId,
             action: USER_ACTIVITY.CRYPTO_SELL_PLACED,
-            description: `Sell order for ${trade.cryptoAmount} ${token} on ${trade.cryptoNetwork} (${trade.fiatAmount} ${trade.fiatCurrency})`,
+            description: `Sell order for ${decimalString(trade.cryptoAmount)} ${token} on ${trade.cryptoNetwork} (${decimalString(trade.fiatAmount, 2)} ${trade.fiatCurrency})`,
             meta: { reference: trade.reference },
         });
 
@@ -927,6 +964,8 @@ export class CryptoService {
         amount: string;
         walletAddress: string | null;
         response: QuidaxRampResponse;
+        /** Saved already claimed by the order being placed, so no other request can reuse it. */
+        used?: boolean;
     }): Promise<QuidaxRampQuote> {
         const transaction = input.response.data;
         return this.prisma.quidaxRampQuote.create({
@@ -946,9 +985,41 @@ export class CryptoService {
                 fromAmount: transaction.from_amount,
                 toAmount: transaction.to_amount,
                 status: transaction.status,
-                blockchainFee: transaction.blockchain_fee,
+                blockchainFee: parseDecimal(transaction.blockchain_fee),
+                usedAt: input.used ? new Date() : null,
             },
         });
+    }
+
+    /** Takes a quote for one order. Two requests can find the same quote; only the one that claims it may use it. */
+    private async claimQuote(quote: QuidaxRampQuote | null): Promise<QuidaxRampQuote | null> {
+        if (!quote) return null;
+        const { count } = await this.prisma.quidaxRampQuote.updateMany({
+            where: { id: quote.id, usedAt: null },
+            data: { usedAt: new Date() },
+        });
+        return count === 1 ? quote : null;
+    }
+
+    /**
+     * Saves a placed order. The same idempotency key sent twice at once gets past the duplicate check in both requests;
+     * the unique reference stops the second, which then answers with the first order.
+     */
+    private async createTrade(
+        data: Prisma.CryptoTradeTransactionCreateInput,
+    ): Promise<{ trade: CryptoTradeTransaction; created: boolean }> {
+        try {
+            return { trade: await this.prisma.cryptoTradeTransaction.create({ data }), created: true };
+        } catch (error) {
+            if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+                const existing = await this.prisma.cryptoTradeTransaction.findFirst({
+                    where: { transactionGroupReference: data.transactionGroupReference, user: { id: data.user.connect?.id } },
+                });
+                if (existing) return { trade: existing, created: false };
+                throw new ConflictException('This order was placed by another request. Please check your transactions.');
+            }
+            throw error;
+        }
     }
 
     private findRecentQuidaxQuote(
@@ -986,12 +1057,12 @@ export class CryptoService {
                 merchant_reference: quote.merchantReference,
                 from_currency: quote.fromCurrency,
                 to_currency: quote.toCurrency,
-                from_amount: quote.fromAmount,
-                to_amount: quote.toAmount,
+                from_amount: decimalString(quote.fromAmount),
+                to_amount: decimalString(quote.toAmount),
                 status: quote.status,
                 ...(quote.blockchainFee === null
                     ? {}
-                    : { blockchain_fee: quote.blockchainFee }),
+                    : { blockchain_fee: decimalString(quote.blockchainFee) }),
             },
         };
     }
@@ -1089,13 +1160,13 @@ export class CryptoService {
             reference: trade.reference,
             type: trade.type,
             status: trade.status,
-            fiatAmount: trade.fiatAmount,
+            fiatAmount: decimalString(trade.fiatAmount, 2),
             fiatCurrency: trade.fiatCurrency,
-            fee: trade.fee,
-            cryptoAmount: trade.cryptoAmount,
+            fee: decimalString(trade.fee),
+            cryptoAmount: decimalString(trade.cryptoAmount),
             cryptoCurrency: trade.cryptoCurrency,
             cryptoNetwork: trade.cryptoNetwork,
-            rate: trade.rate,
+            rate: trade.rate && decimalString(trade.rate),
             createdAt: trade.createdAt,
             bankInfo: trade.bankInfo,
             settlementAddress: trade.settlementAddress,
@@ -1103,24 +1174,21 @@ export class CryptoService {
         };
     }
 
+    /** Start of the current week (Monday), month or year, in UTC like every stored timestamp. */
     private getPeriodStartDate(period?: string): Date | null {
-        if (!period || period === 'all') return null;
         const now = new Date();
-        if (period === 'week') {
-            const start = new Date(now);
-            const day = start.getDay();
-            const daysSinceMonday = day === 0 ? 6 : day - 1;
-            start.setDate(start.getDate() - daysSinceMonday);
-            start.setHours(0, 0, 0, 0);
-            return start;
+        const year = now.getUTCFullYear();
+        const month = now.getUTCMonth();
+        switch (period) {
+            case 'week':
+                return new Date(Date.UTC(year, month, now.getUTCDate() - ((now.getUTCDay() + 6) % 7)));
+            case 'month':
+                return new Date(Date.UTC(year, month, 1));
+            case 'year':
+                return new Date(Date.UTC(year, 0, 1));
+            default:
+                return null;
         }
-        if (period === 'month') {
-            return new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0);
-        }
-        if (period === 'year') {
-            return new Date(now.getFullYear(), 0, 1, 0, 0, 0);
-        }
-        return null;
     }
 
     async getTransactions(req: AuthRequest, query: CryptoTransactionHistoryQueryDto = {}) {
@@ -1135,7 +1203,11 @@ export class CryptoService {
         }
 
         if (query.type) {
-            where.type = query.type.toUpperCase() as any;
+            const type = query.type.toUpperCase();
+            if (!isTransactionType(type)) {
+                throw new BadRequestException('Unknown transaction type');
+            }
+            where.type = type;
         }
 
         if (query.status && query.status !== 'all') {
@@ -1147,35 +1219,29 @@ export class CryptoService {
             } else if (s === 'failed') {
                 where.status = { in: ['failed', 'failure', 'cancelled', 'rejected'] };
             } else {
-                where.status = { equals: query.status, mode: 'insensitive' };
+                where.status = equalsIgnoreCase(query.status);
             }
         }
 
         if (query.blockchain) {
-            where.blockchain = {
-                equals: query.blockchain,
-                mode: 'insensitive',
-            };
+            where.blockchain = equalsIgnoreCase(query.blockchain);
         }
 
         if (query.tokenSymbol) {
-            where.tokenSymbol = {
-                equals: query.tokenSymbol,
-                mode: 'insensitive',
-            };
+            where.tokenSymbol = equalsIgnoreCase(query.tokenSymbol);
         }
 
         if (query.search?.trim()) {
             const q = query.search.trim();
             where.OR = [
-                { reference: { contains: q, mode: 'insensitive' } },
-                { tokenSymbol: { contains: q, mode: 'insensitive' } },
-                { tokenName: { contains: q, mode: 'insensitive' } },
-                { blockchain: { contains: q, mode: 'insensitive' } },
-                { fromAddress: { contains: q, mode: 'insensitive' } },
-                { toAddress: { contains: q, mode: 'insensitive' } },
-                { hash: { contains: q, mode: 'insensitive' } },
-                { note: { contains: q, mode: 'insensitive' } },
+                { reference: containsIgnoreCase(q) },
+                { tokenSymbol: containsIgnoreCase(q) },
+                { tokenName: containsIgnoreCase(q) },
+                { blockchain: containsIgnoreCase(q) },
+                { fromAddress: containsIgnoreCase(q) },
+                { toAddress: containsIgnoreCase(q) },
+                { hash: containsIgnoreCase(q) },
+                { note: containsIgnoreCase(q) },
             ];
         }
 
@@ -1206,7 +1272,7 @@ export class CryptoService {
         let totalSent = 0;
         let totalReceived = 0;
         for (const tx of allPeriodTxs) {
-            const amt = Math.abs(parseFloat(tx.amount || '0')) || 0;
+            const amt = tx.amount.abs().toNumber();
             const isOutgoing =
                 tx.type === TransactionType.WITHDRAW ||
                 tx.type === TransactionType.SEND ||
@@ -1256,7 +1322,9 @@ export class CryptoService {
 
     async getTradeTransactions(req: AuthRequest, query: { type?: string; status?: string; period?: string; search?: string; limit?: number; page?: number } = {}) {
         const userId = req.user.id;
-        const limit = Math.min(query.limit ?? 10, 100);
+        // The controller's query type is not a DTO, so the values arrive as unvalidated strings.
+        const requestedLimit = Number(query.limit);
+        const limit = Number.isSafeInteger(requestedLimit) && requestedLimit > 0 ? Math.min(requestedLimit, 100) : 10;
 
         const where: Prisma.CryptoTradeTransactionWhereInput = { userId };
 
@@ -1284,10 +1352,10 @@ export class CryptoService {
         if (query.search?.trim()) {
             const q = query.search.trim();
             where.OR = [
-                { reference: { contains: q, mode: 'insensitive' } },
-                { cryptoCurrency: { contains: q, mode: 'insensitive' } },
-                { fiatCurrency: { contains: q, mode: 'insensitive' } },
-                { walletAddress: { contains: q, mode: 'insensitive' } },
+                { reference: containsIgnoreCase(q) },
+                { cryptoCurrency: containsIgnoreCase(q) },
+                { fiatCurrency: containsIgnoreCase(q) },
+                { walletAddress: containsIgnoreCase(q) },
             ];
         }
 
@@ -1317,7 +1385,7 @@ export class CryptoService {
         let totalSent = 0;
         let totalReceived = 0;
         for (const trade of periodTrades) {
-            const amount = Math.abs(parseFloat(trade.fiatAmount || '0')) || 0;
+            const amount = trade.fiatAmount.abs().toNumber();
             if (trade.type === TransactionType.BUY_CRYPTO) {
                 totalSent += amount;
             } else if (trade.type === TransactionType.SELL_CRYPTO) {
@@ -1325,41 +1393,46 @@ export class CryptoService {
             }
         }
 
-        const items = trades.map((trade) => ({
-            id: trade.id,
-            refId: trade.reference,
-            reference: trade.reference,
-            type: trade.type === TransactionType.BUY_CRYPTO ? 'buy' : 'sell',
-            txType: trade.type === TransactionType.BUY_CRYPTO ? 'incoming' : 'outgoing',
-            icon: trade.type === TransactionType.BUY_CRYPTO ? 'buy' : 'sell',
-            title: trade.type === TransactionType.BUY_CRYPTO ? `Bought ${trade.cryptoCurrency}` : `Sold ${trade.cryptoCurrency}`,
-            sub: `${trade.cryptoAmount} ${trade.cryptoCurrency} @ ${trade.fiatCurrency} ${trade.rate}`,
-            status: trade.status.toLowerCase(),
-            statusLabel: trade.status,
-            amount: trade.cryptoAmount,
-            amountLocal: trade.fiatAmount,
-            totalAmount: trade.fiatAmount,
-            fee: trade.fee,
-            direction: trade.type === TransactionType.BUY_CRYPTO ? 'credit' : 'debit',
-            currency: trade.cryptoCurrency,
-            symbol: trade.cryptoCurrency,
-            tokenSymbol: trade.cryptoCurrency,
-            tokenName: trade.cryptoCurrency,
-            blockchain: trade.cryptoNetwork,
-            network: trade.cryptoNetwork,
-            fromAddress: trade.type === TransactionType.BUY_CRYPTO ? trade.walletAddress : trade.settlementAddress,
-            toAddress: trade.type === TransactionType.BUY_CRYPTO ? trade.walletAddress : trade.settlementAddress,
-            formattedAmount: `${trade.type === TransactionType.BUY_CRYPTO ? '+' : '-'}${trade.cryptoAmount} ${trade.cryptoCurrency}`,
-            date: trade.createdAt.toISOString().split('T')[0],
-            time: trade.createdAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-            createdAt: trade.createdAt.toISOString(),
-            rate: trade.rate,
-            cryptoUsdPrice: trade.cryptoUsdPrice,
-            fiatCurrency: trade.fiatCurrency,
-            fiatAmount: trade.fiatAmount,
-            cryptoAmount: trade.cryptoAmount,
-            cryptoCurrency: trade.cryptoCurrency,
-        }));
+        const items = trades.map((trade) => {
+            const cryptoAmount = decimalString(trade.cryptoAmount);
+            const fiatAmount = decimalString(trade.fiatAmount, 2);
+            const rate = trade.rate && decimalString(trade.rate);
+            return {
+                id: trade.id,
+                refId: trade.reference,
+                reference: trade.reference,
+                type: trade.type === TransactionType.BUY_CRYPTO ? 'buy' : 'sell',
+                txType: trade.type === TransactionType.BUY_CRYPTO ? 'incoming' : 'outgoing',
+                icon: trade.type === TransactionType.BUY_CRYPTO ? 'buy' : 'sell',
+                title: trade.type === TransactionType.BUY_CRYPTO ? `Bought ${trade.cryptoCurrency}` : `Sold ${trade.cryptoCurrency}`,
+                sub: `${cryptoAmount} ${trade.cryptoCurrency} @ ${trade.fiatCurrency} ${rate}`,
+                status: trade.status.toLowerCase(),
+                statusLabel: trade.status,
+                amount: cryptoAmount,
+                amountLocal: fiatAmount,
+                totalAmount: fiatAmount,
+                fee: decimalString(trade.fee),
+                direction: trade.type === TransactionType.BUY_CRYPTO ? 'credit' : 'debit',
+                currency: trade.cryptoCurrency,
+                symbol: trade.cryptoCurrency,
+                tokenSymbol: trade.cryptoCurrency,
+                tokenName: trade.cryptoCurrency,
+                blockchain: trade.cryptoNetwork,
+                network: trade.cryptoNetwork,
+                fromAddress: trade.type === TransactionType.BUY_CRYPTO ? trade.walletAddress : trade.settlementAddress,
+                toAddress: trade.type === TransactionType.BUY_CRYPTO ? trade.walletAddress : trade.settlementAddress,
+                formattedAmount: `${trade.type === TransactionType.BUY_CRYPTO ? '+' : '-'}${cryptoAmount} ${trade.cryptoCurrency}`,
+                date: trade.createdAt.toISOString().split('T')[0],
+                time: trade.createdAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+                createdAt: trade.createdAt.toISOString(),
+                rate,
+                cryptoUsdPrice: trade.cryptoUsdPrice && decimalString(trade.cryptoUsdPrice),
+                fiatCurrency: trade.fiatCurrency,
+                fiatAmount,
+                cryptoAmount,
+                cryptoCurrency: trade.cryptoCurrency,
+            };
+        });
 
         return {
             data: {

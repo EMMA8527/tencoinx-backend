@@ -13,18 +13,23 @@
 $ npm install
 ```
 
-## TEST ENV
+## Environment
 
-```sh
-#  add to .env
-DATABASE_URL=
+Copy `.env.example` to `.env` and fill in the blanks.
 
-# AWS
-AWS_SECRET_KEY_ID=
-AWS_SECRET_ACCESS_KEY_ID=
+## Database
 
+Postgres, through Prisma. The schema and migrations live in `prisma/`, and the admin dashboard uses the same database with a copy of the schema.
 
+```bash
+# create the tables, or apply new migrations (also on every deploy)
+$ npm run db:migrate:deploy
+
+# after editing prisma/schema.prisma, against a local database only
+$ npm run db:migrate:dev -- --name what_changed
 ```
+
+After a schema change, run `npm run prisma:sync` in the admin repo.
 
 ## Compile and run the project
 

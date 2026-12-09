@@ -1,4 +1,5 @@
 import { CryptoTransaction, TransactionType } from '@prisma/client';
+import { decimalString } from '../../../utils/decimal.util';
 
 export type CryptoHistoryIcon =
   | 'deposit'
@@ -232,7 +233,9 @@ export function formatCryptoTransactionHistoryItem(
     tx.createdAt instanceof Date ? tx.createdAt : new Date(tx.createdAt);
   const { direction, txType } = resolveCryptoDirection(tx.type);
   const { status, statusLabel } = resolveCryptoStatus(tx.status);
-  const parsedAmount = Math.abs(parseFloat(tx.amount || '0')) || 0;
+  const amount = decimalString(tx.amount);
+  const totalFee = tx.totalFee && decimalString(tx.totalFee);
+  const networkFee = tx.networkFee && decimalString(tx.networkFee);
   const symbol = tx.tokenSymbol || 'CRYPTO';
   const explorerUrl = getBlockExplorerUrl(tx.blockchain, tx.hash);
 
@@ -247,13 +250,13 @@ export function formatCryptoTransactionHistoryItem(
     sub: resolveCryptoSubtitle(tx),
     status,
     statusLabel,
-    amountLocal: String(parsedAmount),
-    totalAmount: tx.totalAmount || tx.amount,
-    amount: tx.amount,
-    fee: tx.totalFee || tx.networkFee || '0',
-    networkFee: tx.networkFee || tx.totalFee || '0',
-    gasFee: tx.networkFee || tx.totalFee || '0',
-    platformFee: tx.platformFee || null,
+    amountLocal: decimalString(tx.amount.abs()),
+    totalAmount: tx.totalAmount ? decimalString(tx.totalAmount) : amount,
+    amount,
+    fee: totalFee || networkFee || '0',
+    networkFee: networkFee || totalFee || '0',
+    gasFee: networkFee || totalFee || '0',
+    platformFee: tx.platformFee && decimalString(tx.platformFee),
     direction,
     currency: symbol,
     symbol,
@@ -278,7 +281,7 @@ export function formatCryptoTransactionHistoryItem(
     confirmed: tx.confirmed ?? (status === 'completed'),
     confirmedAt: tx.confirmedAt ? tx.confirmedAt.toISOString() : null,
     note: tx.note,
-    formattedAmount: formatCryptoSignedAmount(tx.amount, symbol, direction),
+    formattedAmount: formatCryptoSignedAmount(amount, symbol, direction),
     date: createdAt.toISOString(),
     time: formatRelativeTime(createdAt),
     hasReceipt: Boolean(tx.hash || tx.reference),

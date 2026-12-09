@@ -1,7 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { Otp, Prisma } from '@prisma/client';
-
-
+import { Otp } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { hashSecret, verifySecret } from '../../utils/crypto.util';
 import { generateOtpCode, isValidOtpCodeFormat, normalizeOtpCodeInput } from '../../utils/otp.util';
@@ -14,13 +12,6 @@ export const OTP_PURPOSE = {
 } as const;
 
 const OTP_TTL_MINUTES = Number(process.env.OTP_TTL_MINUTES) || 10;
-
-/** MongoDB may omit optional fields; match both null and unset `verifiedAt`. */
-function unverifiedOtpFilter(): Prisma.OtpWhereInput {
-  return {
-    OR: [{ verifiedAt: null }, { verifiedAt: { isSet: false } }],
-  };
-}
 
 @Injectable()
 export class OtpService {
@@ -98,7 +89,7 @@ export class OtpService {
       where: {
         userId,
         purpose: OTP_PURPOSE.PHONE_VERIFICATION,
-        ...unverifiedOtpFilter(),
+        verifiedAt: null,
       },
     });
   }
@@ -108,7 +99,7 @@ export class OtpService {
       where: {
         userId,
         purpose: OTP_PURPOSE.SIGN_IN,
-        ...unverifiedOtpFilter(),
+        verifiedAt: null,
       },
     });
   }
@@ -128,7 +119,7 @@ export class OtpService {
       where: {
         userId,
         purpose,
-        ...unverifiedOtpFilter(),
+        verifiedAt: null,
       },
     });
 
@@ -161,7 +152,7 @@ export class OtpService {
       where: {
         userId,
         purpose,
-        ...unverifiedOtpFilter(),
+        verifiedAt: null,
         expiresAt: { gt: new Date() },
       },
       orderBy: { expiresAt: 'desc' },

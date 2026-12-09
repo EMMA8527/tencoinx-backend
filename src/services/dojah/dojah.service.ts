@@ -1,16 +1,16 @@
 import {
-  BadRequestException,
   Injectable,
   Logger,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { KycStatus, NotificationType } from '@prisma/client';
-import axios from 'axios';
-import { createHmac } from 'crypto';
+import axios, { type AxiosResponse } from 'axios';
+import { isUUID } from 'class-validator';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { ApiKeyService } from '../api-key/api-key.service';
+import { cleanJson, redactForLog } from 'src/utils/text.util';
 import { logUserActivity, USER_ACTIVITY } from 'src/utils/user-activity.util';
-import { DojahWebhookPayload } from './dojah.types';
+import type { DojahWebhook, DojahWebhookPayload } from './dojah.types';
 
 @Injectable()
 export class DojahService {
@@ -25,16 +25,9 @@ export class DojahService {
    * Handle incoming Dojah webhook events for identity / KYC verification.
    */
   async handleWebhook(
-    payload: DojahWebhookPayload,
-    signature?: string,
+    payload: DojahWebhook,
   ): Promise<{ status: string; message: string }> {
-    if (!payload || typeof payload !== 'object') {
-      throw new BadRequestException('Invalid Dojah webhook payload');
-    }
-
-    const userReferenceId =
-      payload.reference_id?.trim() ||
-      payload.referenceId?.trim();
+    const userReferenceId = payload.referenceId;
 
     if (!userReferenceId) {
       this.logger.warn('Dojah webhook payload missing user reference');
@@ -47,7 +40,7 @@ export class DojahService {
     const user = await this.findUserByReference(userReferenceId);
     if (!user) {
       this.logger.warn(
-        `No user found for Dojah webhook reference: ${userReferenceId}`,
+        `No user found for Dojah webhook reference: ${redactForLog(userReferenceId)}`,
       );
       return {
         status: 'not_found',
@@ -55,6 +48,7 @@ export class DojahService {
       };
     }
 
+    // The body only names the verification; its outcome is always fetched from Dojah.
     const result = await this.getVerification(userReferenceId);
 
     const verificationStatus = String(result?.verification_status ?? '')
@@ -120,10 +114,13 @@ export class DojahService {
       result.data?.selfie?.data?.selfie_url?.trim() ||
       undefined;
     const verificationUrl =
-      result.verification_url?.trim() ||
-      payload.verification_url?.trim() ||
-      undefined;
+      result.verification_url?.trim() || payload.verificationUrl || undefined;
     const now = new Date();
+
+    // Dojah retries, and a replay must not add history rows or notify the customer twice.
+    if (isSuccessful && user.profile?.identityVerified) {
+      return { status: 'success', message: 'Verification already recorded' };
+    }
 
     const identityTier =
       isSuccessful && user.profile?.fiatCurrencyConfigId
@@ -206,7 +203,12 @@ export class DojahService {
           verificationStatus: result.verification_status?.trim() || null,
           providerReferenceId: result.reference_id?.trim() || null,
           message: message || null,
-          metaData: payload as any
+          // Identifiers only: the full Dojah record holds ID numbers, photos and addresses.
+          metaData: {
+            referenceId: userReferenceId,
+            verificationStatus: result.verification_status?.trim() || null,
+            verificationType: identityType || null,
+          },
         },
       });
 
@@ -283,8 +285,9 @@ export class DojahService {
       );
     }
 
+    let response: AxiosResponse<{ entity?: DojahWebhookPayload }>;
     try {
-      const response = await axios.get<DojahWebhookPayload>(
+      response = await axios.get<{ entity?: DojahWebhookPayload }>(
         endpoint.toString(),
         {
           params: { reference_id: referenceId },
@@ -296,22 +299,26 @@ export class DojahService {
           maxRedirects: 0,
         },
       );
-      return response?.data?.entity as any;
     } catch (error) {
-      this.logger.error(error)
       this.logger.error(
-        `Dojah verification lookup failed for reference ${referenceId}`,
-        error instanceof Error ? error.message : String(error),
+        // The axios error carries the secret key in its headers: log its message only.
+        `Dojah verification lookup failed for reference ${redactForLog(referenceId)}: ${redactForLog(error)}`,
       );
       throw new ServiceUnavailableException(
         'Unable to confirm verification status with Dojah',
       );
     }
+
+    const entity = response.data?.entity;
+    if (!entity || typeof entity !== 'object') {
+      throw new ServiceUnavailableException('Dojah returned no verification record');
+    }
+    return cleanJson(entity);
   }
 
   private async findUserByReference(referenceId: string) {
-    // 1. Try finding by MongoDB ObjectId
-    if (/^[0-9a-fA-F]{24}$/.test(referenceId)) {
+    // 1. Try finding by user id
+    if (isUUID(referenceId)) {
       const user = await this.prisma.user.findUnique({
         where: { id: referenceId },
         include: { profile: true },

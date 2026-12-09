@@ -1,11 +1,11 @@
 import {
   IsEmail,
-  IsMongoId,
   IsOptional,
   IsString,
   Matches,
   MaxLength,
   MinLength,
+  IsUUID,
 } from 'class-validator';
 import { Transform } from 'class-transformer';
 import { Match } from '../../../common/decorators/match.decorator';
@@ -101,7 +101,7 @@ export class SigninDto {
 }
 
 export class VerifySigninDto {
-  @IsMongoId({ message: 'userId must be a valid user id' })
+  @IsUUID(undefined, { message: 'userId must be a valid user id' })
   userId: string;
 
   @IsString()
@@ -110,7 +110,7 @@ export class VerifySigninDto {
 }
 
 export class PinSigninDto {
-  @IsMongoId({ message: 'userId must be a valid user id' })
+  @IsUUID(undefined, { message: 'userId must be a valid user id' })
   userId: string;
 
   @IsString()

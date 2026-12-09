@@ -163,7 +163,7 @@ export class AuthenticationService {
       );
     } catch (error) {
       this.logger.error(
-        `failed to deliver sign-in code to ${user.email}`,
+        `failed to deliver sign-in code to user ${user.id}`,
         error instanceof Error ? error.stack : undefined,
       );
       throw new BadRequestException(API_MESSAGES.DELIVERY_FAILED);
@@ -304,7 +304,7 @@ export class AuthenticationService {
       );
     } catch (error) {
       this.logger.error(
-        `failed to deliver password reset code to ${user.email}`,
+        `failed to deliver password reset code to user ${user.id}`,
         error instanceof Error ? error.stack : undefined,
       );
       throw new BadRequestException(API_MESSAGES.DELIVERY_FAILED);
@@ -450,7 +450,9 @@ export class AuthenticationService {
         }
 
         const device = await tx.userDevice.upsert({
-          where: { deviceId: options.deviceId, userId: user.id },
+          where: {
+            userId_deviceId: { userId: user.id, deviceId: options.deviceId },
+          },
           create: {
             deviceId: options.deviceId,
             deviceName: options.deviceName,

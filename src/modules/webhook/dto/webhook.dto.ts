@@ -1,36 +1,84 @@
-import { IsObject, IsOptional, IsString } from 'class-validator';
-import { OpenXSwitchWebhookEvent } from 'src/modules/crypto/lib/types';
-import type {
-  FlutterWaveChargeData,
-  FlutterWaveTransferData,
-  FlutterWaveVirtualAccountMetaData,
-} from './../../../services/flutterwave/flutterwave.types';
+import { BadRequestException } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
+import type { DojahWebhook } from '../../../services/dojah/dojah.types';
 
-export class FlutterWaveWebhookDTO {
-  @IsString()
-  @IsOptional()
-  event?: string;
+export type { DojahWebhook };
 
-  @IsString()
-  @IsOptional()
-  'event.type'?: string;
+/**
+ * Webhook bodies are parsed here, not by the global ValidationPipe: providers add fields without notice, and refusing an
+ * unknown field would make them retry a genuine event until they give up. The signature guard has already checked the
+ * raw bytes, so these parsers only pick out the few fields each handler relies on.
+ */
 
-  @IsObject()
-  @IsOptional()
-  data?: FlutterWaveChargeData | FlutterWaveTransferData | any;
+type JsonRecord = Record<string, unknown>;
 
-  @IsObject()
-  @IsOptional()
-  meta_data?: FlutterWaveVirtualAccountMetaData;
+function asRecord(value: unknown): JsonRecord | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as JsonRecord)
+    : null;
 }
 
-export class CryptoWebhookDTO implements OpenXSwitchWebhookEvent {
-  @IsString()
-  requestId: string;
+export type FlutterWaveWebhook = {
+  event: string | null;
+  /** Flutterwave's id of the charge or transfer, used only to fetch the real record. */
+  dataId: string | null;
+  /** Who sent a bank transfer. Only in the body, so it is saved for support and never acted on. */
+  metaData: Prisma.InputJsonObject | null;
+};
 
-  @IsString()
+export function parseFlutterWaveWebhook(body: unknown): FlutterWaveWebhook {
+  const root = asRecord(body);
+  if (!root) throw new BadRequestException('Invalid webhook payload');
+
+  const event =
+    typeof root.event === 'string' && root.event.trim()
+      ? root.event.trim()
+      : null;
+  const id = asRecord(root.data)?.id;
+  const dataId =
+    (typeof id === 'number' && Number.isSafeInteger(id) && id > 0) ||
+    (typeof id === 'string' && /^\d{1,20}$/.test(id.trim()))
+      ? String(id).trim()
+      : null;
+
+  return {
+    event,
+    dataId,
+    metaData:
+      (asRecord(root.meta_data) as Prisma.InputJsonObject | null) ?? null,
+  };
+}
+
+export type OpenXSwitchWebhook = {
   method: string;
+  params: JsonRecord;
+};
 
-  @IsObject()
-  params: any;
+/** Payload is { requestId, method, params }; params is checked field by field in openxswitch-webhook.ts. */
+export function parseOpenXSwitchWebhook(body: unknown): OpenXSwitchWebhook {
+  const root = asRecord(body);
+  const params = asRecord(root?.params);
+  if (
+    !root ||
+    typeof root.method !== 'string' ||
+    !root.method.trim() ||
+    !params
+  ) {
+    throw new BadRequestException(
+      'Invalid webhook payload — body must include method and params',
+    );
+  }
+  return { method: root.method.trim(), params };
+}
+
+export function parseDojahWebhook(body: unknown): DojahWebhook {
+  const root = asRecord(body);
+  if (!root) throw new BadRequestException('Invalid Dojah webhook payload');
+
+  const text = (value: unknown) =>
+    typeof value === 'string' && value.trim() ? value.trim() : null;
+  return {
+    referenceId: text(root.reference_id) ?? text(root.referenceId),
+    verificationUrl: text(root.verification_url),
+  };
 }

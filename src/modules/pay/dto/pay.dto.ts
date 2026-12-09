@@ -6,6 +6,7 @@ import {
   IsNumberString,
   IsOptional,
   IsString,
+  IsUUID,
   Max,
   MaxLength,
   Min,
@@ -28,12 +29,11 @@ export class InitiateWithdrawDto {
   amount: string;
 
   @ApiProperty({
-    example: '507f1f77bcf86cd799439011',
+    example: '01a25550-7f69-731c-8d11-705c22f5f9b5',
     description:
       'Saved payout account ID — withdrawal method is inferred from this account',
   })
-  @IsString()
-  @IsNotEmpty()
+  @IsUUID()
   payoutAccountId: string;
 
   @ApiProperty({ example: '1234' })
@@ -56,9 +56,8 @@ export class FindRecipientDto {
 }
 
 export class SendMoneyDto {
-  @ApiProperty({ example: '507f1f77bcf86cd799439011' })
-  @IsString()
-  @IsNotEmpty()
+  @ApiProperty({ example: '01a25550-7f69-731c-8d11-705c22f5f9b5' })
+  @IsUUID()
   receiverId: string;
 
   @ApiProperty({ example: '5000.00' })
@@ -137,6 +136,7 @@ export class TransactionHistoryQueryDto {
   })
   @IsOptional()
   @IsString()
+  @MaxLength(100)
   search?: string;
 }
 

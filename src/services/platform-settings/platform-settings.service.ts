@@ -51,47 +51,19 @@ const TRANSACTION_LIMIT_FIELDS = [
   'cardWithdrawMax',
 ] as const;
 
-/** Fee percentages; a missing value (older settings records) falls back to the schema default. */
-const FEE_DEFAULTS = {
-  fiatWithdrawFeePercent: 0,
-  cryptoBuyFeePercent: 0,
-  cryptoSellFeePercent: 0,
-} as const;
-
-type FeeField = keyof typeof FEE_DEFAULTS;
-
-const PUBLIC_FIELDS = [
-  ...PLATFORM_FEATURES,
-  'maintenanceMode',
-  'maintenanceMessage',
-  ...TRANSACTION_LIMIT_FIELDS,
-  ...(Object.keys(FEE_DEFAULTS) as FeeField[]),
+/** Percentages of the transaction amount. */
+const FEE_FIELDS = [
+  'fiatWithdrawFeePercent',
+  'cryptoBuyFeePercent',
+  'cryptoSellFeePercent',
 ] as const;
 
-export type PlatformStatus = Omit<
-  Pick<PlatformSetting, (typeof PUBLIC_FIELDS)[number]>,
-  PlatformFeature | FeeField
-> &
-  Record<PlatformFeature, boolean> &
-  Record<FeeField, number>;
+const FLAG_FIELDS = [...PLATFORM_FEATURES, 'maintenanceMode', 'maintenanceMessage'] as const;
+const NUMBER_FIELDS = [...TRANSACTION_LIMIT_FIELDS, ...FEE_FIELDS] as const;
 
-const LEGACY_API_KEY_FIELDS: Record<string, keyof PlatformSetting> = {
-  FLUTTERWAVE_BASE_URL: 'flutterWaveBaseUrl',
-  FLUTTERWAVE_SECRET_KEY: 'flutterWaveSecretKey',
-  OPENXSWITCH_API_KEY: 'openxswitchApiKey',
-  OPENXSWITCH_ACCOUNT_ID: 'openxswitchAccountId',
-  DOJAH_WIDGET_ID: 'dojahWidgetId',
-  DOJAH_APP_ID: 'dojahAppId',
-  DOJAH_SECRET_KEY: 'dojahSecretKey',
-  DOJAH_BASE_URL: 'dojahBaseUrl',
-  YELLOWCARD_BASE_URL: 'yellowcardBaseUrl',
-  YELLOWCARD_API_KEY: 'yellowcardApiKey',
-  YELLOWCARD_SECRET_KEY: 'yellowcardSecretKey',
-  QUIDAX_PRIVATE_KEY: 'quidaxPrivateKey',
-  TERMII_BASE_URL: 'termiiBaseUrl',
-  TERMII_API_KEY: 'termiiApiKey',
-  TERMII_SENDER_ID: 'termiiSenderId',
-};
+/** Public settings; limits and fees are plain numbers. */
+export type PlatformStatus = Pick<PlatformSetting, (typeof FLAG_FIELDS)[number]> &
+  Record<(typeof NUMBER_FIELDS)[number], number>;
 
 @Injectable()
 export class PlatformSettingsService {
@@ -128,7 +100,6 @@ export class PlatformSettingsService {
       where: { key: PLATFORM_SETTINGS_KEY },
       update: {},
       create: {
-        ...(await this.readLegacyApiKeys()),
         key: PLATFORM_SETTINGS_KEY,
         modifiedBy: 'SYSTEM',
       },
@@ -148,37 +119,9 @@ export class PlatformSettingsService {
   }
 
   private toStatus(record: PlatformSetting): PlatformStatus {
-    const status = Object.fromEntries(
-      PUBLIC_FIELDS.map((field) => [field, record[field]]),
-    ) as PlatformStatus;
-    for (const feature of PLATFORM_FEATURES) {
-      status[feature] = record[feature] ?? true;
-    }
-    for (const [field, fallback] of Object.entries(FEE_DEFAULTS) as [FeeField, number][]) {
-      status[field] = record[field] ?? fallback;
-    }
-    return status;
-  }
-
-  /** One-time copy of keys from the old `api_keys` collection. */
-  private async readLegacyApiKeys(): Promise<Partial<PlatformSetting>> {
-    try {
-      const res: any = await this.prisma.$runCommandRaw({
-        find: 'api_keys',
-        sort: { createdAt: -1 },
-        limit: 1,
-      });
-      const doc = res?.cursor?.firstBatch?.[0];
-      if (!doc) return {};
-
-      return Object.fromEntries(
-        Object.entries(LEGACY_API_KEY_FIELDS)
-          .filter(([legacyField]) => typeof doc[legacyField] === 'string')
-          .map(([legacyField, field]) => [field, doc[legacyField]]),
-      );
-    } catch (error: any) {
-      this.logger.warn(`Could not read legacy api_keys collection: ${error?.message}`);
-      return {};
-    }
+    return {
+      ...Object.fromEntries(FLAG_FIELDS.map((field) => [field, record[field]])),
+      ...Object.fromEntries(NUMBER_FIELDS.map((field) => [field, record[field].toNumber()])),
+    } as PlatformStatus;
   }
 }

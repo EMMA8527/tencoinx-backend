@@ -387,7 +387,7 @@ export class UserService {
       );
     } catch (error) {
       this.logger.error(
-        `failed to deliver pin reset code to ${user.email}`,
+        `failed to deliver pin reset code to user ${user.id}`,
         error instanceof Error ? error.stack : undefined,
       );
       throw new BadRequestException(API_MESSAGES.DELIVERY_FAILED);

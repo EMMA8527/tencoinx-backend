@@ -84,9 +84,9 @@ export class ExchangeRateService {
     return {
       currency: rate.currency,
       baseCurrency: rate.baseCurrency,
-      buy: rate.buy,
-      sell: rate.sell,
-      usdToLocal: rate.sell,
+      buy: rate.buy.toNumber(),
+      sell: rate.sell.toNumber(),
+      usdToLocal: rate.sell.toNumber(),
       rateId: rate.rateId,
       source: rate.source,
       syncedAt: rate.syncedAt,

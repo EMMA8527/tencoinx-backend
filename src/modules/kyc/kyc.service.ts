@@ -3,6 +3,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { findProfileFiatConfig } from '../../utils/fiat-config.util';
 import { KYC_COUNTRIES } from './constants/kyc.constants';
 
 @Injectable()
@@ -21,12 +22,7 @@ export class KycService {
     const currencyCode = profile.currencyCode ?? 'NGN';
     const countryCode = profile.countryCode ?? 'NG';
 
-    const fiatConfig = await this.prisma.fiatCurrencyConfig.findFirst({
-      where: {
-        OR: [{ currencyCode }, { countryCode }],
-        isActive: true,
-      },
-    });
+    const fiatConfig = await findProfileFiatConfig(this.prisma, profile);
 
     return {
       data: {

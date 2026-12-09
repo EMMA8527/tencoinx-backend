@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { equalsIgnoreCase } from 'src/utils/query.util';
 
 export type TradeAction = 'buy' | 'sell';
 
@@ -12,6 +13,7 @@ export class TradeableAssetService {
     const assets = await this.prisma.tradeableAsset.findMany({
       where: action === 'buy' ? { buyEnabled: true } : { sellEnabled: true },
       orderBy: [{ sortOrder: 'asc' }, { symbol: 'asc' }],
+      include: { blockchains: { where: { isActive: true }, orderBy: { sortOrder: 'asc' } } },
     });
 
     const data = assets
@@ -20,12 +22,10 @@ export class TradeableAssetService {
         name: asset.name,
         decimals: asset.decimals,
         logoUrl: asset.logoUrl,
-        blockchains: asset.blockchains
-          .filter((chain) => chain.isActive)
-          .map((chain) => ({
-            blockchain: chain.blockchain,
-            displayName: chain.displayName,
-          })),
+        blockchains: asset.blockchains.map((chain) => ({
+          blockchain: chain.blockchain,
+          displayName: chain.displayName,
+        })),
       }))
       .filter((asset) => asset.blockchains.length > 0);
 
@@ -34,12 +34,13 @@ export class TradeableAssetService {
 
   async assertTradeable(symbol: string, blockchain: string, action: TradeAction) {
     const asset = await this.prisma.tradeableAsset.findFirst({
-      where: { symbol: { equals: symbol, mode: 'insensitive' } },
+      where: { symbol: equalsIgnoreCase(symbol) },
+      include: { blockchains: { where: { isActive: true }, orderBy: { sortOrder: 'asc' } } },
     });
 
     const enabled = action === 'buy' ? asset?.buyEnabled : asset?.sellEnabled;
     const chain = asset?.blockchains.find(
-      (c) => c.isActive && c.blockchain.toLowerCase() === blockchain.toLowerCase(),
+      (c) => c.blockchain.toLowerCase() === blockchain.toLowerCase(),
     );
 
     if (!asset || !enabled || !chain) {

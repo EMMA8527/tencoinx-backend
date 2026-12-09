@@ -1,21 +1,25 @@
-import { IsNotEmpty, IsOptional, IsString } from "class-validator";
+import { IsNotEmpty, IsOptional, IsString, MaxLength } from "class-validator";
 
 export class GetWithdrawAssetsDto {
 
     @IsString()
     @IsNotEmpty()
+    @MaxLength(128)
     idempotencyKey: string;
 
     @IsString()
     @IsNotEmpty()
+    @MaxLength(64)
     token: string;
 
     @IsString()
     @IsNotEmpty()
+    @MaxLength(64)
     chain: string;
 
     @IsString()
     @IsNotEmpty()
+    @MaxLength(256)
     address: string;
 
     @IsString()
@@ -24,6 +28,7 @@ export class GetWithdrawAssetsDto {
 
     @IsString()
     @IsOptional()
+    @MaxLength(500)
     note?: string;
 
     @IsString()

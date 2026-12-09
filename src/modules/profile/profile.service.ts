@@ -39,6 +39,7 @@ import { NotificationService } from 'src/services/notification/notification.serv
 import { AuthRequest } from 'src/common/types/guards.types';
 import { MobileMoneyEntity, PayoutAccountEntity } from '../pay/entity/payout-account.entity';
 import { logUserActivity, USER_ACTIVITY } from 'src/utils/user-activity.util';
+import { findProfileFiatConfig } from '../../utils/fiat-config.util';
 
 type UserPaymentContext = {
   countryCode: string;
@@ -148,7 +149,7 @@ export class ProfileService {
 
     await this.prisma.$transaction(async (tx) => {
 
-      const virtualAccount = await this.prisma.virtualAccount.create({
+      const virtualAccount = await tx.virtualAccount.create({
         data: {
           userId,
           currencyCode: ctx.currencyCode,
@@ -243,12 +244,14 @@ export class ProfileService {
       throw new NotFoundException('User profile not found');
     }
 
-    const kycTier = await this.prisma.kycTierRule.findFirst({
-      where: {
-        fiatCurrencyConfigId: profile?.fiatCurrencyConfigId!,
-        level: 1,
-      }
-    })
+    // Tiers belong to the country config the customer signed up with.
+    const kycTier = profile.fiatCurrencyConfigId
+      ? await this.prisma.kycTierRule.findUnique({
+        where: {
+          fiatCurrencyConfigId_level: { fiatCurrencyConfigId: profile.fiatCurrencyConfigId, level: 1 },
+        },
+      })
+      : null;
 
     if (!kycTier) {
       throw new NotFoundException('KYC tier not found');
@@ -956,6 +959,7 @@ export class ProfileService {
         defaultCurrency: true,
         hasMobileMoneyAccount: true,
         hasVirtualAccount: true,
+        fiatCurrencyConfigId: true,
       },
     });
 
@@ -966,17 +970,8 @@ export class ProfileService {
     const countryCode = profile.countryCode.trim().toUpperCase();
     const currencyCode = profile.currencyCode || profile.defaultCurrency;
 
-    const fiatConfig = await this.prisma.fiatCurrencyConfig.findFirst({
-      where: {
-        countryCode,
-        isActive: true,
-      },
-      select: {
-        paymentMethods: true,
-        phonePrefix: true,
-        currencyCode: true,
-      },
-    });
+    // The customer's own config: a country can have several (one per currency).
+    const fiatConfig = await findProfileFiatConfig(this.prisma, profile);
 
     if (!fiatConfig) {
       throw new BadRequestException(

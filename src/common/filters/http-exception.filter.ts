@@ -2,50 +2,80 @@ import {
   ExceptionFilter,
   Catch,
   HttpException,
+  HttpStatus,
   Logger,
   type ArgumentsHost,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { SentryExceptionCaptured } from '@sentry/nestjs';
 import { Request, Response } from 'express';
+import { redactForLog } from '../../utils/text.util';
 
-@Catch(HttpException)
+const INTERNAL_ERROR_MESSAGE = 'Something went wrong. Please try again.';
+
+/**
+ * Every error leaves the API in one shape. Anything that is not an HttpException (a database or library error) is
+ * answered with a generic 500: its message can hold table names, constraint names or values, so it is only logged,
+ * and only in short, masked form.
+ */
+@Catch()
 export class HttpExceptionFilter implements ExceptionFilter {
   private readonly logger = new Logger(HttpExceptionFilter.name);
+
   @SentryExceptionCaptured()
-  catch(exception: HttpException, host: ArgumentsHost) {
+  catch(exception: unknown, host: ArgumentsHost) {
     const ctx = host.switchToHttp();
     const response = ctx.getResponse<Response>();
     const request = ctx.getRequest<Request>();
-    let status = exception.getStatus();
+
+    if (!(exception instanceof HttpException)) {
+      this.logger.error({
+        status: HttpStatus.INTERNAL_SERVER_ERROR,
+        error: describeUnexpectedError(exception),
+        method: request.method,
+        path: request.path,
+      });
+      return response.status(HttpStatus.INTERNAL_SERVER_ERROR).json({
+        statusCode: HttpStatus.INTERNAL_SERVER_ERROR,
+        timestamp: new Date().toISOString(),
+        path: request.path,
+        message: INTERNAL_ERROR_MESSAGE,
+      });
+    }
+
+    let status: number = exception.getStatus();
 
     this.logger.error({
       status,
       message: exception.stack,
-      path: request.url,
-      request: request.body,
+      method: request.method,
+      // Never the body or the query string: they carry passwords, PINs, codes and personal data.
+      path: request.path,
     });
 
-    let errorResponse = exception.getResponse() as any;
+    const errorResponse: unknown = exception.getResponse();
     let errorMessage: string | string[] = 'An error occurred';
 
     // Detect and handle ValidationPipe errors
-    if (typeof errorResponse === 'object' && errorResponse !== null) {
-      if (Array.isArray(errorResponse?.message)) {
+    if (
+      typeof errorResponse === 'object' &&
+      errorResponse !== null &&
+      'message' in errorResponse
+    ) {
+      const { message } = errorResponse;
+      if (Array.isArray(message)) {
         status = 422; // Change status to Unprocessable Entity for validation errors
-        errorMessage = errorResponse.message; // Use the array of validation errors
-      } else if (typeof errorResponse.message === 'string') {
-        errorMessage = errorResponse.message; // Use the string error message
+        errorMessage = message.filter(
+          (item): item is string => typeof item === 'string',
+        );
+      } else if (typeof message === 'string') {
+        errorMessage = message;
       }
     } else if (typeof errorResponse === 'string') {
-      errorMessage = errorResponse; // Handle string-based errors
+      errorMessage = errorResponse;
     }
 
-    // Handle specific cases like invalid ObjectIDs
-    if (/Malformed ObjectID/.test(exception.message)) {
-      errorMessage = "Invalid ID provided.";
-    }
-
-    if ([401].includes(status)) {
+    if (status === 401) {
       return response.status(status).json({
         statusCode: status,
         message: errorMessage,
@@ -55,8 +85,24 @@ export class HttpExceptionFilter implements ExceptionFilter {
     return response.status(status).json({
       statusCode: status,
       timestamp: new Date().toISOString(),
-      path: request.url,
+      // The path only: the query string can carry search terms and other personal data.
+      path: request.path,
       message: errorMessage,
     });
   }
+}
+
+/** Enough to find the cause, without the message text of database errors, which can quote the values written. */
+function describeUnexpectedError(exception: unknown): string {
+  if (exception instanceof Prisma.PrismaClientKnownRequestError) {
+    const model = exception.meta?.modelName;
+    return `Prisma ${exception.code} on ${typeof model === 'string' ? model : 'unknown model'}`;
+  }
+  if (exception instanceof Prisma.PrismaClientValidationError) {
+    return 'Prisma validation error (query arguments not logged)';
+  }
+  if (exception instanceof Error) {
+    return `${exception.name}: ${redactForLog(exception.message)}\n${exception.stack?.split('\n').slice(1, 6).join('\n') ?? ''}`;
+  }
+  return 'Non-error value thrown';
 }

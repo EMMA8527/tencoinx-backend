@@ -1,25 +1,21 @@
-import { Controller, Get } from "@nestjs/common";
+import { Controller, Get, Logger } from "@nestjs/common";
 import { PrismaService } from "./prisma/prisma.service";
+import { redactForLog } from "./utils/text.util";
 
 @Controller('/')
 export class AppController {
+  private readonly logger = new Logger(AppController.name);
+
   constructor(private readonly prisma: PrismaService) { }
 
   @Get('status-check')
   async appStatusCheck() {
 
     try {
-      await this.prisma.$connect(); // Simple DB check
-      // await prisma.$queryRaw`SELECT 1`; for SQL DB
-      await this.prisma.adminUser.findFirst({
-        where: {},
-        select: {
-          id: true
-        }
-      });
+      await this.prisma.$queryRaw`SELECT 1`;
       return { status: 'ok' };
     } catch (error) {
-      console.log('/v1/status', error)
+      this.logger.error(`Status check failed: ${redactForLog(error)}`);
       return { status: 'error' };
     }
   }

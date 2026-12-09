@@ -1,10 +1,17 @@
 import {
   BadGatewayException,
   BadRequestException,
+  HttpException,
   Injectable,
   Logger,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
+import {
+  isDefiniteRefusal,
+  ProviderRejectedException,
+} from '../../common/errors/provider-rejected.exception';
+import { cleanJson, redactForLog } from '../../utils/text.util';
 import { CountryPaymentConfigService } from '../country-payment/country-payment-config.service';
 import {
   ApiKeyService,
@@ -15,7 +22,7 @@ import {
   FlutterWavePaymentMethodType,
   FlutterWaveVirtualAccountResponseData,
   FlutterWaveVerifiedTransaction,
-  FlutterWaveTransferData,
+  FlutterWaveVerifiedTransfer,
   type FlutterWaveBank,
   type FlutterWaveMobileMoneyTransferRequest,
   type FlutterWaveMobileNetwork,
@@ -25,6 +32,8 @@ import {
   type FlutterWaveVirtualAccount,
 } from './flutterwave.types';
 import { FLUTTERWAVE_MOBILE_MONEY_BANK_CODES, normalizeCountryCode } from './flutterwave.constants';
+
+const REQUEST_TIMEOUT_MS = 30_000;
 
 @Injectable()
 export class FlutterWaveService {
@@ -40,7 +49,7 @@ export class FlutterWaveService {
   }
 
   async verifyTransaction(
-    transactionId: number,
+    transactionId: number | string,
   ): Promise<FlutterWaveVerifiedTransaction> {
     const payload: unknown = await this.get(
       `/transactions/${encodeURIComponent(String(transactionId))}/verify`,
@@ -69,19 +78,29 @@ export class FlutterWaveService {
       );
     }
 
+    const customer = this.asUnknownRecord(data.customer);
+
     return {
       id: data.id,
       tx_ref: data.tx_ref,
-      flw_ref: data.flw_ref,
+      flw_ref: data.flw_ref.trim(),
       amount: data.amount,
-      currency: data.currency,
-      status: data.status,
+      currency: data.currency.trim().toUpperCase(),
+      status: data.status.trim().toLowerCase(),
+      payment_type: this.pickString(data.payment_type),
+      customerEmail: this.pickString(customer?.email)?.toLowerCase(),
+      processor_response: this.pickString(data.processor_response),
+      auth_model: this.pickString(data.auth_model),
+      narration: this.pickString(data.narration),
+      ip: this.pickString(data.ip),
+      device_fingerprint: this.pickString(data.device_fingerprint),
+      raw: data as Prisma.InputJsonObject,
     };
   }
 
   async getTransfer(
-    transferId: number,
-  ): Promise<FlutterWaveTransferData> {
+    transferId: number | string,
+  ): Promise<FlutterWaveVerifiedTransfer> {
     const payload: unknown = await this.get(
       `/transfers/${encodeURIComponent(String(transferId))}`,
     );
@@ -91,14 +110,33 @@ export class FlutterWaveService {
     if (
       !data ||
       typeof data.id !== 'number' ||
-      !Number.isSafeInteger(data.id)
+      !Number.isSafeInteger(data.id) ||
+      typeof data.reference !== 'string' ||
+      !data.reference.trim() ||
+      typeof data.amount !== 'number' ||
+      !Number.isFinite(data.amount) ||
+      typeof data.currency !== 'string' ||
+      !data.currency.trim() ||
+      typeof data.status !== 'string' ||
+      !data.status.trim()
     ) {
       throw new BadGatewayException(
         'FlutterWave returned incomplete transfer verification data',
       );
     }
 
-    return data as unknown as FlutterWaveTransferData;
+    return {
+      id: data.id,
+      reference: data.reference.trim(),
+      amount: data.amount,
+      currency: data.currency.trim().toUpperCase(),
+      status: data.status.trim().toUpperCase(),
+      complete_message: this.pickString(data.complete_message),
+      narration: this.pickString(data.narration),
+      requires_approval: Boolean(data.requires_approval),
+      is_approved: Boolean(data.is_approved ?? true),
+      raw: data as Prisma.InputJsonObject,
+    };
   }
 
   supportsVirtualAccount(countryCode: string): boolean {
@@ -308,59 +346,43 @@ export class FlutterWaveService {
   async initiateTransfer(
     input: FlutterWavePayoutRequestInput,
   ): Promise<FlutterWaveTransferResult> {
-    const countryCode = normalizeCountryCode(input.countryCode);
-    const currency = input.currency.trim().toUpperCase();
-    const accountBank =
-      input.type === 'bank_transfer'
-        ? this.normalizeBankCode(input.bankCode ?? '')
-        : this.resolveMobileMoneyBankCode(
-            countryCode,
-            input.mobileMoneyProvider ?? '',
-          );
+    return this.submitTransfer('/transfers', input.reference, () => {
+      const countryCode = normalizeCountryCode(input.countryCode);
+      const currency = input.currency.trim().toUpperCase();
+      const accountBank =
+        input.type === 'bank_transfer'
+          ? this.normalizeBankCode(input.bankCode ?? '')
+          : this.resolveMobileMoneyBankCode(
+              countryCode,
+              input.mobileMoneyProvider ?? '',
+            );
 
-    const body: FlutterWaveJson = {
-      account_bank: accountBank,
-      account_number: input.accountNumber.trim(),
-      amount: this.toTransferAmount(input.amount, input.type),
-      currency,
-      narration: input.narration,
-      reference: input.reference,
-      beneficiary_name: input.beneficiaryName.trim(),
-      debit_currency: currency,
-    };
-
-    const callbackUrl = process.env.FLUTTERWAVE_TRANSFER_CALLBACK_URL?.trim();
-    if (callbackUrl) {
-      body.callback_url = callbackUrl;
-    }
-
-    if (input.type === 'mobile_money' && countryCode === 'KE') {
-      body.meta = {
-        sender: input.senderName ?? input.beneficiaryName,
-        sender_country: input.senderCountry ?? countryCode,
-        mobile_number: input.senderMobile ?? input.accountNumber,
+      const body: FlutterWaveJson = {
+        account_bank: accountBank,
+        account_number: input.accountNumber.trim(),
+        amount: this.toTransferAmount(input.amount, input.type),
+        currency,
+        narration: input.narration,
+        reference: input.reference,
+        beneficiary_name: input.beneficiaryName.trim(),
+        debit_currency: currency,
       };
-    }
 
-    console.log('FlutterWave transfer request:', body);
+      const callbackUrl = process.env.FLUTTERWAVE_TRANSFER_CALLBACK_URL?.trim();
+      if (callbackUrl) {
+        body.callback_url = callbackUrl;
+      }
 
-    const payload = await this.post('/transfers', body);
-    const data = this.asRecord(payload.data);
-    const transferId = Number(data.id ?? 0);
+      if (input.type === 'mobile_money' && countryCode === 'KE') {
+        body.meta = {
+          sender: input.senderName ?? input.beneficiaryName,
+          sender_country: input.senderCountry ?? countryCode,
+          mobile_number: input.senderMobile ?? input.accountNumber,
+        };
+      }
 
-    if (!transferId) {
-      throw new BadGatewayException(
-        'FlutterWave did not return a transfer reference',
-      );
-    }
-
-    return {
-      id: transferId,
-      reference: this.pickString(data.reference) ?? input.reference,
-      status: this.pickString(data.status) ?? 'NEW',
-      fee: typeof data.fee === 'number' ? data.fee : undefined,
-      data: payload.data,
-    };
+      return body;
+    });
   }
 
   async initiateDirectMobileMoneyTransfer(input: {
@@ -375,53 +397,39 @@ export class FlutterWaveService {
     phoneNumber: string;
     countryCode: string;
   }): Promise<FlutterWaveTransferResult> {
-    const countryCode = normalizeCountryCode(input.countryCode);
+    return this.submitTransfer('/direct-transfers', input.reference, () => {
+      const countryCode = normalizeCountryCode(input.countryCode);
 
-    const body: FlutterWaveMobileMoneyTransferRequest = {
-      action: 'instant',
-      payment_instruction: {
-        source_currency: countryCode,
-        amount: {
-          applies_to: 'source_currency',
-          value: this.toTransferAmount(
-            input.amount,
-            FlutterWavePaymentMethodType.MOBILE_MONEY,
-          ),
-        },
-        recipient: {
-          name: {
-            first: input.firstName,
-            last: input.lastName,
+      const body: FlutterWaveMobileMoneyTransferRequest = {
+        action: 'instant',
+        payment_instruction: {
+          source_currency: countryCode,
+          amount: {
+            applies_to: 'source_currency',
+            value: this.toTransferAmount(
+              input.amount,
+              FlutterWavePaymentMethodType.MOBILE_MONEY,
+            ),
           },
-          mobile_money: {
-            network: input.network,
-            msisdn: input.phoneNumber,
+          recipient: {
+            name: {
+              first: input.firstName,
+              last: input.lastName,
+            },
+            mobile_money: {
+              network: input.network,
+              msisdn: input.phoneNumber,
+            },
           },
+          destination_currency: input.destinationCurrency,
         },
-        destination_currency: input.destinationCurrency,
-      },
-      type: FlutterWavePaymentMethodType.MOBILE_MONEY,
-      narration: input.narration || 'TenCoinX Direct Transfer',
-      reference: input.reference,
-    };
+        type: FlutterWavePaymentMethodType.MOBILE_MONEY,
+        narration: input.narration || 'TenCoinX Direct Transfer',
+        reference: input.reference,
+      };
 
-    const payload = await this.post('/direct-transfers', body as any);
-    const data = this.asRecord(payload.data);
-    const transferId = Number(data.id ?? 0);
-
-    if (!transferId) {
-      throw new BadGatewayException(
-        'FlutterWave did not return a transfer reference',
-      );
-    }
-
-    return {
-      id: transferId,
-      reference: this.pickString(data.reference) ?? input.reference,
-      status: this.pickString(data.status) ?? 'NEW',
-      fee: typeof data.fee === 'number' ? data.fee : undefined,
-      data: payload.data,
-    };
+      return body;
+    });
   }
 
   async initiateDirectBankTransfer(input: {
@@ -436,53 +444,39 @@ export class FlutterWaveService {
     phoneNumber: string;
     countryCode: string;
   }): Promise<FlutterWaveTransferResult> {
-    const countryCode = normalizeCountryCode(input.countryCode);
+    return this.submitTransfer('/direct-transfers', input.reference, () => {
+      const countryCode = normalizeCountryCode(input.countryCode);
 
-    const body: FlutterWaveMobileMoneyTransferRequest = {
-      action: 'instant',
-      payment_instruction: {
-        source_currency: countryCode,
-        amount: {
-          applies_to: 'source_currency',
-          value: this.toTransferAmount(
-            input.amount,
-            FlutterWavePaymentMethodType.MOBILE_MONEY,
-          ),
-        },
-        recipient: {
-          name: {
-            first: input.firstName,
-            last: input.lastName,
+      const body: FlutterWaveMobileMoneyTransferRequest = {
+        action: 'instant',
+        payment_instruction: {
+          source_currency: countryCode,
+          amount: {
+            applies_to: 'source_currency',
+            value: this.toTransferAmount(
+              input.amount,
+              FlutterWavePaymentMethodType.MOBILE_MONEY,
+            ),
           },
-          mobile_money: {
-            network: input.network,
-            msisdn: input.phoneNumber,
+          recipient: {
+            name: {
+              first: input.firstName,
+              last: input.lastName,
+            },
+            mobile_money: {
+              network: input.network,
+              msisdn: input.phoneNumber,
+            },
           },
+          destination_currency: input.destinationCurrency,
         },
-        destination_currency: input.destinationCurrency,
-      },
-      type: FlutterWavePaymentMethodType.MOBILE_MONEY,
-      narration: input.narration || 'TenCoinX Direct Transfer',
-      reference: input.reference,
-    };
+        type: FlutterWavePaymentMethodType.MOBILE_MONEY,
+        narration: input.narration || 'TenCoinX Direct Transfer',
+        reference: input.reference,
+      };
 
-    const payload = await this.post('/direct-transfers', body as any);
-    const data = this.asRecord(payload.data);
-    const transferId = Number(data.id ?? 0);
-
-    if (!transferId) {
-      throw new BadGatewayException(
-        'FlutterWave did not return a transfer reference',
-      );
-    }
-
-    return {
-      id: transferId,
-      reference: this.pickString(data.reference) ?? input.reference,
-      status: this.pickString(data.status) ?? 'NEW',
-      fee: typeof data.fee === 'number' ? data.fee : undefined,
-      data: payload.data,
-    };
+      return body;
+    });
   }
 
   /** Maps a provider label (e.g. "M-PESA") to the FlutterWave `account_bank` code for the country. */
@@ -519,6 +513,50 @@ export class FlutterWaveService {
     );
   }
 
+  /**
+   * Sends a payout. Throws ProviderRejectedException only when it was definitely not accepted; after any other error the
+   * payout may still go through.
+   */
+  private async submitTransfer(
+    path: '/transfers' | '/direct-transfers',
+    reference: string,
+    buildBody: () => object,
+  ): Promise<FlutterWaveTransferResult> {
+    let body: object;
+    let config: IFlutterWaveApiKeysConfig;
+    try {
+      body = buildBody();
+      config = await this.getResolvedConfig();
+      this.assertConfigured(config.secretKey);
+    } catch (error) {
+      // Nothing was sent.
+      throw new ProviderRejectedException(
+        error instanceof HttpException
+          ? error.message
+          : 'Unable to start this withdrawal. Please try again.',
+        { cause: error },
+      );
+    }
+
+    const payload = await this.send('POST', path, config, body);
+    const data = this.asRecord(payload.data);
+    const transferId = Number(data.id ?? 0);
+
+    if (!transferId) {
+      throw new BadGatewayException(
+        'FlutterWave did not return a transfer reference',
+      );
+    }
+
+    return {
+      id: transferId,
+      reference: this.pickString(data.reference) ?? reference,
+      status: this.pickString(data.status) ?? 'NEW',
+      fee: typeof data.fee === 'number' ? data.fee : undefined,
+      data: payload.data,
+    };
+  }
+
   private toTransferAmount(
     amount: number,
     type: FlutterWavePayoutRequestInput['type'],
@@ -541,29 +579,29 @@ export class FlutterWaveService {
   private async get(path: string): Promise<FlutterWaveJson> {
     const config = await this.getResolvedConfig();
     this.assertConfigured(config.secretKey);
-
-    const response = await fetch(`${config.baseUrl}${path}`, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${config.secretKey}`,
-        'Content-Type': 'application/json',
-      },
-    });
-
-    return this.parseResponse(response, path);
+    return this.send('GET', path, config);
   }
 
   private async post(path: string, body: FlutterWaveJson): Promise<any> {
     const config = await this.getResolvedConfig();
     this.assertConfigured(config.secretKey);
+    return this.send('POST', path, config, body);
+  }
 
+  private async send(
+    method: 'GET' | 'POST',
+    path: string,
+    config: IFlutterWaveApiKeysConfig,
+    body?: object,
+  ): Promise<FlutterWaveJson> {
     const response = await fetch(`${config.baseUrl}${path}`, {
-      method: 'POST',
+      method,
       headers: {
         Authorization: `Bearer ${config.secretKey}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify(body),
+      body: body && JSON.stringify(body),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
 
     return this.parseResponse(response, path);
@@ -582,19 +620,27 @@ export class FlutterWaveService {
     response: Response,
     path: string,
   ): Promise<FlutterWaveJson> {
-    const payload = (await response
-      .json()
-      .catch(() => ({}))) as FlutterWaveJson;
+    const payload = cleanJson(
+      (await response.json().catch(() => ({}))) as FlutterWaveJson,
+    );
     const status = String(payload.status ?? '').toLowerCase();
 
     if (!response.ok || status === 'error') {
       this.logger.warn(
-        `FlutterWave request failed (${response.status}) ${path}: ${JSON.stringify(payload)}`,
+        `FlutterWave request failed (${response.status}) ${path}: ${redactForLog(payload)}`,
       );
 
       const message =
         this.pickString(payload.message) ??
         'Payment provider request failed. Please try again.';
+
+      // Flutterwave's own refusals say status "error"; a proxy's 4xx page proves nothing. 429 is never processed.
+      if (
+        isDefiniteRefusal(response.status) &&
+        (status === 'error' || response.status === 429)
+      ) {
+        throw new ProviderRejectedException(message);
+      }
 
       if (response.status >= 400 && response.status < 500) {
         throw new BadRequestException(message);

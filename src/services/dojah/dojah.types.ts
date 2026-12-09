@@ -1,3 +1,9 @@
+/** The fields of a signed Dojah webhook the handler uses; see modules/webhook/dto/webhook.dto.ts. */
+export type DojahWebhook = {
+  referenceId: string | null;
+  verificationUrl: string | null;
+};
+
 export interface DojahWebhookPayload {
   reference_id?: string;
   referenceId?: string;
