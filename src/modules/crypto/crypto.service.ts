@@ -57,14 +57,17 @@ import { createHash, randomUUID } from 'node:crypto';
 import type Redis from 'ioredis';
 import { REDIS_CLIENT } from 'src/redis/redis.constants';
 import { acquireLease } from 'src/redis/redis-lock';
-import { canonicalChain } from './lib/chains';
+import { canonicalChain, canonicalTokenSymbol } from './lib/chains';
 import {
   withdrawalReplayFailed,
   withdrawalReplayGone,
 } from 'src/common/errors/withdrawal-replay-gone';
 import {
+  lookupChain,
   OpenXSwitchChains,
   type ChainIdentity,
+  type ChainIndex,
+  type ChainLookup,
 } from 'src/services/openxswitch/openxswitch-chains';
 import { decimalString, parseDecimal } from 'src/utils/decimal.util';
 import { containsIgnoreCase, equalsIgnoreCase } from 'src/utils/query.util';
@@ -135,6 +138,15 @@ export function parsePlainCryptoAmount(value: string): Prisma.Decimal | null {
   return PLAIN_DECIMAL.test(value) ? parseDecimal(value) : null;
 }
 
+/**
+ * M-1: what a customer's crypto history shows. A deposit flagged for review (its chain did not match its wallet, say) is
+ * not settled money, so it is left out of the list, the count, the totals and the lookup by reference until a person
+ * settles it. A withdrawal under review stays visible: the customer started it and its amount is still held.
+ */
+export const CUSTOMER_VISIBLE_CRYPTO = {
+  NOT: [{ needsReview: true, type: TransactionType.DEPOSIT }],
+} satisfies Prisma.CryptoTransactionWhereInput;
+
 @Injectable()
 export class CryptoService {
   private readonly logger = new Logger(CryptoService.name);
@@ -153,13 +165,41 @@ export class CryptoService {
 
   /**
    * B83/L3: the canonical chain for whatever the app sent (a chain's name or slug, any case), from OpenXSwitch's list.
-   * A chain OpenXSwitch does not list is a 400, before anything is created or sent.
+   * A chain OpenXSwitch does not list is a 400, before anything is created or sent. L-3: so is a text more than one chain
+   * answers to (a display name equal to another chain's slug, say); the chain's exact slug always resolves.
    */
   private async requireChain(requested: string): Promise<ChainIdentity> {
-    const chain = await this.chains.resolve(requested);
-    if (!chain)
-      throw new BadRequestException(`Unsupported chain: ${requested}`);
-    return chain;
+    const found = await this.chains.resolve(requested);
+    switch (found.kind) {
+      case 'found':
+        return found.chain;
+      case 'ambiguous':
+        throw new BadRequestException(
+          `Chain "${requested}" matches more than one network. Send the network's slug instead.`,
+        );
+      case 'unknown':
+        throw new BadRequestException(`Unsupported chain: ${requested}`);
+      default: {
+        const unreachable: never = found;
+        throw new Error(
+          `Unhandled chain lookup ${JSON.stringify(unreachable)}`,
+        );
+      }
+    }
+  }
+
+  /**
+   * M-2 / B88: the stored chain key (the canonical slug) a read filter means. A filter is never a reason to fail: a text
+   * the list does not resolve, or a list that is unavailable, filters by the text as given (canonical form), which is
+   * what rows written before B83 hold. O(1) after the list is cached.
+   */
+  private async chainFilterKey(requested: string): Promise<string> {
+    const found = await this.chains
+      .resolve(requested)
+      .catch((): ChainLookup => ({ kind: 'unknown' }));
+    return canonicalChain(
+      found.kind === 'found' ? found.chain.slug : requested,
+    );
   }
 
   async getAssets(req: AuthRequest, query: GetAssetsDto) {
@@ -184,7 +224,9 @@ export class CryptoService {
         ...(filter.token
           ? { tokenSymbol: equalsIgnoreCase(filter.token) }
           : {}),
-        ...(filter.chain ? { chain: equalsIgnoreCase(filter.chain) } : {}),
+        ...(filter.chain
+          ? { chain: await this.chainFilterKey(filter.chain) }
+          : {}),
       },
       _sum: { balance: true },
       _min: { tokenName: true },
@@ -407,7 +449,7 @@ export class CryptoService {
   async withdrawAssets(req: AuthRequest, payload: GetWithdrawAssetsDto) {
     const user = req.user;
 
-    const tokenSymbol = payload.token.toUpperCase();
+    const tokenSymbol = canonicalTokenSymbol(payload.token);
     const { address } = payload;
 
     const amount = parsePlainCryptoAmount(payload.amount);
@@ -417,19 +459,20 @@ export class CryptoService {
       );
     }
 
+    // B83 / M-2: the wallet, its balance line and the withdrawal row are all stored under the chain's slug; the app may
+    // name the chain either way, so it is resolved before anything is looked up or compared, replays included.
+    const chain = await this.requireChain(payload.chain);
+    const chainKey = canonicalChain(chain.slug);
+
     // B66: the same key again replays the first answer, as fiat withdrawals do, instead of refusing it as a duplicate.
-    if (await this.replayCryptoWithdrawal(user.id, payload, amount)) {
+    if (await this.replayCryptoWithdrawal(user.id, payload, amount, chainKey)) {
       return CRYPTO_WITHDRAWAL_ACCEPTED;
     }
     // B69: let through without the 2-minute slot as a replay, but the first withdrawal was released in between.
     if (req.withdrawalReplayOnly) throw withdrawalReplayGone();
 
-    // B83: the wallet is stored under the chain's slug; the app may name the chain either way.
-    const chain = await this.requireChain(payload.chain);
     const wallet = await this.prisma.cryptoWallet.findUnique({
-      where: {
-        userId_chain: { userId: user.id, chain: canonicalChain(chain.slug) },
-      },
+      where: { userId_chain: { userId: user.id, chain: chainKey } },
     });
 
     if (!wallet) throw new BadRequestException('Wallet not found');
@@ -452,7 +495,9 @@ export class CryptoService {
         (error instanceof Prisma.PrismaClientKnownRequestError &&
           error.code === 'P2002')
       ) {
-        if (await this.replayCryptoWithdrawal(user.id, payload, amount)) {
+        if (
+          await this.replayCryptoWithdrawal(user.id, payload, amount, chainKey)
+        ) {
           return CRYPTO_WITHDRAWAL_ACCEPTED;
         }
       }
@@ -541,12 +586,14 @@ export class CryptoService {
    * the first request did. The same key for a different withdrawal is a 409. A refused withdrawal released its key, so
    * it is not found here and the retry is a new withdrawal. L1: a withdrawal that failed later (OpenXSwitch or the
    * reconciler said failed) keeps its key, and its replay is a 409 saying it did not go through, never "accepted"; fiat
-   * answers the same way. O(1): one unique lookup.
+   * answers the same way. M-2: the chain is compared as the canonical slug (`chainKey`, resolved from the request), so
+   * naming the chain "BNB Smart Chain" on the replay of a "bsc" withdrawal is the same withdrawal. O(1): one unique lookup.
    */
   private async replayCryptoWithdrawal(
     userId: string,
     payload: GetWithdrawAssetsDto,
     amount: Prisma.Decimal,
+    chainKey: string,
   ): Promise<boolean> {
     const prior = await this.prisma.cryptoTransaction.findUnique({
       where: {
@@ -568,8 +615,9 @@ export class CryptoService {
     if (
       prior.type !== TransactionType.WITHDRAW ||
       !prior.amount.equals(amount) ||
-      prior.tokenSymbol.toUpperCase() !== payload.token.toUpperCase() ||
-      prior.blockchain.toUpperCase() !== payload.chain.toUpperCase() ||
+      canonicalTokenSymbol(prior.tokenSymbol) !==
+        canonicalTokenSymbol(payload.token) ||
+      !(await this.isStoredChain(prior.blockchain, chainKey)) ||
       prior.toAddress !== payload.address
     ) {
       throw new ConflictException(
@@ -579,6 +627,21 @@ export class CryptoService {
     if (prior.status === CRYPTO_TX_STATUS.FAILED)
       throw withdrawalReplayFailed();
     return true;
+  }
+
+  /**
+   * Whether a chain stored on a row is `chainKey` (a canonical slug). Rows written since M-2 hold the slug; an older row
+   * (upper-case text, or a display name) is resolved through the list. O(1) after the list is cached.
+   */
+  private async isStoredChain(
+    stored: string,
+    chainKey: string,
+  ): Promise<boolean> {
+    if (canonicalChain(stored) === chainKey) return true;
+    const found = await this.chains.resolve(stored);
+    return (
+      found.kind === 'found' && canonicalChain(found.chain.slug) === chainKey
+    );
   }
 
   /** The OpenXSwitch account the current keys point at; 503 when none is configured. */
@@ -597,7 +660,8 @@ export class CryptoService {
 
   /**
    * Checks the balance and saves the pending withdrawal before anything is sent. The wallet lock makes simultaneous
-   * requests wait for each other, and withdrawals still pending count as spent.
+   * requests wait for each other, and withdrawals still pending count as spent. M-2: the balance line is found, and the
+   * row stored, under the wallet's own canonical chain (its slug), never the request's spelling.
    */
   private async recordWithdrawal(
     wallet: CryptoWallet,
@@ -607,8 +671,8 @@ export class CryptoService {
   ): Promise<CryptoTransaction> {
     const { userId } = wallet;
     const { idempotencyKey, address, note } = payload;
-    const tokenSymbol = payload.token.toUpperCase();
-    const blockchain = payload.chain.toUpperCase();
+    const tokenSymbol = canonicalTokenSymbol(payload.token);
+    const blockchain = canonicalChain(wallet.chain);
 
     try {
       return await this.prisma.$transaction(async (tx) => {
@@ -620,11 +684,13 @@ export class CryptoService {
         });
         if (duplicate) throw new IdempotencyTwinRecorded();
 
-        const asset = await tx.cryptoWalletAsset.findFirst({
+        const asset = await tx.cryptoWalletAsset.findUnique({
           where: {
-            cryptoWalletId: wallet.id,
-            tokenSymbol: equalsIgnoreCase(tokenSymbol),
-            chain: equalsIgnoreCase(blockchain),
+            cryptoWalletId_tokenSymbol_chain: {
+              cryptoWalletId: wallet.id,
+              tokenSymbol,
+              chain: blockchain,
+            },
           },
         });
         if (!asset) throw new BadRequestException('Insufficient balance');
@@ -634,7 +700,6 @@ export class CryptoService {
           wallet.id,
           asset.balance,
           tokenSymbol,
-          blockchain,
         );
         if (available.lessThan(amount)) {
           throw new BadRequestException('Insufficient balance');
@@ -698,14 +763,15 @@ export class CryptoService {
 
   /**
    * What the customer can still spend: OpenXSwitch's last reported balance minus withdrawals not yet settled. Only a
-   * figure to act on when read under the wallet lock.
+   * figure to act on when read under the wallet lock. M-2: the hold is every pending withdrawal of the token from this
+   * wallet. A wallet is one chain (unique user_id, chain), so no chain text is compared: a hold recorded under any
+   * spelling of the chain still counts.
    */
   private async availableBalance(
     db: Pick<Prisma.TransactionClient, 'cryptoTransaction'>,
     cryptoWalletId: string,
     balance: Prisma.Decimal,
     tokenSymbol: string,
-    blockchain: string,
   ): Promise<Prisma.Decimal> {
     const pending = await db.cryptoTransaction.aggregate({
       where: {
@@ -713,7 +779,6 @@ export class CryptoService {
         type: TransactionType.WITHDRAW,
         status: CRYPTO_TX_STATUS.PENDING,
         tokenSymbol: equalsIgnoreCase(tokenSymbol),
-        blockchain: equalsIgnoreCase(blockchain),
       },
       _sum: { amount: true },
     });
@@ -1302,11 +1367,12 @@ export class CryptoService {
       'USD',
     );
 
-    const wallet = await this.prisma.cryptoWallet.findFirst({
-      where: {
-        userId: user.id,
-        chain: equalsIgnoreCase(payload.network),
-      },
+    // M-2 / B88: the wallet and its balance line are stored under the chain's slug; the network may be named either way.
+    const walletChain = canonicalChain(
+      (await this.requireChain(payload.network)).slug,
+    );
+    const wallet = await this.prisma.cryptoWallet.findUnique({
+      where: { userId_chain: { userId: user.id, chain: walletChain } },
     });
 
     if (!wallet)
@@ -1314,11 +1380,13 @@ export class CryptoService {
         'User does not have a wallet for this network',
       );
 
-    const heldAsset = await this.prisma.cryptoWalletAsset.findFirst({
+    const heldAsset = await this.prisma.cryptoWalletAsset.findUnique({
       where: {
-        cryptoWalletId: wallet.id,
-        tokenSymbol: equalsIgnoreCase(token),
-        chain: equalsIgnoreCase(payload.network),
+        cryptoWalletId_tokenSymbol_chain: {
+          cryptoWalletId: wallet.id,
+          tokenSymbol: canonicalTokenSymbol(token),
+          chain: walletChain,
+        },
       },
     });
 
@@ -1330,7 +1398,6 @@ export class CryptoService {
           wallet.id,
           heldAsset.balance,
           token,
-          payload.network,
         )
       : new Prisma.Decimal(0);
     if (available.lessThan(sellAmount)) {
@@ -1793,6 +1860,26 @@ export class CryptoService {
     }
   }
 
+  /**
+   * M-2: rows store the chain's slug; the app shows a name. Display names from OpenXSwitch's list, as a lookup that never
+   * fails: with no list, or a chain it does not resolve, the stored text is the name. One list read, then O(1) per row.
+   */
+  private async chainDisplayNames(): Promise<(stored: string) => string> {
+    const index: ChainIndex | null = await this.chains
+      .snapshot()
+      .catch((error: unknown) => {
+        this.logger.warn(
+          `Chain names unavailable for history, showing slugs: ${redactForLog(error)}`,
+        );
+        return null;
+      });
+    return (stored) => {
+      if (!index) return stored;
+      const found = lookupChain(index, stored);
+      return found.kind === 'found' ? found.chain.name : stored;
+    };
+  }
+
   async getTransactions(
     req: AuthRequest,
     query: CryptoTransactionHistoryQueryDto = {},
@@ -1800,7 +1887,10 @@ export class CryptoService {
     const userId = req.user.id;
     const limit = Math.min(query.limit ?? 10, 100);
 
-    const where: Prisma.CryptoTransactionWhereInput = { userId };
+    const where: Prisma.CryptoTransactionWhereInput = {
+      userId,
+      ...CUSTOMER_VISIBLE_CRYPTO,
+    };
 
     const periodStart = this.getPeriodStartDate(query.period);
     if (periodStart) {
@@ -1831,7 +1921,7 @@ export class CryptoService {
     }
 
     if (query.blockchain) {
-      where.blockchain = equalsIgnoreCase(query.blockchain);
+      where.blockchain = await this.chainFilterKey(query.blockchain);
     }
 
     if (query.tokenSymbol) {
@@ -1872,6 +1962,7 @@ export class CryptoService {
                COUNT(*) AS "count"
         FROM "crypto_transactions"
         WHERE "user_id" = ${userId}::uuid
+          AND NOT ("needs_review" AND "type" = 'DEPOSIT')
         ${periodStart ? Prisma.sql`AND "created_at" >= ${periodStart}` : Prisma.empty}
         GROUP BY 1, 2`,
     ]);
@@ -1886,8 +1977,9 @@ export class CryptoService {
       txCount += Number(flow.count);
     }
 
+    const chainName = await this.chainDisplayNames();
     const items = transactions.map((tx) =>
-      formatCryptoTransactionHistoryItem(tx),
+      formatCryptoTransactionHistoryItem(tx, chainName(tx.blockchain)),
     );
 
     return {
@@ -1911,15 +2003,19 @@ export class CryptoService {
   async getTransactionByReference(req: AuthRequest, reference: string) {
     const userId = req.user.id;
     const transaction = await this.prisma.cryptoTransaction.findFirst({
-      where: { userId, reference },
+      where: { userId, reference, ...CUSTOMER_VISIBLE_CRYPTO },
     });
 
     if (!transaction) {
       throw new NotFoundException('Crypto transaction not found');
     }
 
+    const chainName = await this.chainDisplayNames();
     return {
-      data: formatCryptoTransactionHistoryItem(transaction),
+      data: formatCryptoTransactionHistoryItem(
+        transaction,
+        chainName(transaction.blockchain),
+      ),
     };
   }
 

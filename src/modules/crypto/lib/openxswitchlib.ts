@@ -17,6 +17,14 @@ export type OpenXSwitchConfigResolver = () => Promise<OpenXSwitchConfig>;
 /** B85: tokens-with-chains is paged. 100 per page and at most 50 pages: 5,000 tokens, far above today's list. */
 const TOKEN_LIST_PAGE_LIMIT = 100;
 const TOKEN_LIST_MAX_PAGES = 50;
+/**
+ * L-1: one page of the token list (at most 100 small objects) normally answers well under a second. The client's general
+ * 30 s timeout is sized for withdrawals, not for a list that webhooks and wallet requests can wait on: a page slower than
+ * 5 s means OpenXSwitch is in trouble, and OpenXSwitchChains then serves its last copy instead. The whole read is also
+ * capped, so a slow provider costs at most 15 s however many pages there are.
+ */
+const TOKEN_LIST_PAGE_TIMEOUT_MS = 5_000;
+const TOKEN_LIST_TOTAL_TIMEOUT_MS = 15_000;
 
 const WITHDRAWALS_UNAVAILABLE =
   'Crypto withdrawals are unavailable right now. Please try again later.';
@@ -132,21 +140,35 @@ export class OpenXSwitchLib {
    * `pageLimit` (OpenXSwitch's pagination guide; its default page is 10 items). The list is returned unfiltered and
    * unparsed beyond being an array: OpenXSwitchChains caches it and builds the chain identity from it.
    *
-   * Bounded: at most TOKEN_LIST_MAX_PAGES requests. A list longer than that, a page that is not an array, or a page
-   * number that comes back different from the one asked for (pagination ignored, so pages would repeat) throws: an
-   * incomplete list would wrongly refuse real chains, so the caller serves its last good copy instead. O(pages).
+   * Where the list ends: at `totalPage` when it is a positive integer. Without a usable `totalPage` (L-2), a full page
+   * (as many items as the page size OpenXSwitch echoes in `pageLimit`, else the size asked for) means there may be more,
+   * so the next page is read; a shorter or empty page is the last.
+   *
+   * Never partial: a list longer than TOKEN_LIST_MAX_PAGES pages, a page that is not an array, a page number that comes
+   * back different from the one asked for (pagination ignored, so pages would repeat), or a page slower than
+   * TOKEN_LIST_PAGE_TIMEOUT_MS (or the whole read past TOKEN_LIST_TOTAL_TIMEOUT_MS) throws. An incomplete list would
+   * wrongly refuse real chains, so the caller serves its last good copy instead. O(pages).
    */
   async getSupportTokensWithBlockchain(): Promise<unknown[]> {
     const config = await this.resolveConfig();
+    const deadline = Date.now() + TOKEN_LIST_TOTAL_TIMEOUT_MS;
     const tokens: unknown[] = [];
     for (let pageNo = 1; ; pageNo++) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error(
+          `OpenXSwitch token list not read within ${TOKEN_LIST_TOTAL_TIMEOUT_MS} ms (stopped before page ${pageNo})`,
+        );
+      }
       const body = await this.http.get<{
         data?: unknown;
         totalPage?: unknown;
         pageNo?: unknown;
+        pageLimit?: unknown;
       }>('/v2/chains/tokens-with-chains', {
         ...this.auth(config),
         params: { pageNo, pageLimit: TOKEN_LIST_PAGE_LIMIT },
+        timeout: Math.min(TOKEN_LIST_PAGE_TIMEOUT_MS, remaining),
       });
       const page: unknown = body?.data;
       if (!isUnknownArray(page)) {
@@ -159,13 +181,17 @@ export class OpenXSwitchLib {
       }
       tokens.push(...page);
 
-      const totalPage = Number(body.totalPage);
-      const lastPage =
-        Number.isSafeInteger(totalPage) && totalPage >= 1 ? totalPage : 1;
-      if (pageNo >= lastPage || page.length === 0) return tokens;
+      if (page.length === 0) return tokens;
+      const totalPage = positiveInteger(body.totalPage);
+      const isLastPage =
+        totalPage !== null
+          ? pageNo >= totalPage
+          : page.length <
+            (positiveInteger(body.pageLimit) ?? TOKEN_LIST_PAGE_LIMIT);
+      if (isLastPage) return tokens;
       if (pageNo >= TOKEN_LIST_MAX_PAGES) {
         throw new Error(
-          `OpenXSwitch token list has ${lastPage} pages, more than the ${TOKEN_LIST_MAX_PAGES} read`,
+          `OpenXSwitch token list has more than the ${TOKEN_LIST_MAX_PAGES} pages read (totalPage=${totalPage ?? 'absent'})`,
         );
       }
     }
@@ -363,4 +389,12 @@ function asStringRecord(value: unknown): Record<string, string> | null {
 /** Array.isArray narrows unknown to any[]; this keeps the elements unknown. */
 function isUnknownArray(value: unknown): value is unknown[] {
   return Array.isArray(value);
+}
+
+/** A number or numeric string that is a whole number of at least 1; null otherwise (absent, 0, "abc", 2.5). */
+function positiveInteger(value: unknown): number | null {
+  if (typeof value !== 'number' && typeof value !== 'string') return null;
+  if (typeof value === 'string' && !value.trim()) return null;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : null;
 }

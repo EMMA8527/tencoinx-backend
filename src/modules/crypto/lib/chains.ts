@@ -16,3 +16,12 @@ export const CHAIN_NAME = /^(?=.*[A-Za-z0-9])[A-Za-z0-9 ._()/+:,-]{1,64}$/;
 export function canonicalChain(chain: string): string {
   return chain.trim().toLowerCase();
 }
+
+/**
+ * M-2: a token symbol as we store and compare it on balance lines (CryptoWalletAsset.tokenSymbol) and withdrawals:
+ * trimmed, upper case. A CHECK in the init migration holds the stored form, so the unique (wallet, token, chain) index
+ * cannot be dodged by case. Pure, O(length).
+ */
+export function canonicalTokenSymbol(symbol: string): string {
+  return symbol.trim().toUpperCase();
+}

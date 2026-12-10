@@ -7,6 +7,7 @@ import {
 } from '../modules/crypto/lib/crypto-balance-refresh';
 import type { OpenXSwitchLib } from '../modules/crypto/lib/openxswitchlib';
 import { PrismaService } from '../prisma/prisma.service';
+import { OpenXSwitchChains } from '../services/openxswitch/openxswitch-chains';
 import { BaseQueueConsumer } from './base-queue.consumer';
 import { JOBS, QUEUES } from './bull-job';
 
@@ -23,6 +24,7 @@ export class CryptoBalanceConsumer extends BaseQueueConsumer {
   constructor(
     private readonly prisma: PrismaService,
     @Inject('OpenXSwitchLib') private readonly openXSwitch: OpenXSwitchLib,
+    private readonly chains: OpenXSwitchChains,
   ) {
     super();
   }
@@ -31,7 +33,11 @@ export class CryptoBalanceConsumer extends BaseQueueConsumer {
   async refresh(job: Job<unknown>) {
     const { cryptoTransactionId } = parseDepositBalanceRefreshJob(job.data);
     return refreshDepositBalance(
-      { prisma: this.prisma, openXSwitch: this.openXSwitch },
+      {
+        prisma: this.prisma,
+        openXSwitch: this.openXSwitch,
+        chains: this.chains,
+      },
       cryptoTransactionId,
     );
   }

@@ -44,7 +44,7 @@ CREATE TYPE "TransactionMethod" AS ENUM ('BANK_TRANSFER', 'MOBILE_MONEY', 'TCX_U
 CREATE TYPE "NotificationType" AS ENUM ('WITHDRAW', 'DEPOSIT_BANK_TRANSFER', 'MOBILE_MONEY_WITHDRAW', 'GENERAL', 'SYSTEM');
 
 -- CreateEnum
-CREATE TYPE "UnmatchedDepositReason" AS ENUM ('UNKNOWN_CUSTOMER', 'CURRENCY_MISMATCH', 'UNSUPPORTED_PAYMENT_TYPE', 'SETTLED_AMOUNT_MISSING', 'SETTLED_AMOUNT_INVALID', 'AMOUNT_PRECISION', 'ACCOUNT_CLOSED');
+CREATE TYPE "UnmatchedDepositReason" AS ENUM ('UNKNOWN_CUSTOMER', 'CURRENCY_MISMATCH', 'UNSUPPORTED_PAYMENT_TYPE', 'SETTLED_AMOUNT_MISSING', 'SETTLED_AMOUNT_INVALID', 'AMOUNT_PRECISION', 'ACCOUNT_CLOSED', 'CHAIN_MISMATCH', 'CHAIN_AMBIGUOUS', 'CHAIN_UNRESOLVED');
 
 -- CreateEnum
 CREATE TYPE "UnmatchedDepositStatus" AS ENUM ('NEEDS_REVIEW', 'RESOLVED');
@@ -955,7 +955,7 @@ CREATE UNIQUE INDEX "crypto_wallets_user_id_chain_key" ON "crypto_wallets"("user
 CREATE INDEX "crypto_wallet_balances_user_id_idx" ON "crypto_wallet_balances"("user_id");
 
 -- CreateIndex
-CREATE INDEX "crypto_wallet_balances_crypto_wallet_id_idx" ON "crypto_wallet_balances"("crypto_wallet_id");
+CREATE UNIQUE INDEX "crypto_wallet_balances_crypto_wallet_id_token_symbol_chain_key" ON "crypto_wallet_balances"("crypto_wallet_id", "token_symbol", "chain");
 
 -- CreateIndex
 CREATE INDEX "virtual_accounts_user_id_status_idx" ON "virtual_accounts"("user_id", "status");
@@ -1288,3 +1288,12 @@ ALTER TABLE "fiat_transactions" ADD CONSTRAINT "fiat_transactions_amounts_add_up
 -- Written by hand (B86, AML): one ID number verifies one account. Partial, so unverified attempts and rows without an ID
 -- are unconstrained. Prisma ignores partial indexes it did not create, so this causes no drift (schema.prisma, UserProfile).
 CREATE UNIQUE INDEX "user_profiles_verified_identity_key" ON "user_profiles" ("identity_type", "identity_number") WHERE "identity_verified";
+
+-- Written by hand (M-2): balance lines are stored in canonical form, token symbol upper case and chain the wallet's
+-- lower-case slug (crypto/lib/chains.ts), so the unique (crypto_wallet_id, token_symbol, chain) index cannot be dodged by
+-- case or spaces (schema.prisma, CryptoWalletAsset).
+ALTER TABLE "crypto_wallet_balances" ADD CONSTRAINT "crypto_wallet_balances_canonical_check" CHECK ("token_symbol" = upper(btrim("token_symbol")) AND "chain" = lower(btrim("chain")));
+
+-- Written by hand (B74, M-2): a wallet's chain is stored lower case and trimmed, which the unique (user_id, chain) index
+-- relies on to stop a second wallet for one chain (schema.prisma, CryptoWallet).
+ALTER TABLE "crypto_wallets" ADD CONSTRAINT "crypto_wallets_chain_canonical_check" CHECK ("chain" = lower(btrim("chain")));

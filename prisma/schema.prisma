@@ -426,8 +426,11 @@ model CryptoWalletAsset {
   cryptoWalletId String       @map("crypto_wallet_id") @db.Uuid
   cryptoWallet   CryptoWallet @relation(fields: [cryptoWalletId], references: [id], onDelete: Restrict)
 
+  // M-2: one balance line per wallet, token and chain. Stored canonical (token_symbol upper case, chain the wallet's
+  // lower-case slug), which hand-written CHECKs in the init migration hold, so case cannot dodge the index. It leads with
+  // cryptoWalletId, so it also serves lookups by wallet.
+  @@unique([cryptoWalletId, tokenSymbol, chain])
   @@index([userId])
-  @@index([cryptoWalletId])
   @@map("crypto_wallet_balances")
 }
 
@@ -863,6 +866,13 @@ enum UnmatchedDepositReason {
   AMOUNT_PRECISION
   /// The customer deleted their account: the money is theirs, but nobody can use the wallet, so a person returns it.
   ACCOUNT_CLOSED
+  /// M-1 (OpenXSwitch): the deposit names a customer's wallet id, but a chain none of that id's wallets is on.
+  CHAIN_MISMATCH
+  /// M-1 (OpenXSwitch): more than one of the wallet id's wallets, or more than one listed chain, answers to the chain.
+  CHAIN_AMBIGUOUS
+  /// M-1 (OpenXSwitch): the chain is not in OpenXSwitch's list yet. OpenXSwitch keeps retrying (we answer 502); a later
+  /// delivery that matches settles the deposit and resolves this row by itself.
+  CHAIN_UNRESOLVED
 }
 
 enum UnmatchedDepositStatus {
@@ -874,6 +884,11 @@ enum UnmatchedDepositStatus {
 /// verified re-fetch, never from the webhook body. A person resolves it (admin API under D-003). Only what resolving needs
 /// is kept: the provider ids (everything else can be fetched again), the amounts, and the email only when no customer
 /// matched it.
+///
+/// M-1: also OpenXSwitch crypto deposits that cannot be matched to one wallet (provider "openXSwitch"; `currency` is the
+/// token symbol, `providerReference` the chain hash or, without one, OpenXSwitch's id; `userId` set when every wallet with
+/// that wallet id is one customer's). Such a deposit has no crypto transaction, no balance change and nothing the customer
+/// sees until it is matched.
 model UnmatchedDeposit {
   id                    String                 @id @default(uuid(7)) @db.Uuid
   provider              String

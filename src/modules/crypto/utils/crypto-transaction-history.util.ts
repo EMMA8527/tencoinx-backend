@@ -33,7 +33,10 @@ export type FormattedCryptoTransactionItem = {
   tokenSymbol: string;
   tokenName: string;
   tokenTicker: string;
+  /** The chain as stored: OpenXSwitch's slug ("bsc") for rows written since M-2. Kept for the explorer link and filters. */
   blockchain: string;
+  /** M-2 (additive): the chain's display name from OpenXSwitch's list ("BNB Smart Chain"); the stored text when unknown. */
+  blockchainName: string;
   network: string;
   protocol?: string | null;
   isNative?: boolean | null;
@@ -78,7 +81,8 @@ export function formatRelativeTime(date: Date): string {
   return date.toLocaleDateString('en-US', {
     day: 'numeric',
     month: 'short',
-    year: date.getFullYear() !== new Date().getFullYear() ? 'numeric' : undefined,
+    year:
+      date.getFullYear() !== new Date().getFullYear() ? 'numeric' : undefined,
   });
 }
 
@@ -171,7 +175,10 @@ function resolveCryptoTitle(tx: CryptoTransaction): string {
   }
 }
 
-function resolveCryptoSubtitle(tx: CryptoTransaction): string {
+function resolveCryptoSubtitle(
+  tx: CryptoTransaction,
+  blockchainName: string,
+): string {
   if (tx.note?.trim()) {
     return tx.note.trim();
   }
@@ -182,12 +189,15 @@ function resolveCryptoSubtitle(tx: CryptoTransaction): string {
     return `From: ${truncateAddress(tx.fromAddress)}`;
   }
   if (tx.blockchain) {
-    return `${tx.tokenName || tx.tokenSymbol} · ${tx.blockchain}`;
+    return `${tx.tokenName || tx.tokenSymbol} · ${blockchainName}`;
   }
   return tx.tokenName || tx.tokenSymbol || 'Crypto Transfer';
 }
 
-function resolveCryptoStatus(rawStatus?: string | null): { status: string; statusLabel: string } {
+function resolveCryptoStatus(rawStatus?: string | null): {
+  status: string;
+  statusLabel: string;
+} {
   const normalized = String(rawStatus || '').toLowerCase();
   if (
     normalized === 'completed' ||
@@ -226,8 +236,10 @@ function formatCryptoSignedAmount(
   return `${prefix}${formatted} ${symbol}`;
 }
 
+/** `blockchainName`: the chain's display name (CryptoService.chainDisplayNames); defaults to the stored text. */
 export function formatCryptoTransactionHistoryItem(
   tx: CryptoTransaction,
+  blockchainName: string = tx.blockchain,
 ): FormattedCryptoTransactionItem {
   const createdAt =
     tx.createdAt instanceof Date ? tx.createdAt : new Date(tx.createdAt);
@@ -247,7 +259,7 @@ export function formatCryptoTransactionHistoryItem(
     txType,
     icon: resolveCryptoIcon(tx.type),
     title: resolveCryptoTitle(tx),
-    sub: resolveCryptoSubtitle(tx),
+    sub: resolveCryptoSubtitle(tx, blockchainName),
     status,
     statusLabel,
     amountLocal: decimalString(tx.amount.abs()),
@@ -264,6 +276,7 @@ export function formatCryptoTransactionHistoryItem(
     tokenName: tx.tokenName,
     tokenTicker: tx.tokenTicker,
     blockchain: tx.blockchain,
+    blockchainName,
     network: tx.network || tx.blockchain,
     protocol: tx.protocol || null,
     isNative: tx.isNative ?? null,
@@ -277,8 +290,10 @@ export function formatCryptoTransactionHistoryItem(
     txHash: tx.hash,
     hash: tx.hash,
     explorerUrl,
-    confirmation: tx.confirmation || (status === 'completed' ? 'Confirmed on-chain' : '0 Confirmations'),
-    confirmed: tx.confirmed ?? (status === 'completed'),
+    confirmation:
+      tx.confirmation ||
+      (status === 'completed' ? 'Confirmed on-chain' : '0 Confirmations'),
+    confirmed: tx.confirmed ?? status === 'completed',
     confirmedAt: tx.confirmedAt ? tx.confirmedAt.toISOString() : null,
     note: tx.note,
     formattedAmount: formatCryptoSignedAmount(amount, symbol, direction),

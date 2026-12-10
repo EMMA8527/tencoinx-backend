@@ -1,9 +1,14 @@
 import { isUUID } from 'class-validator';
 import type { PrismaService } from '../../../prisma/prisma.service';
-import { parseApiTokenBalances } from '../../reconciliation/openxswitch-transaction';
+import {
+  parseApiTokenBalances,
+  type ApiTokenBalance,
+} from '../../reconciliation/openxswitch-transaction';
+import { canonicalTokenSymbol } from './chains';
 import { lockCryptoWallet } from './crypto-wallet-lock';
 import { saveTokenBalance } from './openxswitch-webhook';
 import type { OpenXSwitchLib } from './openxswitchlib';
+import { compareWalletChain, type ChainDirectory } from './wallet-chain';
 
 /**
  * M4: a successful deposit recorded while OpenXSwitch's balance list had no line for its token. The webhook answers 200
@@ -34,16 +39,20 @@ export type BalanceRefreshOutcome = 'saved' | 'newer-kept' | 'deposit-gone';
 
 /**
  * Fetches the deposit's token balance and stores it under the wallet lock, the same write the webhook makes
- * (saveTokenBalance keeps a newer balance already stored). One provider call and O(lines) to find the token's line.
+ * (saveTokenBalance keeps a newer balance already stored). M-2 / B88: the line is the token's on the wallet's chain under
+ * the canonical identity (a line spelled by display name counts), and it is stored under the wallet's slug. OpenXSwitch
+ * is asked with the slug as its own list spells it when the list has it. One provider call, O(lines) to find the line.
+ * Throws when the chain list is needed and unavailable (the queue retries).
  */
 export async function refreshDepositBalance(
   deps: {
     prisma: PrismaService;
     openXSwitch: Pick<OpenXSwitchLib, 'getWalletTokenBalances'>;
+    chains: Pick<ChainDirectory, 'compare' | 'resolve'>;
   },
   cryptoTransactionId: string,
 ): Promise<BalanceRefreshOutcome> {
-  const { prisma, openXSwitch } = deps;
+  const { prisma, openXSwitch, chains } = deps;
   const deposit = await prisma.cryptoTransaction.findUnique({
     where: { id: cryptoTransactionId },
     include: { cryptoWallet: true },
@@ -51,24 +60,31 @@ export async function refreshDepositBalance(
   if (!deposit) return 'deposit-gone';
   const wallet = deposit.cryptoWallet;
 
-  const symbol = deposit.tokenSymbol.toUpperCase();
-  const blockchain = deposit.blockchain.toUpperCase();
-  const line = parseApiTokenBalances(
+  const listed = await chains.resolve(wallet.chain);
+  const symbol = canonicalTokenSymbol(deposit.tokenSymbol);
+  let line: ApiTokenBalance | null = null;
+  for (const item of parseApiTokenBalances(
     await openXSwitch.getWalletTokenBalances({
       walletId: wallet.walletId,
       token: deposit.tokenSymbol,
-      blockchain: deposit.blockchain,
+      blockchain: listed.kind === 'found' ? listed.chain.slug : wallet.chain,
     }),
-  ).find(
-    (item) =>
-      item.symbol.toUpperCase() === symbol &&
-      item.blockchain.toUpperCase() === blockchain,
-  );
+  )) {
+    if (canonicalTokenSymbol(item.symbol) !== symbol) continue;
+    if (
+      (await compareWalletChain(chains, wallet.chain, item.blockchain)) !==
+      'same'
+    ) {
+      continue;
+    }
+    if (!line || item.updatedAt > line.updatedAt) line = item;
+  }
   if (!line) {
     throw new BalanceNotListedYet(
-      `OpenXSwitch lists no ${deposit.tokenSymbol} balance on ${deposit.blockchain} for deposit ${deposit.id} yet`,
+      `OpenXSwitch lists no ${deposit.tokenSymbol} balance on ${wallet.chain} for deposit ${deposit.id} yet`,
     );
   }
+  const found = line;
 
   const saved = await prisma.$transaction(async (tx) => {
     await lockCryptoWallet(tx, wallet.id);
@@ -76,13 +92,13 @@ export async function refreshDepositBalance(
       token: {
         name: deposit.tokenName,
         symbol: deposit.tokenSymbol,
-        blockchain: deposit.blockchain,
+        blockchain: wallet.chain,
         contractAddress: deposit.contractAddress,
         isNative: deposit.isNative ?? false,
         decimals: deposit.decimals ?? 0,
       },
-      balance: line.balance,
-      occurredAt: line.updatedAt,
+      balance: found.balance,
+      occurredAt: found.updatedAt,
     });
   });
   return saved ? 'saved' : 'newer-kept';

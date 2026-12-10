@@ -5,6 +5,7 @@ import {
 } from '@nestjs/common';
 import { KycStatus, NotificationType, Prisma } from '@prisma/client';
 import axios, { type AxiosResponse } from 'axios';
+import { createHash } from 'node:crypto';
 import { isUUID } from 'class-validator';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { ApiKeyService } from '../api-key/api-key.service';
@@ -243,10 +244,16 @@ export class DojahService {
    * B86: an approval for an ID that another account already verified becomes a review with `identity_in_use`. The other
    * account is never named, logged or hinted at; the customer sees the usual review message.
    *
-   * Lock order: the customer's `user_profiles` row (FOR UPDATE, taken by the caller) -> `kyc-identity:<type>:<number>`.
+   * Lock order: the customer's `user_profiles` row (FOR UPDATE, taken by the caller) -> `kyc-identity:<sha256>`.
    * Nothing else takes a `kyc-identity:` lock, and different customers lock different profile rows, so this cannot
-   * deadlock. The key is hashed by Postgres (hashtextextended) and never logged; the ID number is compared exactly as it
-   * is stored (identity_type lower case, identity_number trimmed). O(1): one indexed lookup.
+   * deadlock. The ID number is compared exactly as it is stored (identity_type lower case, identity_number trimmed).
+   * O(1): one indexed lookup.
+   *
+   * Info finding (B2.2): the lock key is the sha256 of `<type>:<number>`, made here, so the BVN or NIN is never a bound
+   * parameter of the lock statement (Postgres statement logs, slow-query logs and pg_stat_activity would show it);
+   * Postgres then folds the digest to a lock id (hashtextextended). The lookup below must still bind the number: the
+   * column holds it in plain text (B92), and the same transaction writes it. Looking it up by a hash needs a stored keyed
+   * hash and an index on it, which is B92's fix, not this one's.
    */
   private async withIdentityUniqueness(
     tx: Prisma.TransactionClient,
@@ -255,7 +262,7 @@ export class DojahService {
   ): Promise<VerificationAssessment> {
     if (assessment.outcome !== 'approved') return assessment;
     const { type, number } = assessment.identity;
-    const key = `kyc-identity:${type}:${number}`;
+    const key = `kyc-identity:${createHash('sha256').update(`${type}:${number}`).digest('hex')}`;
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
     const holder = await tx.userProfile.findFirst({
       where: {

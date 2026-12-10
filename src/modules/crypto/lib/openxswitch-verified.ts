@@ -3,9 +3,11 @@ import {
   parseApiTokenBalances,
   type ApiTransaction,
 } from '../../reconciliation/openxswitch-transaction';
+import { canonicalChain, canonicalTokenSymbol } from './chains';
 import { CRYPTO_TX_STATUS, type CryptoTxStatus } from './crypto-wallet-lock';
 import type { WalletEvent } from './openxswitch-webhook';
 import type { OpenXSwitchLib } from './openxswitchlib';
+import { compareWalletChain, type ChainDirectory } from './wallet-chain';
 
 /** An API transaction whose status we know how to apply. */
 export type KnownApiTransaction = ApiTransaction & { status: CryptoTxStatus };
@@ -32,11 +34,23 @@ export function isKnownApiTransaction(
  * `ownReference` is the reference a new withdrawal row would get. A deposit's is always OpenXSwitch's transaction id
  * (M6): `refId` on an incoming transaction is the wallet's refId (the customer's walletRefId), shared by every deposit
  * to that wallet, so it can never identify one.
+ *
+ * M-2 / B88: the event is always about `where.walletChain`, the wallet's canonical slug: that is the chain the event and
+ * its balance line are stored under, never OpenXSwitch's raw text. A balance line counts when its token is the
+ * transaction's (any case) and its chain is the wallet's under the canonical identity, so a line spelled "BNB Smart
+ * Chain" settles a "bsc" wallet. Two such lines: the newer wins. `where.queryChain` is the text OpenXSwitch is asked with.
+ * Throws when the chain list is needed and unavailable (the caller retries).
  */
 export async function walletEventFromApi(
   openXSwitch: Pick<OpenXSwitchLib, 'getWalletTokenBalances'>,
+  chains: Pick<ChainDirectory, 'compare'>,
   tx: KnownApiTransaction,
-  where: { walletId: string; blockchain: string; ownReference: string },
+  where: {
+    walletId: string;
+    walletChain: string;
+    queryChain: string;
+    ownReference: string;
+  },
 ): Promise<WalletEvent | null> {
   let balance: Prisma.Decimal | null = null;
   let occurredAt = new Date();
@@ -46,14 +60,24 @@ export async function walletEventFromApi(
       await openXSwitch.getWalletTokenBalances({
         walletId: where.walletId,
         token: tx.tokenSymbol,
-        blockchain: where.blockchain,
+        blockchain: where.queryChain,
       }),
     );
-    const line = lines.find(
-      (item) =>
-        item.symbol.toUpperCase() === tx.tokenSymbol.toUpperCase() &&
-        item.blockchain.toUpperCase() === where.blockchain.toUpperCase(),
-    );
+    const symbol = canonicalTokenSymbol(tx.tokenSymbol);
+    let line: (typeof lines)[number] | null = null;
+    for (const item of lines) {
+      if (canonicalTokenSymbol(item.symbol) !== symbol) continue;
+      if (
+        (await compareWalletChain(
+          chains,
+          where.walletChain,
+          item.blockchain,
+        )) !== 'same'
+      ) {
+        continue;
+      }
+      if (!line || item.updatedAt > line.updatedAt) line = item;
+    }
     if (line) {
       balance = line.balance;
       // The balance belongs to this moment; saveBalance keeps a newer one already stored.
@@ -80,7 +104,7 @@ export async function walletEventFromApi(
     token: {
       name: tx.tokenName ?? tx.tokenSymbol,
       symbol: tx.tokenSymbol,
-      blockchain: where.blockchain,
+      blockchain: canonicalChain(where.walletChain),
       contractAddress: tx.tokenAddress,
       isNative: tx.isNative,
       decimals: tx.decimals,

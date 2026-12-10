@@ -850,13 +850,22 @@ export class WithdrawalReconcilerService {
   }
 
   /**
-   * A final answer from OpenXSwitch, applied through the webhook's own path. B81: as in the webhook, a transaction on a
-   * chain that is not the wallet's (under the canonical identity) is never applied; the withdrawal goes to a person.
+   * A final answer from OpenXSwitch, applied through the webhook's own path. B81 / M-1(c): as in the webhook, a
+   * transaction whose chain is not the wallet's is never applied:
+   * - a chain the list does not know (`unknown`) asks for a fresh list and is looked at again later (retry with backoff),
+   *   since a newly listed chain is not a mismatch;
+   * - a chain that resolves elsewhere (`different`) or names more than one chain (`ambiguous`) goes to a person, and the
+   *   withdrawal keeps its hold.
    */
   private async applyCryptoOutcome(
     row: CryptoRow,
     tx: KnownApiTransaction,
   ): Promise<Verdict> {
+    const unclear = (reason: string, error: unknown): Verdict => ({
+      kind: 'retry',
+      action: 'left-unclear',
+      detail: `reason=${reason}:${redactForLog(error).replace(/\s+/g, '-')}`,
+    });
     if (tx.blockchain) {
       let comparison: Awaited<ReturnType<typeof compareWalletChain>>;
       try {
@@ -866,25 +875,42 @@ export class WithdrawalReconcilerService {
           tx.blockchain,
         );
       } catch (error) {
-        return {
-          kind: 'retry',
-          action: 'left-unclear',
-          detail: `reason=chain-list-unavailable:${redactForLog(error).replace(/\s+/g, '-')}`,
-        };
+        return unclear('chain-list-unavailable', error);
       }
-      if (comparison !== 'same') {
-        return {
-          kind: 'review',
-          reason: 'chain-mismatch',
-          detail: `wallet=${row.cryptoWallet.chain} provider=${tx.blockchain} comparison=${comparison}`,
-        };
+      switch (comparison) {
+        case 'same':
+          break;
+        case 'unknown':
+          this.chains.requestRefresh();
+          return {
+            kind: 'retry',
+            action: 'left-unclear',
+            detail: `reason=chain-not-listed wallet=${row.cryptoWallet.chain} provider=${tx.blockchain}`,
+          };
+        case 'different':
+        case 'ambiguous':
+          return {
+            kind: 'review',
+            reason: 'chain-mismatch',
+            detail: `wallet=${row.cryptoWallet.chain} provider=${tx.blockchain} comparison=${comparison}`,
+          };
+        default: {
+          const unreachable: never = comparison;
+          throw new Error(`Unhandled chain comparison ${String(unreachable)}`);
+        }
       }
     }
-    const event = await walletEventFromApi(this.openXSwitch, tx, {
-      walletId: row.cryptoWallet.walletId,
-      blockchain: tx.blockchain ?? row.blockchain,
-      ownReference: row.reference,
-    });
+    let event: Awaited<ReturnType<typeof walletEventFromApi>>;
+    try {
+      event = await walletEventFromApi(this.openXSwitch, this.chains, tx, {
+        walletId: row.cryptoWallet.walletId,
+        walletChain: row.cryptoWallet.chain,
+        queryChain: tx.blockchain ?? row.cryptoWallet.chain,
+        ownReference: row.reference,
+      });
+    } catch (error) {
+      return unclear('balance-lookup-failed', error);
+    }
     if (!event) {
       return {
         kind: 'retry',
