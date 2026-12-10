@@ -29,10 +29,8 @@ import {
 } from '../../utils/crypto.util';
 import {
   ForgotPasswordDto,
-  ForgotPinDto,
   PinSigninDto,
   ResetPasswordDto,
-  ResetPinDto,
   SigninDto,
   SignupDto,
   VerifySigninDto,
@@ -216,11 +214,11 @@ export class AuthenticationService {
     }
 
     const otp = await this.otpService.verifySignInCode(user.id, dto.code);
-    if (!otp) {
+    // B63: the code is spent before the session exists, so two requests racing with one code get one session.
+    if (!otp || !(await this.otpService.consume(otp.id))) {
       throw new BadRequestException(API_MESSAGES.INVALID_VERIFICATION_CODE);
     }
 
-    await this.otpService.markVerified(otp.id);
     // Password + email code is the proof that unlocks PIN sign-in (B20).
     await this.pinAttempts.clearSignInLock(user.id);
 
@@ -374,40 +372,46 @@ export class AuthenticationService {
 
     const passwordHash = await createPasswordHash(dto.newPassword);
 
-    const updated = await this.prisma.user.update({
-      where: { id: user.id },
-      data: { passwordHash },
-      select: { passwordHash: true },
+    await this.prisma.$transaction(async (tx) => {
+      // B63: spend the code in the same transaction as the reset, so one code resets the password once.
+      if (!(await this.otpService.consume(otp.id, tx))) {
+        throw new BadRequestException(API_MESSAGES.INVALID_VERIFICATION_CODE);
+      }
+
+      const updated = await tx.user.update({
+        where: { id: user.id },
+        data: { passwordHash },
+        select: { passwordHash: true },
+      });
+
+      if (
+        !updated.passwordHash ||
+        !(await verifySecret(dto.newPassword, updated.passwordHash))
+      ) {
+        this.logger.error(`password reset did not persist for user ${user.id}`);
+        throw new BadRequestException(
+          'Unable to update password. Please try again.',
+        );
+      }
+
+      await tx.userSession.updateMany({
+        where: {
+          userId: user.id,
+          status: SessionStatus.ACTIVE,
+        },
+        data: { status: SessionStatus.REVOKED },
+      });
+
+      await tx.userAuditLog.create({
+        data: {
+          userId: user.id,
+          action: 'PASSWORD_RESET_COMPLETED',
+          description: 'Password reset via app code',
+          ipAddress: context.ipAddress,
+        },
+      });
     });
 
-    if (
-      !updated.passwordHash ||
-      !(await verifySecret(dto.newPassword, updated.passwordHash))
-    ) {
-      this.logger.error(`password reset did not persist for user ${user.id}`);
-      throw new BadRequestException(
-        'Unable to update password. Please try again.',
-      );
-    }
-
-    await this.prisma.userSession.updateMany({
-      where: {
-        userId: user.id,
-        status: SessionStatus.ACTIVE,
-      },
-      data: { status: SessionStatus.REVOKED },
-    });
-
-    await this.prisma.userAuditLog.create({
-      data: {
-        userId: user.id,
-        action: 'PASSWORD_RESET_COMPLETED',
-        description: 'Password reset via app code',
-        ipAddress: context.ipAddress,
-      },
-    });
-
-    await this.otpService.markVerified(otp.id);
     await this.otpService.clearUnverifiedSignInCodes(user.id);
 
     return { message: API_MESSAGES.PASSWORD_UPDATED };
@@ -455,18 +459,18 @@ export class AuthenticationService {
     const now = new Date();
     const expiresAt = signInSessionExpiry(now);
 
-    const deviceCount = await this.prisma.userDevice.count({
-      where: {
-        userId: user.id,
-      },
-    });
-
     await this.prisma.$transaction(async (tx) => {
       let deviceRecordId: string | undefined;
 
       if (options.deviceId) {
-        // Check if this is the first device for the user. If so, 12 hours withdrawal restrictions will be lifted for this device. Otherwise
-        const isFirstDevice = deviceCount == 0;
+        // B30: sign-ins for one user take turns on the user row, so the device count below cannot be read by two of them
+        // before either writes. Otherwise two first sign-ins would both see 0 and both become the first device.
+        await tx.$queryRaw`SELECT 1 FROM users WHERE id = ${user.id}::uuid FOR UPDATE`;
+        const deviceCount = await tx.userDevice.count({
+          where: { userId: user.id },
+        });
+        // The first device is exempt from the new-device withdrawal hold (NewDeviceGuard).
+        const isFirstDevice = deviceCount === 0;
 
         if (!isFirstDevice) {
           await tx.userDevice.updateMany({

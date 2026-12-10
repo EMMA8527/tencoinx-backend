@@ -1,0 +1,402 @@
+/**
+ * Decides what a Dojah EasyOnboard verification proves (B72, D-009).
+ *
+ * Without an OTP step, the selfie-against-ID match and the liveness check are the only proof that the person owns the ID,
+ * so approval needs every one of them, read from the record we fetched back from Dojah (never the webhook body):
+ *  - Dojah's own outcome: `status === true` and `verification_status` "Completed";
+ *  - the selfie step passed, with a selfie-to-ID match confidence at or above the threshold (and no explicit "no match");
+ *  - liveness passed, with its score at or above the threshold wherever Dojah sends one;
+ *  - an ID type and number;
+ *  - the name on the government record (or the ID document) compatible with the customer's profile name.
+ * Anything missing, unreadable or below a threshold is `review`, never `approved`. Field names Dojah has not documented
+ * are read defensively: an unrecognised shape can only make a check fail.
+ *
+ * Pure: no I/O. O(size of the record) per call.
+ */
+
+export type VerificationThresholds = {
+  /** Minimum selfie-to-ID match confidence, 0-100. */
+  selfieMatch: number;
+  /** Minimum liveness score, 0-100, applied only when Dojah sends one. */
+  liveness: number;
+};
+
+export type ProfileName = {
+  firstName: string;
+  lastName: string;
+  otherName: string | null;
+};
+
+/** Why an otherwise finished verification was held for a person to review. Codes only: no personal data. */
+export type ReviewReason =
+  | 'status_not_completed'
+  | 'reference_mismatch'
+  | 'selfie_step_missing'
+  | 'selfie_step_failed'
+  | 'selfie_match_missing'
+  | 'selfie_match_unreadable'
+  | 'selfie_match_rejected'
+  | 'selfie_match_below_threshold'
+  | 'liveness_failed'
+  | 'liveness_unreadable'
+  | 'liveness_below_threshold'
+  | 'id_type_missing'
+  | 'id_number_missing'
+  | 'id_step_failed'
+  | 'government_check_failed'
+  | 'record_name_missing'
+  | 'profile_name_too_short'
+  | 'name_mismatch';
+
+export type VerifiedIdentity = {
+  /** Lower case, e.g. "bvn", "nin". */
+  type: string;
+  number: string;
+  firstName: string;
+  lastName: string;
+  dob: string | null;
+  phone: string | null;
+};
+
+export type VerificationAssessment =
+  | { outcome: 'in_progress'; status: string }
+  | { outcome: 'failed'; status: string }
+  | { outcome: 'review'; status: string; reasons: ReviewReason[] }
+  | {
+      outcome: 'approved';
+      status: string;
+      identity: VerifiedIdentity;
+      selfieMatch: number;
+      liveness: number | null;
+    };
+
+type JsonRecord = Record<string, unknown>;
+
+const IN_PROGRESS_STATUSES = new Set(['pending', 'ongoing']);
+const FAILED_STATUSES = new Set(['failed', 'abandoned']);
+const MAX_ID_NUMBER_LENGTH = 64;
+
+function asRecord(value: unknown): JsonRecord | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as JsonRecord)
+    : null;
+}
+
+/** Follows `keys` through nested objects; undefined as soon as a step is not an object. */
+function at(root: unknown, ...keys: string[]): unknown {
+  let current: unknown = root;
+  for (const key of keys) {
+    const record = asRecord(current);
+    if (!record) return undefined;
+    current = record[key];
+  }
+  return current;
+}
+
+function text(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+function firstText(...values: unknown[]): string | null {
+  for (const value of values) {
+    const found = text(value);
+    if (found) return found;
+  }
+  return null;
+}
+
+/** A score field: absent (undefined/null), a finite number, or unreadable (anything else, e.g. "high", NaN). */
+type Score =
+  | { kind: 'absent' }
+  | { kind: 'value'; value: number }
+  | { kind: 'unreadable' };
+
+function readScore(value: unknown): Score {
+  if (value === undefined || value === null) return { kind: 'absent' };
+  if (typeof value === 'number') {
+    return Number.isFinite(value)
+      ? { kind: 'value', value }
+      : { kind: 'unreadable' };
+  }
+  if (typeof value === 'string' && /^\s*\d+(\.\d+)?\s*$/.test(value)) {
+    return { kind: 'value', value: Number(value) };
+  }
+  return { kind: 'unreadable' };
+}
+
+/**
+ * Dojah's verification lookup answers EasyOnboard records unwrapped and other products under `entity`. Accept either;
+ * null when the body is neither.
+ */
+export function extractVerificationRecord(body: unknown): JsonRecord | null {
+  const root = asRecord(body);
+  if (!root) return null;
+  const entity = asRecord(root.entity);
+  if (entity) return entity;
+  const looksLikeRecord =
+    'reference_id' in root || 'verification_status' in root || 'status' in root;
+  return looksLikeRecord ? root : null;
+}
+
+/** The government records under `data.government_data.data`, keyed by ID type ("bvn", "nin", ...). */
+function governmentRecords(record: JsonRecord): Map<string, JsonRecord> {
+  const records = new Map<string, JsonRecord>();
+  const byType = asRecord(at(record, 'data', 'government_data', 'data'));
+  if (!byType) return records;
+  for (const [key, value] of Object.entries(byType)) {
+    const entry = asRecord(value);
+    if (!entry) continue;
+    records.set(key.toLowerCase(), asRecord(entry.entity) ?? entry);
+  }
+  return records;
+}
+
+/** The government record for the checked ID type; the only record when Dojah keys it differently; else null. */
+function governmentRecordFor(
+  record: JsonRecord,
+  idType: string | null,
+): JsonRecord | null {
+  const records = governmentRecords(record);
+  const byType = idType ? records.get(idType) : undefined;
+  if (byType) return byType;
+  if (records.size !== 1) return null;
+  const [only] = [...records.values()];
+  return only ?? null;
+}
+
+/** The ID Dojah checked: the (id_type, value) pair, else the (verification_type, verification_value) pair. Never mixed. */
+function readIdentityId(record: JsonRecord): {
+  type: string | null;
+  number: string | null;
+} {
+  const idType = text(record.id_type);
+  const idValue = text(record.value);
+  if (idType && idValue) return { type: idType.toLowerCase(), number: idValue };
+  const verificationType = text(record.verification_type);
+  const verificationValue = text(record.verification_value);
+  if (verificationType && verificationValue) {
+    return { type: verificationType.toLowerCase(), number: verificationValue };
+  }
+  return {
+    type: (idType ?? verificationType)?.toLowerCase() ?? null,
+    number: idValue ?? verificationValue,
+  };
+}
+
+type RecordName = { first: string; last: string; middle: string | null };
+
+function nameFrom(source: JsonRecord | null): RecordName | null {
+  if (!source) return null;
+  const first = firstText(source.first_name, source.firstname);
+  const last = firstText(source.last_name, source.surname, source.lastname);
+  if (!first || !last) return null;
+  return {
+    first,
+    last,
+    middle: firstText(source.middle_name, source.middlename),
+  };
+}
+
+/**
+ * Name tokens: accents folded, lower case, split on anything that is not a letter, single letters (initials) dropped.
+ * O(length of the name).
+ */
+export function nameTokens(...parts: (string | null | undefined)[]): string[] {
+  return parts
+    .filter((part): part is string => typeof part === 'string')
+    .join(' ')
+    .normalize('NFKD')
+    .replace(/\p{M}/gu, '')
+    .toLowerCase()
+    .split(/[^\p{L}]+/u)
+    .filter((token) => token.length > 1);
+}
+
+/**
+ * Same person by name, lenient on case, accents, order and extra names (e.g. a middle name on the record); strict on
+ * anything else: every name the customer gave must appear on the record, and at least two must match. A nickname or a
+ * misspelling is not a match, so it goes to review rather than approval. O(p + r) with a set over the record's tokens.
+ */
+export function namesCompatible(
+  profile: ProfileName,
+  recordName: RecordName,
+): 'match' | 'profile_too_short' | 'mismatch' {
+  const profileTokens = new Set(
+    nameTokens(profile.firstName, profile.otherName, profile.lastName),
+  );
+  if (profileTokens.size < 2) return 'profile_too_short';
+  const recordTokens = new Set(
+    nameTokens(recordName.first, recordName.middle, recordName.last),
+  );
+  for (const token of profileTokens) {
+    if (!recordTokens.has(token)) return 'mismatch';
+  }
+  return 'match';
+}
+
+/** The selfie-to-ID match: every confidence Dojah sends must clear the threshold, and none may say "no match". */
+function assessSelfieMatch(
+  record: JsonRecord,
+  governmentRecord: JsonRecord | null,
+  threshold: number,
+  reasons: ReviewReason[],
+): number | null {
+  const selfieData = at(record, 'data', 'selfie', 'data');
+  const governmentSelfie = asRecord(governmentRecord?.selfie_verification);
+  const scores = [
+    readScore(at(selfieData, 'match_score')),
+    readScore(at(selfieData, 'confidence')),
+    readScore(governmentSelfie?.confidence_value),
+  ];
+  const explicitMatches = [at(selfieData, 'match'), governmentSelfie?.match];
+
+  if (explicitMatches.some((match) => match === false)) {
+    reasons.push('selfie_match_rejected');
+  }
+  if (scores.some((score) => score.kind === 'unreadable')) {
+    reasons.push('selfie_match_unreadable');
+    return null;
+  }
+  const values = scores.flatMap((score) =>
+    score.kind === 'value' ? [score.value] : [],
+  );
+  if (values.length === 0) {
+    reasons.push('selfie_match_missing');
+    return null;
+  }
+  const lowest = Math.min(...values);
+  if (lowest < threshold) reasons.push('selfie_match_below_threshold');
+  return lowest;
+}
+
+/** Liveness: the selfie step (Dojah's liveness capture) passed, and any liveness score clears the threshold. */
+function assessLiveness(
+  record: JsonRecord,
+  threshold: number,
+  reasons: ReviewReason[],
+): number | null {
+  const selfieData = at(record, 'data', 'selfie', 'data');
+  if (
+    at(selfieData, 'liveness_check') === false ||
+    at(selfieData, 'liveness') === false
+  ) {
+    reasons.push('liveness_failed');
+  }
+  const scores = [
+    readScore(at(selfieData, 'liveness_score')),
+    readScore(at(selfieData, 'liveness_probability')),
+  ];
+  if (scores.some((score) => score.kind === 'unreadable')) {
+    reasons.push('liveness_unreadable');
+    return null;
+  }
+  const values = scores.flatMap((score) =>
+    score.kind === 'value' ? [score.value] : [],
+  );
+  if (values.length === 0) return null;
+  const lowest = Math.min(...values);
+  if (lowest < threshold) reasons.push('liveness_below_threshold');
+  return lowest;
+}
+
+/**
+ * The decision for one verification record. `expectedReference` is the reference we looked it up by; a record that names
+ * a different one is held for review.
+ */
+export function assessVerification(
+  body: unknown,
+  profile: ProfileName,
+  thresholds: VerificationThresholds,
+  expectedReference: string,
+): VerificationAssessment {
+  const record = asRecord(body) ?? {};
+  const status = (text(record.verification_status) ?? '').toLowerCase();
+
+  if (IN_PROGRESS_STATUSES.has(status))
+    return { outcome: 'in_progress', status };
+  if (FAILED_STATUSES.has(status)) return { outcome: 'failed', status };
+  // Dojah finished and said no.
+  if (record.status === false && status === 'completed') {
+    return { outcome: 'failed', status };
+  }
+
+  const reasons: ReviewReason[] = [];
+  if (record.status !== true || status !== 'completed') {
+    reasons.push('status_not_completed');
+  }
+  const recordReference = text(record.reference_id);
+  if (recordReference && recordReference !== expectedReference) {
+    reasons.push('reference_mismatch');
+  }
+
+  const selfieStep = asRecord(at(record, 'data', 'selfie'));
+  if (!selfieStep) reasons.push('selfie_step_missing');
+  else if (selfieStep.status !== true) reasons.push('selfie_step_failed');
+
+  const id = readIdentityId(record);
+  if (!id.type) reasons.push('id_type_missing');
+  if (!id.number || id.number.length > MAX_ID_NUMBER_LENGTH) {
+    reasons.push('id_number_missing');
+  }
+  if (at(record, 'data', 'id', 'status') === false) {
+    reasons.push('id_step_failed');
+  }
+  if (at(record, 'data', 'government_data', 'status') === false) {
+    reasons.push('government_check_failed');
+  }
+
+  const governmentRecord = governmentRecordFor(record, id.type);
+
+  const selfieMatch = assessSelfieMatch(
+    record,
+    governmentRecord,
+    thresholds.selfieMatch,
+    reasons,
+  );
+  const liveness = assessLiveness(record, thresholds.liveness, reasons);
+
+  // The name comes from the government record, else the ID document; never from user_data, which the app pre-fills.
+  const recordName =
+    nameFrom(governmentRecord) ??
+    nameFrom(asRecord(at(record, 'data', 'id', 'data', 'id_data')));
+  if (!recordName) {
+    reasons.push('record_name_missing');
+  } else {
+    const names = namesCompatible(profile, recordName);
+    if (names === 'profile_too_short') reasons.push('profile_name_too_short');
+    if (names === 'mismatch') reasons.push('name_mismatch');
+  }
+
+  if (
+    reasons.length > 0 ||
+    selfieMatch === null ||
+    !recordName ||
+    !id.type ||
+    !id.number
+  ) {
+    return { outcome: 'review', status, reasons };
+  }
+
+  const identitySource =
+    governmentRecord ??
+    asRecord(at(record, 'data', 'id', 'data', 'id_data')) ??
+    {};
+  return {
+    outcome: 'approved',
+    status,
+    selfieMatch,
+    liveness,
+    identity: {
+      type: id.type,
+      number: id.number,
+      firstName: recordName.first,
+      lastName: recordName.last,
+      dob: firstText(
+        identitySource.date_of_birth,
+        identitySource.dob,
+        identitySource.birthdate,
+      ),
+      phone: firstText(identitySource.phone_number, identitySource.telephoneno),
+    },
+  };
+}

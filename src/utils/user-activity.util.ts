@@ -6,6 +6,7 @@ export const USER_ACTIVITY = {
   PHONE_VERIFIED: 'PHONE_VERIFIED',
   KYC_VERIFIED: 'KYC_VERIFIED',
   KYC_FAILED: 'KYC_FAILED',
+  KYC_UNDER_REVIEW: 'KYC_UNDER_REVIEW',
   VIRTUAL_ACCOUNT_CREATED: 'VIRTUAL_ACCOUNT_CREATED',
   PAYOUT_ACCOUNT_ADDED: 'PAYOUT_ACCOUNT_ADDED',
   CRYPTO_WALLET_CREATED: 'CRYPTO_WALLET_CREATED',
@@ -41,8 +42,11 @@ export async function logUserActivity(
     await db.userAuditLog.create({ data });
   } catch (error) {
     // Prisma removes $connect from transaction clients.
-    const inTransaction = typeof (db as { $connect?: unknown }).$connect !== 'function';
+    const inTransaction =
+      typeof (db as { $connect?: unknown }).$connect !== 'function';
     if (inTransaction) throw error;
-    logger.warn(`Failed to record ${data.action} for ${data.userId}: ${error?.message}`);
+    logger.warn(
+      `Failed to record ${data.action} for ${data.userId}: ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
 }

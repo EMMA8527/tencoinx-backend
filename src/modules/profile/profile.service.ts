@@ -24,6 +24,7 @@ import { OtpService } from '../../services/otp/otp.service';
 import { TermiiService } from '../../services/termii/termii.service';
 import { normalizePhoneNumber } from '../../utils/phone.util';
 import { formatUserName } from '../../utils/user-name.util';
+import { cleanJson } from '../../utils/text.util';
 import {
   DEFAULT_MOBILE_MONEY_PROVIDERS,
   PLATFORM_PAYMENT_METHOD_SLUGS,
@@ -37,10 +38,7 @@ import {
   UpdatePushNotificationTokenDto,
   VerifyPhoneNumberOTPDto,
 } from './dto/profile.dto';
-import { CreateNotificationDto } from '../pay/dto/pay.dto';
-import { PayNotificationType } from '../pay/constants/pay.enums';
 import { NOTIFICATION_TYPE_LABELS } from '../pay/constants/pay.constants';
-import { NotificationService } from 'src/services/notification/notification.service';
 import { AuthRequest } from 'src/common/types/guards.types';
 import {
   MobileMoneyEntity,
@@ -67,7 +65,6 @@ export class ProfileService {
     private readonly flutterWave: FlutterWaveService,
     private readonly termii: TermiiService,
     private readonly otpService: OtpService,
-    private readonly notifications: NotificationService,
   ) {}
 
   async setupPayment(req: AuthRequest) {
@@ -168,7 +165,10 @@ export class ProfileService {
           provider: 'flutterWave',
           status: VirtualAccountStatus.ACTIVE,
           lastActivityAt: new Date(),
-          metaData: flutterWaveAccount.metaData,
+          // Provider JSON: NUL and lone surrogates removed, or Postgres refuses the whole write.
+          metaData: cleanJson<Prisma.InputJsonValue>(
+            flutterWaveAccount.metaData,
+          ),
         },
       });
 
@@ -176,7 +176,7 @@ export class ProfileService {
         where: { userId },
         data: {
           hasVirtualAccount: true,
-          virtualAccountId: virtualAccount.id!,
+          virtualAccountId: virtualAccount.id,
         },
       });
 
@@ -268,6 +268,11 @@ export class ProfileService {
     }
 
     await this.prisma.$transaction(async (tx) => {
+      // B63: spend the code with the change it authorizes; a parallel request with the same code gets nothing.
+      if (!(await this.otpService.consume(otp.id, tx))) {
+        throw new BadRequestException(API_MESSAGES.INVALID_VERIFICATION_CODE);
+      }
+
       await tx.user.update({
         where: { id: userId },
         data: {
@@ -306,7 +311,6 @@ export class ProfileService {
       });
     });
 
-    await this.otpService.markVerified(otp.id);
     await this.otpService.clearUnverifiedPhoneVerificationCodes(userId);
 
     return {
@@ -917,7 +921,7 @@ export class ProfileService {
     return {};
   }
 
-  async getNotificationTypes() {
+  getNotificationTypes() {
     return {
       data: Object.entries(NOTIFICATION_TYPE_LABELS).map(([value, label]) => ({
         value,
@@ -934,22 +938,6 @@ export class ProfileService {
     });
 
     return { data: notifications };
-  }
-
-  async createNotification(userId: string, dto: CreateNotificationDto) {
-    const notification = await this.notifications.dispatch({
-      userId,
-      type: dto.type as PayNotificationType,
-      title: dto.title,
-      body: dto.body,
-      channel:
-        dto.type === PayNotificationType.SYSTEM ? 'system' : 'transaction',
-    });
-
-    return {
-      message: 'Notification created',
-      data: notification,
-    };
   }
 
   private toPayoutAccountEntity(

@@ -1,4 +1,4 @@
-import { AuthRequest } from 'src/common/types/guards.types';
+import type { Request } from 'express';
 import { UAParser } from 'ua-parser-js';
 
 export type ClientContext = {
@@ -7,13 +7,12 @@ export type ClientContext = {
   deviceId?: string;
   deviceName?: string;
   platform?: string;
-  metaData?: Record<string, any>;
+  metaData?: Record<string, unknown>;
 };
 
-export function clientContextFromRequest(req: AuthRequest): ClientContext {
-
-  const metaData = UAParser(req.headers['user-agent']);
-
+export function clientContextFromRequest(req: Request): ClientContext {
+  const userAgent = req.headers['user-agent'];
+  const metaData = UAParser(userAgent);
   const { device, os, ua } = metaData;
 
   return {
@@ -22,15 +21,15 @@ export function clientContextFromRequest(req: AuthRequest): ClientContext {
     deviceId: JSON.stringify(ua),
     deviceName: device.model,
     platform: os.name,
-    metaData
+    metaData: { ...metaData },
   };
 }
 
-function resolveIp(req: AuthRequest): string | undefined {
-  const forwarded = req.headers['x-forwarded-for'];
-  if (typeof forwarded === 'string' && forwarded.length > 0) {
-    return forwarded.split(',')[0].trim();
-  }
-
-  return (req as any)?.ip || (req as any)?.socket?.remoteAddress || undefined;
+/**
+ * The client address for audit logs (B49): `req.ip`, which Express derives from X-Forwarded-For only through the
+ * TRUST_PROXY hops configured in app.setup.ts, exactly as the rate limiter does. Reading X-Forwarded-For directly would
+ * let any client write whatever address it likes into the audit log.
+ */
+function resolveIp(req: Request): string | undefined {
+  return req.ip || undefined;
 }

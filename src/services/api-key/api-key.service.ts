@@ -1,4 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
+import type { PlatformSetting } from '@prisma/client';
+import { redactForLog } from 'src/utils/text.util';
 import { PlatformSettingsService } from 'src/services/platform-settings/platform-settings.service';
 
 export interface ApiKeyConfig {
@@ -34,121 +36,93 @@ export interface IFlutterWaveApiKeysConfig {
   secretKey: string;
 }
 
+/** The provider settings record, or null when it could not be read. */
+type ProviderSettings = Pick<
+  PlatformSetting,
+  | 'flutterWaveBaseUrl'
+  | 'flutterWaveSecretKey'
+  | 'flutterWaveWebhookSecret'
+  | 'openxswitchApiKey'
+  | 'openxswitchAccountId'
+  | 'openxswitchWebhookSecret'
+  | 'dojahWidgetId'
+  | 'dojahAppId'
+  | 'dojahSecretKey'
+  | 'dojahWebhookSecret'
+  | 'dojahBaseUrl'
+  | 'yellowcardBaseUrl'
+  | 'yellowcardApiKey'
+  | 'yellowcardSecretKey'
+  | 'quidaxPrivateKey'
+  | 'termiiBaseUrl'
+  | 'termiiApiKey'
+  | 'termiiSenderId'
+>;
+
+/** The first non-blank value, trimmed; '' when there is none. */
+function firstSet(...values: (string | null | undefined)[]): string {
+  for (const value of values) {
+    const trimmed = value?.trim();
+    if (trimmed) return trimmed;
+  }
+  return '';
+}
+
 @Injectable()
 export class ApiKeyService {
   private readonly logger = new Logger(ApiKeyService.name);
 
-  constructor(private readonly platformSettingsService: PlatformSettingsService) { }
+  constructor(
+    private readonly platformSettingsService: PlatformSettingsService,
+  ) {}
 
   /**
-   * Loads API keys and configurations on demand.
-   * Priority: Platform settings record in `platform_settings`.
+   * Provider keys, read on demand from the `platform_settings` record (edited under Integrations in the admin).
+   * Only Quidax and Termii also fall back to environment variables; every other provider has no environment fallback, so
+   * when the record cannot be read those keys are empty and their calls refuse as "not configured".
    */
   async getApiKeys(): Promise<ApiKeyConfig> {
-    let rec: any = null;
+    let doc: ProviderSettings | null = null;
     try {
-      rec = await this.platformSettingsService.getRecord();
-    } catch (error: any) {
-      this.logger.warn(`Failed to read API keys from database, falling back to environment: ${error.message}`);
+      doc = await this.platformSettingsService.getRecord();
+    } catch (error) {
+      this.logger.error(
+        `Failed to read provider keys from platform settings; only the Quidax and Termii environment fallbacks apply: ${redactForLog(error)}`,
+      );
     }
 
-    const doc = (rec || {}) as Record<string, any>;
-
-    const flutterWaveBaseUrl =
-      doc.flutterWaveBaseUrl?.trim() ||
-      doc.FLUTTERWAVE_BASE_URL?.trim() ||
-      'https://api.flutterWave.com/v3';
-
-    const flutterWaveSecretKey =
-      doc.flutterWaveSecretKey?.trim() ||
-      doc.FLUTTERWAVE_SECRET_KEY?.trim() ||
-      '';
-
-    const openxswitchApiKey =
-      doc.openxswitchApiKey?.trim() ||
-      doc.OPENXSWITCH_API_KEY?.trim() ||
-      '';
-
-    const openxswitchAccountId =
-      doc.openxswitchAccountId?.trim() ||
-      doc.OPENXSWITCH_ACCOUNT_ID?.trim() ||
-      '';
-
-    const dojahWidgetId =
-      doc.dojahWidgetId?.trim() ||
-      doc.DOJAH_WIDGET_ID?.trim() ||
-      '';
-
-    const dojahAppId =
-      doc.dojahAppId?.trim() ||
-      doc.DOJAH_APP_ID?.trim() ||
-      '';
-
-    const dojahSecretKey =
-      doc.dojahSecretKey?.trim() ||
-      doc.DOJAH_SECRET_KEY?.trim() ||
-      '';
-
-    const dojahBaseUrl =
-      doc.dojahBaseUrl?.trim() ||
-      doc.DOJAH_BASE_URL?.trim() ||
-      'https://api.dojah.io';
-
-    const yellowcardBaseUrl =
-      doc.yellowcardBaseUrl?.trim() ||
-      doc.YELLOWCARD_BASE_URL?.trim() ||
-      'https://sandbox.api.yellowcard.io';
-
-    const yellowcardApiKey =
-      doc.yellowcardApiKey?.trim() ||
-      doc.YELLOWCARD_API_KEY?.trim() ||
-      '';
-
-    const yellowcardSecretKey =
-      doc.yellowcardSecretKey?.trim() ||
-      doc.YELLOWCARD_SECRET_KEY?.trim() || '';
-
-    const quidaxPrivateKey =
-      doc.quidaxPrivateKey?.trim() ||
-      doc.QUIDAX_PRIVATE_KEY?.trim() ||
-      process.env.QUIDAX_PRIVATE_KEY?.trim() ||
-      '';
-
-    const termiiBaseUrl =
-      doc.termiiBaseUrl?.trim() ||
-      doc.TERMII_BASE_URL?.trim() ||
-      process.env.TERMII_BASE_URL?.trim() ||
-      'https://api.ng.termii.com/api';
-
-    const termiiApiKey =
-      doc.termiiApiKey?.trim() ||
-      doc.TERMII_API_KEY?.trim() ||
-      process.env.TERMII_API_KEY?.trim() ||
-      '';
-
-    const termiiSenderId =
-      doc.termiiSenderId?.trim() ||
-      doc.TERMII_SENDER_ID?.trim();
-
     return {
-      flutterWaveBaseUrl,
-      flutterWaveSecretKey,
-      flutterWaveWebhookSecret: doc.flutterWaveWebhookSecret?.trim() || '',
-      openxswitchApiKey,
-      openxswitchAccountId,
-      openxswitchWebhookSecret: doc.openxswitchWebhookSecret?.trim() || '',
-      dojahWidgetId,
-      dojahAppId,
-      dojahSecretKey,
-      dojahWebhookSecret: doc.dojahWebhookSecret?.trim() || '',
-      dojahBaseUrl,
-      yellowcardBaseUrl,
-      yellowcardApiKey,
-      yellowcardSecretKey,
-      quidaxPrivateKey,
-      termiiBaseUrl,
-      termiiApiKey,
-      termiiSenderId,
+      flutterWaveBaseUrl: firstSet(
+        doc?.flutterWaveBaseUrl,
+        'https://api.flutterwave.com/v3',
+      ),
+      flutterWaveSecretKey: firstSet(doc?.flutterWaveSecretKey),
+      flutterWaveWebhookSecret: firstSet(doc?.flutterWaveWebhookSecret),
+      openxswitchApiKey: firstSet(doc?.openxswitchApiKey),
+      openxswitchAccountId: firstSet(doc?.openxswitchAccountId),
+      openxswitchWebhookSecret: firstSet(doc?.openxswitchWebhookSecret),
+      dojahWidgetId: firstSet(doc?.dojahWidgetId),
+      dojahAppId: firstSet(doc?.dojahAppId),
+      dojahSecretKey: firstSet(doc?.dojahSecretKey),
+      dojahWebhookSecret: firstSet(doc?.dojahWebhookSecret),
+      dojahBaseUrl: firstSet(doc?.dojahBaseUrl, 'https://api.dojah.io'),
+      yellowcardBaseUrl: firstSet(
+        doc?.yellowcardBaseUrl,
+        'https://sandbox.api.yellowcard.io',
+      ),
+      yellowcardApiKey: firstSet(doc?.yellowcardApiKey),
+      yellowcardSecretKey: firstSet(doc?.yellowcardSecretKey),
+      quidaxPrivateKey: firstSet(
+        doc?.quidaxPrivateKey,
+        process.env.QUIDAX_PRIVATE_KEY,
+      ),
+      termiiBaseUrl: firstSet(
+        doc?.termiiBaseUrl,
+        process.env.TERMII_BASE_URL,
+        'https://api.ng.termii.com/api',
+      ),
+      termiiApiKey: firstSet(doc?.termiiApiKey, process.env.TERMII_API_KEY),
+      termiiSenderId: firstSet(doc?.termiiSenderId),
     };
   }
 
@@ -174,7 +148,12 @@ export class ApiKeyService {
     };
   }
 
-  async getDojahConfig(): Promise<{ baseUrl: string; appId: string; secretKey: string; widgetId: string }> {
+  async getDojahConfig(): Promise<{
+    baseUrl: string;
+    appId: string;
+    secretKey: string;
+    widgetId: string;
+  }> {
     const keys = await this.getApiKeys();
     return {
       baseUrl: keys.dojahBaseUrl.replace(/\/$/, ''),
@@ -184,7 +163,11 @@ export class ApiKeyService {
     };
   }
 
-  async getYellowCardConfig(): Promise<{ baseUrl: string; apiKey: string; secretKey: string }> {
+  async getYellowCardConfig(): Promise<{
+    baseUrl: string;
+    apiKey: string;
+    secretKey: string;
+  }> {
     const keys = await this.getApiKeys();
     return {
       baseUrl: keys.yellowcardBaseUrl.replace(/\/$/, ''),
@@ -198,7 +181,11 @@ export class ApiKeyService {
     return { privateKey: keys.quidaxPrivateKey };
   }
 
-  async getTermiiConfig(): Promise<{ baseUrl: string; apiKey: string; senderId: string }> {
+  async getTermiiConfig(): Promise<{
+    baseUrl: string;
+    apiKey: string;
+    senderId: string;
+  }> {
     const keys = await this.getApiKeys();
     return {
       baseUrl: keys.termiiBaseUrl.replace(/\/$/, ''),

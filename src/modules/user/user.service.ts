@@ -19,7 +19,7 @@ import {
   ChangePinDto,
   DeleteAccountDto,
 } from './dto/user.dto';
-import { ForgotPinDto, ResetPinDto } from '../authentication/dto/auth.dto';
+import { ResetPinDto } from '../authentication/dto/auth.dto';
 import { Logger } from '@nestjs/common';
 import { OtpService } from 'src/services/otp/otp.service';
 import { MailService } from 'src/services/mail/mail.service';
@@ -63,8 +63,13 @@ export class UserService {
       throw new NotFoundException(API_MESSAGES.ACCOUNT_DELETED);
     }
 
+    const { profile } = user;
+    if (!profile) {
+      throw new NotFoundException(API_MESSAGES.UNABLE_TO_SIGN_IN);
+    }
+
     const settings = await this.apiKeyService.getPublicSettings();
-    return UserEntity.fromMe(user as any, settings);
+    return UserEntity.fromMe({ ...user, profile }, settings);
   }
 
   /** Home overview: fiat wallet, crypto holdings, their combined total and the app-wide USD rate. */
@@ -72,12 +77,14 @@ export class UserService {
     const fiat = await this.payService.getFiatOverview(req);
     const [crypto, rate] = await Promise.all([
       this.cryptoService.getPortfolio(req.user.id),
-      this.exchangeRateService.getRate(fiat.currency).catch((error) => {
-        this.logger.warn(
-          `Overview served without an exchange rate: ${error?.message ?? error}`,
-        );
-        return null;
-      }),
+      this.exchangeRateService
+        .getRate(fiat.currency)
+        .catch((error: unknown) => {
+          this.logger.warn(
+            `Overview served without an exchange rate: ${error instanceof Error ? error.message : String(error)}`,
+          );
+          return null;
+        }),
     ]);
 
     const usdToLocal = rate?.usdToLocal ?? null;
@@ -255,7 +262,7 @@ export class UserService {
   }
 
   async changePassword(
-    req,
+    req: AuthRequest,
     dto: ChangePasswordDto,
   ): Promise<{ message: string }> {
     const { user, sessionId } = req;
@@ -376,14 +383,9 @@ export class UserService {
     return { message: API_MESSAGES.PIN_CHANGED };
   }
 
-  async forgotPin(
-    req: AuthRequest,
-    dto: ForgotPinDto,
-  ): Promise<{ message: string }> {
-    const { user, sessionId } = req;
-
-    const userId = user.id;
-
+  /** The code goes to the signed-in customer's own email, whatever the body names. */
+  async forgotPin(req: AuthRequest): Promise<{ message: string }> {
+    const { user } = req;
     const context = clientContextFromRequest(req);
 
     if (
@@ -428,10 +430,7 @@ export class UserService {
     req: AuthRequest,
     dto: ResetPinDto,
   ): Promise<{ message: string }> {
-    const { user, sessionId } = req;
-
-    const userId = user.id;
-
+    const { user } = req;
     const context = clientContextFromRequest(req);
 
     if (
@@ -451,6 +450,11 @@ export class UserService {
     const now = new Date();
 
     await this.prisma.$transaction(async (tx) => {
+      // B63: spend the code in the same transaction as the new PIN, so one code resets the PIN once.
+      if (!(await this.otpService.consume(otp.id, tx))) {
+        throw new BadRequestException(API_MESSAGES.INVALID_VERIFICATION_CODE);
+      }
+
       // A new PIN: the PIN sign-in hard lock (B20) is lifted with it.
       await tx.user.update({
         where: { id: user.id },
@@ -467,7 +471,6 @@ export class UserService {
       });
     });
 
-    await this.otpService.markVerified(otp.id);
     await this.pinAttempts.clearAllCounters(user.id);
 
     return { message: API_MESSAGES.PIN_UPDATED };

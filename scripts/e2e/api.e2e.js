@@ -236,6 +236,8 @@ Object.assign(process.env, {
   RECONCILE_INTERVAL_MINUTES: '1440',
   RECONCILE_STALE_MINUTES: '15',
   RECONCILE_NOT_FOUND_AFTER_HOURS: '24',
+  // One trusted proxy hop: requests without X-Forwarded-For still key on the socket address; the B49/B61 checks send one.
+  TRUST_PROXY: '1',
 });
 for (const name of ['FIREBASE_PROJECT_ID', 'FIREBASE_CLIENT_EMAIL', 'FIREBASE_PRIVATE_KEY']) delete process.env[name];
 const IORedis = require('ioredis');
@@ -730,6 +732,14 @@ async function main() {
     check('"_" does not match "alicexe2e" for alice (self excluded, no wildcard match)', underscore.status === 404, underscore);
     const emailLookup = await find('ALICE_E2E@e2e.tencoinx.test', 'email');
     check('email lookup is case-insensitive and exact', emailLookup.status === 200 && emailLookup.body.data.id === alice.userId, emailLookup);
+
+    // M1 (B39): the send screen gets what it shows, never the recipient's contact details, whatever the search was by.
+    const byPhone = await find(alice.phone, 'phone');
+    const shown = [exact, emailLookup, byPhone].map((r) => r.body?.data ?? {});
+    const leaked = shown.filter((d) => 'email' in d || 'phone' in d || JSON.stringify(d).includes(alice.phone) || /@e2e\.tencoinx\.test/i.test(JSON.stringify(d)));
+    check('M1: find-recipient returns no email or phone, even when searched by them', byPhone.status === 200 && leaked.length === 0, { leaked, byPhone: byPhone.status });
+    const keys = Object.keys(exact.body.data).sort().join(',');
+    check('M1: find-recipient keeps every field the app reads (id, uid, username, names, avatar, country, flag, verified, accountType)', keys === 'accountType,avatar,countryCode,countryName,currencyCode,currencySymbol,firstName,flag,id,isVerified,lastName,otherName,uid,username', keys);
   });
 
   await section('Flutterwave webhook authentication', async () => {
@@ -1251,8 +1261,41 @@ async function main() {
     oxs.ledger.length = 0; oxs.balances.length = 0; oxs.getFails.clear(); oxs.getAnswers.clear();
   });
 
-  await section('Dojah webhook', async () => {
-    dojahEntity = { reference_id: 'dojah-ref-1', verification_status: 'Completed', status: true, verification_type: 'BVN', verification_value: '22222222222', data: { user_data: { data: { first_name: 'Alice', last_name: 'Verified', dob: '1990-01-01' } } } };
+  /**
+   * A finished EasyOnboard record as Dojah's verification lookup answers it, with a selfie match, liveness and a BVN record
+   * for `user`. `name` is the name on the government record; `selfie`, `government` and `top` override parts of it.
+   */
+  const kycRecord = (user, { name = ['Tester', 'Ade', user.username.split('_')[0]], selfie, governmentEntity = {}, top = {} } = {}) => ({
+    reference_id: user.userId,
+    status: true,
+    verification_status: 'Completed',
+    verification_mode: 'LIVENESS',
+    id_type: 'BVN',
+    value: '22222222222',
+    verification_type: 'BVN',
+    verification_value: '22222222222',
+    message: 'Successfully completed the verification.',
+    selfie_url: 'https://files.dojah.test/selfie.jpg',
+    data: {
+      selfie: selfie === undefined
+        ? { status: true, message: 'Successfully validated your liveness', data: { selfie_url: 'https://files.dojah.test/selfie.jpg', liveness_score: 97, match_score: 96 } }
+        : selfie,
+      government_data: {
+        status: true,
+        data: { bvn: { entity: { bvn: '22222222222', first_name: name[0], middle_name: name[1], last_name: name[2], date_of_birth: '1990-01-01', ...governmentEntity } } },
+      },
+      // What the app pre-fills into the widget: never trusted for the name check.
+      user_data: { status: true, data: { first_name: user.username, last_name: 'Tester' } },
+    },
+    ...top,
+  });
+  const kycWebhook = (user) => dojahWebhook({ reference_id: user.userId, verification_status: 'Completed' });
+  const kycProfile = (user) => prisma.userProfile.findUnique({ where: { userId: user.userId } });
+  const kycHistory = (user) => prisma.kycHistory.findMany({ where: { userId: user.userId, provider: 'DOJAH' }, orderBy: { createdAt: 'asc' } });
+  const heldForReview = (profile) => profile.kycStatus === 'PENDING' && profile.isUnderReview === true && profile.identityVerified === false && profile.kycLevel < 2 && profile.bvnVerified === false && profile.identityNumber === null;
+
+  await section('Dojah webhook: signature, refetched record', async () => {
+    dojahEntity = kycRecord(alice, { name: ['Alice', null, 'Tester'] });
     const payload = { reference_id: alice.userId, verification_status: 'Completed', extra: { x: 1 } };
     const v2Only = await dojahWebhook(payload, { 'x-dojah-signature-v2': require('node:crypto').createHash('sha256').update(SECRETS.dojahSecretKey).digest('hex') });
     check('x-dojah-signature-v2 alone is not accepted (401)', v2Only.status === 401, v2Only);
@@ -1273,6 +1316,114 @@ async function main() {
     check('Dojah: a signature over the re-serialized JSON, not the bytes sent, is refused (401)', spacedRaw !== reserialized && signedParsed.status === 401, signedParsed);
     const signedRaw = await api('POST', '/webhooks/dojah', { rawBody: spacedRaw, headers: { 'x-dojah-signature': hmacHex(SECRETS.dojahWebhookSecret, spacedRaw) } });
     check('Dojah: a signature over the exact bytes (whitespace, reordered keys) is accepted', signedRaw.status === 200 && (await prisma.kycHistory.count({ where: { userId: alice.userId, provider: 'DOJAH' } })) === 1, signedRaw);
+  });
+
+  await section('Dojah KYC: approval needs selfie match, liveness, ID and a matching name (B72, D-009); no downgrade (B29)', async () => {
+    const { extractVerificationRecord, namesCompatible } = dist('services/dojah/dojah-verification');
+    const { getSelfieMatchThreshold, getLivenessThreshold } = dist('modules/kyc/constants/kyc.constants');
+
+    // Low selfie confidence: Dojah says Completed and status true, but the face match is below the threshold.
+    const low = await signUpAndIn('kyclow_e2e', 'ng_ngn');
+    dojahEntity = kycRecord(low, { selfie: { status: true, message: 'ok', data: { liveness_score: 97, match_score: 60 } } });
+    const lowRes = await kycWebhook(low);
+    const lowProfile = await kycProfile(low);
+    const lowHistory = await kycHistory(low);
+    check('B72: a Completed result with a selfie match below the threshold is held for review, not approved', lowRes.status === 200 && heldForReview(lowProfile) && lowHistory.length === 1 && lowHistory[0].status === 'PENDING' && lowHistory[0].metaData?.outcome === 'review' && lowHistory[0].metaData?.reviewReasons?.includes('selfie_match_below_threshold'), { lowRes, profile: lowProfile && { kycStatus: lowProfile.kycStatus, isUnderReview: lowProfile.isUnderReview, level: lowProfile.kycLevel }, history: lowHistory.map((h) => h.metaData) });
+    check('B72: the customer is told it is under review, never which check failed', lowProfile.idVerificationIsProcessing === true && /reviewing/i.test(lowProfile.reviewMessage ?? '') && !/selfie|match|liveness|threshold/i.test(lowProfile.reviewMessage ?? ''), lowProfile.reviewMessage);
+    const lowNotes = await prisma.notification.findMany({ where: { userId: low.userId, title: 'Identity Verification Under Review' } });
+    await kycWebhook(low);
+    check('B72: a replay of the same review result adds no history row and no notification', (await kycHistory(low)).length === 1 && lowNotes.length === 1 && (await prisma.notification.count({ where: { userId: low.userId, title: 'Identity Verification Under Review' } })) === 1, { notes: lowNotes.length });
+
+    // Variants on the same customer: none of them may approve (each would show as VERIFIED if its check were missing).
+    const notApproved = async (label, record) => {
+      dojahEntity = record;
+      const res = await kycWebhook(low);
+      const profile = await kycProfile(low);
+      check(`B72: ${label} is not approved`, res.status === 200 && heldForReview(profile), { res: res.body, kycStatus: profile.kycStatus, level: profile.kycLevel });
+    };
+    await notApproved('a liveness score below the threshold', kycRecord(low, { selfie: { status: true, data: { liveness_score: 12, match_score: 99 } } }));
+    await notApproved('a selfie block with no match score at all', kycRecord(low, { selfie: { status: true, message: 'ok', data: { selfie_url: 'https://files.dojah.test/s.jpg', liveness_score: null, match_score: null } } }));
+    await notApproved('an unreadable match score ("high")', kycRecord(low, { selfie: { status: true, data: { match_score: 'high' } } }));
+    await notApproved('a high score with an explicit "no match" on the government record', kycRecord(low, { governmentEntity: { selfie_verification: { match: false, confidence_value: 97 } } }));
+    await notApproved('a government record for a different person', kycRecord(low, { name: ['Chinedu', null, 'Okafor'] }));
+    await notApproved('a record that only shares the surname', kycRecord(low, { name: ['Bola', null, 'Tester'] }));
+    await notApproved('a record with no ID number', kycRecord(low, { top: { value: null, verification_value: null } }));
+    await notApproved('status true with a verification_status other than Completed', kycRecord(low, { top: { verification_status: 'Approved?' } }));
+    await notApproved('a record for another reference', kycRecord(low, { top: { reference_id: 'some-other-reference-00' } }));
+    await notApproved('a failed ID document step', kycRecord(low, { top: { data: { ...kycRecord(low).data, id: { status: false, message: 'Document could not be verified' } } } }));
+
+    // Liveness failed: the selfie (liveness) step itself did not pass.
+    const dead = await signUpAndIn('kycdead_e2e', 'ng_ngn');
+    dojahEntity = kycRecord(dead, { selfie: { status: false, message: 'Liveness check failed', data: { liveness_score: null, match_score: 98 } } });
+    const deadRes = await kycWebhook(dead);
+    const deadProfile = await kycProfile(dead);
+    const deadHistory = await kycHistory(dead);
+    check('B72: liveness failed (selfie step status false) is held for review, not approved', deadRes.status === 200 && heldForReview(deadProfile) && deadHistory[0]?.metaData?.reviewReasons?.includes('selfie_step_failed'), { deadRes, reasons: deadHistory[0]?.metaData });
+
+    // No selfie block at all.
+    const bare = await signUpAndIn('kycbare_e2e', 'ng_ngn');
+    const bareRecord = kycRecord(bare);
+    delete bareRecord.data.selfie;
+    dojahEntity = bareRecord;
+    const bareRes = await kycWebhook(bare);
+    const bareProfile = await kycProfile(bare);
+    const bareHistory = await kycHistory(bare);
+    check('B72: a record with no selfie block is held for review, not approved', bareRes.status === 200 && heldForReview(bareProfile) && bareHistory[0]?.metaData?.reviewReasons?.includes('selfie_step_missing'), { bareRes, reasons: bareHistory[0]?.metaData });
+
+    // A good result: approved, with the name order, accents and a middle name tolerated.
+    const good = await signUpAndIn('kycgood_e2e', 'ng_ngn');
+    dojahEntity = kycRecord(good, { name: ['TÉSTER', 'Chukwuemeka', 'KYCGOOD'] });
+    const goodRes = await kycWebhook(good);
+    const goodProfile = await kycProfile(good);
+    const tier2 = await prisma.kycTierRule.findFirst({ where: { fiatCurrencyConfigId: 'ng_ngn', level: 2 } });
+    const goodUser = await prisma.user.findUnique({ where: { id: good.userId } });
+    check('B72: a good result (match and liveness above thresholds, BVN, compatible name) is approved', goodRes.status === 200 && goodProfile.kycStatus === 'VERIFIED' && goodProfile.identityVerified === true && goodProfile.kycLevel === 2 && goodProfile.kycTierId === tier2.id && goodProfile.bvnVerified === true && goodProfile.bvnNumber === '22222222222' && goodProfile.isUnderReview === false, { goodRes, kycStatus: goodProfile.kycStatus, level: goodProfile.kycLevel });
+    check('B72: the verified name comes from the government record, not the app-filled user_data', goodProfile.identityVerifiedName === 'TÉSTER KYCGOOD' && goodUser.firstName === 'TÉSTER' && goodUser.lastName === 'KYCGOOD', { name: goodProfile.identityVerifiedName, first: goodUser.firstName });
+
+    // B29: later results never touch a verified customer.
+    const goodHistoryCount = (await kycHistory(good)).length;
+    dojahEntity = kycRecord(good, { top: { verification_status: 'Failed', status: false, message: 'Verification failed' } });
+    const failLater = await kycWebhook(good);
+    dojahEntity = kycRecord(good, { selfie: { status: true, data: { match_score: 10 } } });
+    const reviewLater = await kycWebhook(good);
+    const afterLater = await kycProfile(good);
+    const failNotes = await prisma.notification.count({ where: { userId: good.userId, title: { in: ['Identity Verification Failed', 'Identity Verification Under Review'] } } });
+    check('B29: a later failed (or weaker) verification does not downgrade a verified customer', failLater.status === 200 && reviewLater.status === 200 && afterLater.kycStatus === 'VERIFIED' && afterLater.identityVerified === true && afterLater.kycLevel === 2 && afterLater.isUnderReview === false && (await kycHistory(good)).length === goodHistoryCount && failNotes === 0, { kycStatus: afterLater.kycStatus, level: afterLater.kycLevel, failNotes });
+
+    // A terminal failure before verification is still FAILED (the customer can try again), and a later good attempt approves.
+    const fail = await signUpAndIn('kycfail_e2e', 'ng_ngn');
+    dojahEntity = kycRecord(fail, { top: { verification_status: 'Failed', status: false } });
+    await kycWebhook(fail);
+    const failProfile = await kycProfile(fail);
+    dojahEntity = kycRecord(fail);
+    await kycWebhook(fail);
+    const retried = await kycProfile(fail);
+    check('a Dojah "Failed" result is FAILED, and a later good attempt is approved', failProfile.kycStatus === 'FAILED' && failProfile.idVerificationIsProcessing === false && retried.kycStatus === 'VERIFIED', { first: failProfile.kycStatus, then: retried.kycStatus });
+    dojahEntity = kycRecord(bare);
+    await kycWebhook(bare);
+    check('a customer held for review is approved by a later good attempt', (await kycProfile(bare)).kycStatus === 'VERIFIED');
+
+    // Units: the lookup's two answer shapes, thresholds from the environment, the name rule.
+    check('B72: the lookup accepts the unwrapped EasyOnboard record and the entity-wrapped one, and nothing else',
+      extractVerificationRecord({ reference_id: 'r1', status: true })?.reference_id === 'r1' && extractVerificationRecord({ entity: { reference_id: 'r2' } })?.reference_id === 'r2' && extractVerificationRecord({ unrelated: 1 }) === null && extractVerificationRecord('x') === null && extractVerificationRecord(null) === null);
+    const savedEnv = { s: process.env.DOJAH_SELFIE_MATCH_THRESHOLD, l: process.env.DOJAH_LIVENESS_THRESHOLD };
+    const thresholdsFor = (selfie, liveness) => {
+      process.env.DOJAH_SELFIE_MATCH_THRESHOLD = selfie;
+      process.env.DOJAH_LIVENESS_THRESHOLD = liveness;
+      return [getSelfieMatchThreshold(), getLivenessThreshold()].join('/');
+    };
+    const seen = [thresholdsFor('', ''), thresholdsFor('0', '0'), thresholdsFor('abc', '-5'), thresholdsFor('75', '60'), thresholdsFor('101', '100')];
+    for (const [key, value] of Object.entries({ DOJAH_SELFIE_MATCH_THRESHOLD: savedEnv.s, DOJAH_LIVENESS_THRESHOLD: savedEnv.l })) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    check('B72: an empty, zero or mistyped threshold falls back to the default instead of lowering the bar', seen.join(' ') === '90/50 90/50 90/50 75/60 90/100', seen);
+    const profileName = (firstName, lastName, otherName = null) => ({ firstName, lastName, otherName });
+    const recordName = (first, last, middle = null) => ({ first, last, middle });
+    check('B72: names match on case, accents, order and extra middle names; a different first name, a shared surname or a one-word profile do not',
+      namesCompatible(profileName('Ngozi', 'Eze'), recordName('EZE', 'NGOZI', 'Adaeze')) === 'match'
+      && namesCompatible(profileName('Zoë', "O'Neil"), recordName('ZOE', 'O NEIL')) === 'match'
+      && namesCompatible(profileName('John', 'Smith'), recordName('Jane', 'Smith')) === 'mismatch'
+      && namesCompatible(profileName('J', 'Smith'), recordName('John', 'Smith')) === 'profile_too_short');
   });
 
   await section('Quotes, buy and sell', async () => {
@@ -2147,6 +2298,126 @@ async function main() {
     const locked = (await prisma.user.findUnique({ where: { id: quinn.userId }, select: { pinSignInLockedAt: true } })).pinSignInLockedAt;
     check('n1: 9 wrong PINs, the right one (signs in), then 1 wrong: the 10th wrong in 24h hard-locks (403, recorded in Postgres)', wrong.every((st) => st === 401) && right.status === 200 && tenth.status === 403 && locked !== null, { wrong, right: right.status, tenth: tenth.status });
     await resetLimits();
+  });
+
+  await section('Auth hardening: one code, one use (B63); code budgets per destination (B61); audit IPs (B49); first device (B30)', async () => {
+    await resetLimits();
+    const NEW_PASSWORD = 'An0ther-Secret-Pw7';
+    const ip = (n) => ({ 'x-forwarded-for': `203.0.113.${n}` });
+
+    // B63: one password reset code, four parallel resets.
+    const rita = await signUpAndIn('otprace_e2e', 'ng_ngn');
+    await resetLimits();
+    const forgot = await api('POST', '/auth/forgot-password', { body: { email: rita.email } });
+    const resetCode = signInCodes.get(rita.email);
+    const resets = await Promise.all(Array.from({ length: 4 }, (_, i) => api('POST', '/auth/reset-password', { body: { email: rita.email, code: resetCode, newPassword: `${NEW_PASSWORD}${i}`, confirmNewPassword: `${NEW_PASSWORD}${i}` } })));
+    const resetOk = resets.filter((r) => r.status === 200);
+    const winner = resets.findIndex((r) => r.status === 200);
+    const audits = await prisma.userAuditLog.count({ where: { userId: rita.userId, action: 'PASSWORD_RESET_COMPLETED' } });
+    const signinWithWinner = await api('POST', '/auth/signin', { body: { email: rita.email, password: `${NEW_PASSWORD}${winner}` } });
+    check('B63: four parallel password resets with one code: exactly one succeeds, the rest are refused (400)', forgot.status === 200 && resetOk.length === 1 && resets.filter((r) => r.status === 400).length === 3 && audits === 1 && signinWithWinner.status === 200, { statuses: resets.map((r) => r.status), audits, signin: signinWithWinner.status });
+    const reuse = await api('POST', '/auth/reset-password', { body: { email: rita.email, code: resetCode, newPassword: NEW_PASSWORD, confirmNewPassword: NEW_PASSWORD } });
+    check('B63: the spent reset code is refused afterwards', reuse.status === 400, reuse.status);
+
+    // B63: one sign-in code, four parallel verifications: one session.
+    await resetLimits();
+    const sam = await signUpAndIn('otpsam_e2e', 'ng_ngn');
+    await resetLimits();
+    const started = await api('POST', '/auth/signin', { body: { email: sam.email, password: PASSWORD } });
+    const signInCode = signInCodes.get(sam.email);
+    const sessionsBefore = await prisma.userSession.count({ where: { userId: sam.userId } });
+    const verifies = await Promise.all(Array.from({ length: 4 }, () => api('POST', '/auth/signin/verify', { body: { userId: started.body.userId, code: signInCode } })));
+    const sessionsAfter = await prisma.userSession.count({ where: { userId: sam.userId } });
+    check('B63: four parallel sign-in verifications with one code: exactly one session', verifies.filter((r) => r.status === 200).length === 1 && verifies.filter((r) => r.status === 400).length === 3 && sessionsAfter === sessionsBefore + 1, { statuses: verifies.map((r) => r.status), sessionsBefore, sessionsAfter });
+
+    // B63: one PIN reset code, four parallel resets.
+    await resetLimits();
+    const forgotPin = await api('POST', '/user/forgot-pin', { token: sam.token, body: { email: sam.email } });
+    const pinCode = signInCodes.get(sam.email);
+    const pinResets = await Promise.all(['1357', '2468', '1470', '2580'].map((pin) => api('POST', '/user/reset-pin', { token: sam.token, body: { email: sam.email, code: pinCode, pin, confirmPin: pin } })));
+    const pinAudits = await prisma.userAuditLog.count({ where: { userId: sam.userId, action: 'PIN_RESET_COMPLETED' } });
+    check('B63: four parallel PIN resets with one code: exactly one succeeds', forgotPin.status === 200 && pinResets.filter((r) => r.status === 200).length === 1 && pinResets.filter((r) => r.status === 400).length === 3 && pinAudits === 1, { statuses: pinResets.map((r) => r.status), pinAudits });
+
+    // B63: phone verification takes the same path.
+    await resetLimits();
+    const phoneRequest = await api('POST', '/profile/phone-number/otp', { token: sam.token, body: { phoneNumber: sam.phone } });
+    const phoneCode = smsCodes.get(sam.phone);
+    const phoneHistoryBefore = await prisma.kycHistory.count({ where: { userId: sam.userId, verificationType: 'PHONE' } });
+    const phoneVerifies = await Promise.all(Array.from({ length: 4 }, () => api('POST', '/profile/phone-number/verify', { token: sam.token, body: { code: phoneCode } })));
+    const phoneHistoryAfter = await prisma.kycHistory.count({ where: { userId: sam.userId, verificationType: 'PHONE' } });
+    check('B63: four parallel phone verifications with one code: exactly one is recorded', phoneRequest.status < 300 && phoneVerifies.filter((r) => r.status < 300).length === 1 && phoneHistoryAfter === phoneHistoryBefore + 1, { statuses: phoneVerifies.map((r) => r.status), phoneHistoryBefore, phoneHistoryAfter });
+
+    // B61: codes for one destination are capped however many addresses ask.
+    await resetLimits();
+    const spread = [];
+    for (let n = 1; n <= 11; n += 1) spread.push((await api('POST', '/auth/forgot-password', { headers: ip(n), body: { email: rita.email } })).status);
+    check('B61: 11 password-reset code requests for one email from 11 addresses: the 11th is 429', spread.slice(0, 10).every((st) => st === 200) && spread[10] === 429, spread);
+    const otherEmail = await api('POST', '/auth/forgot-password', { headers: ip(99), body: { email: sam.email } });
+    check('B61: another customer is not blocked by it', otherEmail.status === 200, otherEmail.status);
+    await resetLimits();
+    const sameIp = [];
+    for (let i = 0; i < 6; i += 1) sameIp.push((await api('POST', '/auth/forgot-password', { headers: ip(50), body: { email: rita.email } })).status);
+    check('B61: the per-address budget still applies first (6th from one address is 429)', sameIp.slice(0, 5).every((st) => st === 200) && sameIp[5] === 429, sameIp);
+    await resetLimits();
+    const smsSpread = [];
+    for (let n = 1; n <= 11; n += 1) smsSpread.push((await api('POST', '/profile/phone-number/otp', { token: sam.token, headers: ip(n), body: { phoneNumber: sam.phone } })).status);
+    check('B61: 11 SMS codes to one phone number from 11 addresses: the 11th is 429', smsSpread.slice(0, 10).every((st) => st < 300) && smsSpread[10] === 429, smsSpread);
+    const spacedPhone = await api('POST', '/profile/phone-number/otp', { token: sam.token, headers: ip(77), body: { phoneNumber: ` +${sam.phone.slice(0, 3)} ${sam.phone.slice(3)}` } });
+    check('B61: the same number written with + and spaces counts against the same budget', spacedPhone.status === 429, spacedPhone.status);
+    await resetLimits();
+
+    // B49: audit IPs come from req.ip (TRUST_PROXY hops), not the first X-Forwarded-For entry a client can write.
+    const forged = await api('POST', '/auth/forgot-password', { headers: { 'x-forwarded-for': '6.6.6.6, 198.51.100.23' }, body: { email: sam.email } });
+    const audit = await prisma.userAuditLog.findFirst({ where: { userId: sam.userId, action: 'PASSWORD_RESET_REQUESTED' }, orderBy: { createdAt: 'desc' } });
+    check('B49: the audit log records the address the trusted proxy saw, not a forged X-Forwarded-For entry', forged.status === 200 && audit?.ipAddress === '198.51.100.23', audit?.ipAddress);
+    await resetLimits();
+
+    // B30: two first sign-ins at once (PIN sign-in, two devices): exactly one is the first device.
+    process.env.PIN_MAX_CONCURRENT_CHECKS = '1000';
+    const results30 = [];
+    for (const name of ['devone_e2e', 'devtwo_e2e', 'devsix_e2e']) {
+      phoneCounter += 1;
+      const email = `${name}@e2e.tencoinx.test`;
+      const signup = await api('POST', '/auth/signup', { body: { country_id: 'ng_ngn', firstName: name, lastName: 'Tester', username: name, email, phone: `23481${String(10_000_000 + phoneCounter)}`, password: PASSWORD, confirmPassword: PASSWORD, pin: PIN, confirmPin: PIN } });
+      const { id } = await prisma.user.findUniqueOrThrow({ where: { email }, select: { id: true } });
+      const first = await Promise.all(Array.from({ length: 4 }, (_, i) => api('POST', '/auth/signin/pin', { userAgent: `TencoinX/2.1 (Device ${i}; ${name})`, body: { userId: id, pin: PIN } })));
+      const devices = await prisma.userDevice.findMany({ where: { userId: id } });
+      results30.push({ signup: signup.status, statuses: first.map((r) => r.status), devices: devices.length, firsts: devices.filter((d) => d.isFirstDevice).length });
+    }
+    check('B30: four simultaneous first sign-ins on four devices: exactly one device is the first device (three customers)', results30.every((r) => r.signup === 201 && r.statuses.every((st) => st === 200) && r.devices === 4 && r.firsts === 1), results30);
+    await resetLimits();
+
+    // B52: customers cannot create notifications for themselves.
+    const fake = await api('POST', '/profile/notifications', { token: sam.token, body: { type: 'SYSTEM', title: 'Withdrawal approved', body: 'Your 5,000,000 NGN has been credited.' } });
+    const listed = await api('GET', '/profile/notifications', { token: sam.token });
+    check('B52: POST /profile/notifications is gone (404); the list is still served', fake.status === 404 && listed.status === 200, { post: fake.status, get: listed.status });
+
+    // M1: a deleted account is not offered as a send recipient.
+    const wendy = await signUpAndIn('gonewendy_e2e', 'ng_ngn');
+    const before = await api('POST', '/pay/send/find-recipient', { token: sam.token, body: { searchBy: 'username', query: 'gonewendy_e2e' } });
+    const deleted = await api('POST', '/user/delete-account', { token: wendy.token, body: { currentPassword: PASSWORD, confirmDelete: true } });
+    const after = await api('POST', '/pay/send/find-recipient', { token: sam.token, body: { searchBy: 'username', query: 'gonewendy_e2e' } });
+    check('M1: a deleted account is no longer found as a recipient', before.status === 200 && deleted.status === 200 && after.status === 404, { before: before.status, deleted: deleted.status, after: after.status });
+
+    // B22: first reads of an empty settings table, all at once, all get the one row.
+    const settings = app.get(PlatformSettingsService);
+    const saved = await prisma.platformSetting.findUniqueOrThrow({ where: { key: 'default' } });
+    await prisma.platformSetting.deleteMany({});
+    const firstReads = await Promise.allSettled(Array.from({ length: 12 }, () => settings.getRecord()));
+    const rows = await prisma.platformSetting.findMany();
+    await prisma.platformSetting.deleteMany({});
+    await prisma.platformSetting.create({ data: saved });
+    const ids = new Set(firstReads.filter((r) => r.status === 'fulfilled').map((r) => r.value.id));
+    check('B22: 12 simultaneous first reads of an empty settings table all succeed with one row', firstReads.every((r) => r.status === 'fulfilled') && rows.length === 1 && ids.size === 1, { rejected: firstReads.filter((r) => r.status === 'rejected').map((r) => String(r.reason).slice(0, 120)), rows: rows.length });
+
+    // B33: without the settings record, only the documented environment fallbacks apply, and the log says so.
+    const { ApiKeyService } = dist('services/api-key/api-key.service');
+    process.env.QUIDAX_PRIVATE_KEY = 'quidax-env-fallback-e2e';
+    const logStart = capturedLogs.length;
+    const keys = await withPatched(settings, 'getRecord', async () => { throw new Error('settings table unreachable'); }, () => app.get(ApiKeyService).getApiKeys());
+    delete process.env.QUIDAX_PRIVATE_KEY;
+    const logLine = capturedLogs.slice(logStart).join('\n');
+    check('B33: with no settings record, provider keys are empty except the Quidax/Termii env fallbacks, and the log says exactly that', keys.quidaxPrivateKey === 'quidax-env-fallback-e2e' && keys.flutterWaveSecretKey === '' && keys.dojahSecretKey === '' && keys.openxswitchApiKey === '' && keys.termiiSenderId === '' && /only the Quidax and Termii environment fallbacks apply/.test(logLine) && !/falling back to environment/.test(logLine), { quidax: keys.quidaxPrivateKey, flw: keys.flutterWaveSecretKey, log: logLine.slice(0, 300) });
   });
 
   await section('Review checks: idempotency races, keys per customer, tier fallback, currency scoping (m04, m06, m07, m08, m12, m18)', async () => {

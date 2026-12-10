@@ -117,8 +117,9 @@ export class UserController {
   })
   @ApiOkResponse({ type: MessageResponseDto })
   @ApiBadRequestResponse({ type: ApiErrorResponseDto })
-  forgotPin(@Body() dto: ForgotPinDto, @Req() req: AuthRequest) {
-    return this.userService.forgotPin(req, dto);
+  // The body is still validated (shipped apps send their email), but the code always goes to the session's own email.
+  forgotPin(@Body() _dto: ForgotPinDto, @Req() req: AuthRequest) {
+    return this.userService.forgotPin(req);
   }
 
   @Post('reset-pin')

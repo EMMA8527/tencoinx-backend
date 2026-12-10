@@ -3,14 +3,64 @@ import {
   Logger,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { KycStatus, NotificationType } from '@prisma/client';
+import { KycStatus, NotificationType, Prisma } from '@prisma/client';
 import axios, { type AxiosResponse } from 'axios';
 import { isUUID } from 'class-validator';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { ApiKeyService } from '../api-key/api-key.service';
 import { cleanJson, redactForLog } from 'src/utils/text.util';
 import { logUserActivity, USER_ACTIVITY } from 'src/utils/user-activity.util';
-import type { DojahWebhook, DojahWebhookPayload } from './dojah.types';
+import {
+  getLivenessThreshold,
+  getSelfieMatchThreshold,
+} from 'src/modules/kyc/constants/kyc.constants';
+import type { DojahVerificationRecord, DojahWebhook } from './dojah.types';
+import {
+  assessVerification,
+  extractVerificationRecord,
+  type VerificationAssessment,
+} from './dojah-verification';
+
+type WebhookResult = { status: string; message: string };
+
+/** What the customer sees while a person reviews their verification. Never says which check failed. */
+export const KYC_REVIEW_MESSAGE =
+  'We are reviewing your identity verification. We will let you know once it is complete.';
+
+const IN_PROGRESS_MESSAGE = 'Identity verification is still processing';
+const APPROVED_MESSAGE = 'Identity verification completed successfully';
+const FAILED_MESSAGE = 'Identity verification was not successful';
+
+function recordText(
+  record: DojahVerificationRecord,
+  key: string,
+): string | null {
+  const value = record[key];
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+function selfieUrlOf(record: DojahVerificationRecord): string | null {
+  const nested = (
+    record.data as { selfie?: { data?: { selfie_url?: unknown } } } | undefined
+  )?.selfie?.data?.selfie_url;
+  return (
+    recordText(record, 'selfie_url') ??
+    (typeof nested === 'string' && nested.trim() ? nested.trim() : null)
+  );
+}
+
+/** The history status each outcome is recorded under; review is PENDING with `outcome: 'review'` in its metadata. */
+function historyStatusOf(assessment: VerificationAssessment): KycStatus {
+  switch (assessment.outcome) {
+    case 'approved':
+      return KycStatus.VERIFIED;
+    case 'failed':
+      return KycStatus.FAILED;
+    case 'review':
+    case 'in_progress':
+      return KycStatus.PENDING;
+  }
+}
 
 @Injectable()
 export class DojahService {
@@ -19,14 +69,14 @@ export class DojahService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly apiKeyService: ApiKeyService,
-  ) { }
+  ) {}
 
   /**
-   * Handle incoming Dojah webhook events for identity / KYC verification.
+   * Handles a signed Dojah widget webhook. The body only names the verification; its outcome is always fetched back from
+   * Dojah and judged by assessVerification (B72). A verified customer is never changed again (B29), and a replay of a
+   * result already recorded changes nothing. Webhooks for one customer are serialized on their profile row.
    */
-  async handleWebhook(
-    payload: DojahWebhook,
-  ): Promise<{ status: string; message: string }> {
+  async handleWebhook(payload: DojahWebhook): Promise<WebhookResult> {
     const userReferenceId = payload.referenceId;
 
     if (!userReferenceId) {
@@ -38,191 +88,242 @@ export class DojahService {
     }
 
     const user = await this.findUserByReference(userReferenceId);
-    if (!user) {
+    if (!user?.profile) {
       this.logger.warn(
-        `No user found for Dojah webhook reference: ${redactForLog(userReferenceId)}`,
+        `No user profile found for Dojah webhook reference: ${redactForLog(userReferenceId)}`,
       );
       return {
         status: 'not_found',
-        message: `User not found for reference: ${userReferenceId}`,
+        message: 'User not found for this reference',
       };
     }
 
-    // The body only names the verification; its outcome is always fetched from Dojah.
-    const result = await this.getVerification(userReferenceId);
-
-    const verificationStatus = String(result?.verification_status ?? '')
-      .trim()
-      .toLowerCase();
-
-    // Get Verification status
-    const isInProgress = ['pending', 'ongoing'].includes(verificationStatus);
-    const isSuccessful =
-      result.status === true &&
-      !isInProgress &&
-      !['failed', 'abandoned'].includes(verificationStatus);
-    const isTerminalFailure =
-      ['failed', 'abandoned'].includes(verificationStatus) ||
-      (result.status === false && !isInProgress);
-
-    // Get user data
-    const userData = result.data?.user_data?.data;
-    const identityRecord =
-      result.data?.id?.data?.id_data ??
-      result.data?.government_data?.data ??
-      {};
-    const firstName =
-      userData?.first_name?.trim() ||
-      identityRecord.first_name?.trim() ||
-      undefined;
-    const lastName =
-      userData?.last_name?.trim() ||
-      identityRecord.last_name?.trim() ||
-      undefined;
-    const verifiedName = [firstName, lastName].filter(Boolean).join(' ');
-
-    // ID Type
-    const identityType = String(
-      result.verification_type || result.id_type || '',
-    )
-      .trim()
-      .toLowerCase();
-    const identityNumber =
-      result.verification_value?.trim() ||
-      result.value?.trim() ||
-      userData?.id_number?.trim() ||
-      identityRecord.document_number?.trim() ||
-      undefined;
-    const verifiedDob =
-      userData?.dob?.trim() ||
-      identityRecord.dob?.trim() ||
-      identityRecord.date_of_birth?.trim() ||
-      undefined;
-    const verifiedPhone = userData?.phone_number?.trim() || undefined;
-    const message =
-      result.message?.trim() ||
-      result.data?.user_data?.message?.trim() ||
-      result.data?.selfie?.message?.trim() ||
-      result.data?.government_data?.message?.trim() ||
-      (isSuccessful
-        ? 'Identity verification completed successfully'
-        : isTerminalFailure
-          ? 'Identity verification was not successful'
-          : 'Identity verification is still processing');
-    const selfieUrl =
-      result.selfie_url?.trim() ||
-      result.data?.selfie?.data?.selfie_url?.trim() ||
-      undefined;
-    const verificationUrl =
-      result.verification_url?.trim() || payload.verificationUrl || undefined;
-    const now = new Date();
-
-    // Dojah retries, and a replay must not add history rows or notify the customer twice.
-    if (isSuccessful && user.profile?.identityVerified) {
-      return { status: 'success', message: 'Verification already recorded' };
+    const profile = user.profile;
+    // B29: once verified, a later result (a retry, a second attempt, a failure) never changes the customer.
+    if (profile.identityVerified) {
+      return { status: 'ignored', message: 'Customer is already verified' };
     }
 
+    const record = await this.getVerification(userReferenceId);
+    const assessment = assessVerification(
+      record,
+      {
+        firstName: user.firstName,
+        lastName: user.lastName,
+        otherName: user.otherName,
+      },
+      {
+        selfieMatch: getSelfieMatchThreshold(),
+        liveness: getLivenessThreshold(),
+      },
+      userReferenceId,
+    );
+
+    const providerReferenceId = recordText(record, 'reference_id');
+    const verificationUrl =
+      recordText(record, 'verification_url') ?? payload.verificationUrl;
+    const providerMessage = recordText(record, 'message');
     const identityTier =
-      isSuccessful && user.profile?.fiatCurrencyConfigId
+      assessment.outcome === 'approved' && profile.fiatCurrencyConfigId
         ? await this.prisma.kycTierRule.findFirst({
-          where: {
-            fiatCurrencyConfigId: user.profile.fiatCurrencyConfigId,
-            level: 2,
-          },
-          select: { id: true },
-        })
+            where: {
+              fiatCurrencyConfigId: profile.fiatCurrencyConfigId,
+              level: 2,
+            },
+            select: { id: true },
+          })
         : null;
+    const now = new Date();
 
-    const verificationData = {
-      ...(message ? { idVerificationMsg: message } : {}),
-      ...(verificationUrl ? { idVerificationUrl: verificationUrl } : {}),
-      ...(isSuccessful
-        ? {
-          ...(selfieUrl ? { selfieUrl } : {}),
-          ...(identityType ? { identityType } : {}),
-          ...(identityNumber ? { identityNumber } : {}),
-          ...(verifiedName ? { identityVerifiedName: verifiedName } : {}),
-          ...(verifiedDob ? { identityVerifiedDob: verifiedDob } : {}),
-          ...(verifiedPhone ? { identityVerifiedPhone: verifiedPhone } : {}),
-          ...(identityType === 'bvn' && identityNumber
-            ? {
-              bvnNumber: identityNumber,
-              ...(isSuccessful
-                ? { bvnVerified: true, bvnVerifiedAt: now }
-                : {}),
-            }
-            : {}),
-          ...(identityType === 'nin' && identityNumber
-            ? {
-              ninNumber: identityNumber,
-              ...(isSuccessful
-                ? { ninVerified: true, ninVerifiedAt: now }
-                : {}),
-            }
-            : {}),
-          kycStatus: KycStatus.VERIFIED,
-          kycLevel: 2,
-          ...(identityTier ? { kycTierId: identityTier.id } : {}),
-          identityVerified: true,
-          identityVerifiedAt: now,
-          idVerificationIsProcessing: false,
-          isUnderReview: false,
-          reviewMessage: null,
-        }
-        : isTerminalFailure
-          ? {
-            kycStatus: KycStatus.FAILED,
-            idVerificationIsProcessing: false,
-            reviewMessage: message,
-          }
-          : {
-            kycStatus: KycStatus.PENDING,
-            idVerificationIsProcessing: true,
-            reviewMessage: message,
-          }),
-    };
+    const result = await this.prisma.$transaction(async (tx) => {
+      const locked = await tx.$queryRaw<{ identity_verified: boolean }[]>`
+        SELECT identity_verified FROM user_profiles WHERE user_id = ${user.id}::uuid FOR UPDATE`;
+      // B29 again, under the lock: a success that landed while we were asking Dojah wins.
+      if (locked[0]?.identity_verified !== false) {
+        return { status: 'ignored', message: 'Customer is already verified' };
+      }
 
-    await this.prisma.$transaction(async (tx) => {
+      const historyStatus = historyStatusOf(assessment);
+      const latest = await tx.kycHistory.findFirst({
+        where: { userId: user.id, provider: 'DOJAH' },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        select: { status: true, providerReferenceId: true, metaData: true },
+      });
+      const latestOutcome = (latest?.metaData as { outcome?: unknown } | null)
+        ?.outcome;
+      if (
+        latest &&
+        latest.status === historyStatus &&
+        latest.providerReferenceId === providerReferenceId &&
+        latestOutcome === assessment.outcome
+      ) {
+        // Dojah retries: a replay of the result already recorded adds no row and no notification.
+        return { status: 'success', message: 'Verification already recorded' };
+      }
 
+      const message = this.customerMessage(assessment, providerMessage);
       await tx.userProfile.update({
         where: { userId: user.id },
-        data: verificationData
+        data: this.profileUpdate(
+          assessment,
+          message,
+          verificationUrl,
+          selfieUrlOf(record),
+          identityTier?.id ?? null,
+          now,
+        ),
       });
 
       await tx.kycHistory.create({
         data: {
           userId: user.id,
-          status: isSuccessful
-            ? KycStatus.VERIFIED
-            : isTerminalFailure
-              ? KycStatus.FAILED
-              : KycStatus.PENDING,
-          level: isSuccessful ? 2 : (user.profile?.kycLevel ?? 0),
+          status: historyStatus,
+          level: assessment.outcome === 'approved' ? 2 : profile.kycLevel,
           provider: 'DOJAH',
-          verificationType: identityType || null,
-          verificationStatus: result.verification_status?.trim() || null,
-          providerReferenceId: result.reference_id?.trim() || null,
-          message: message || null,
-          // Identifiers only: the full Dojah record holds ID numbers, photos and addresses.
+          verificationType:
+            assessment.outcome === 'approved' ? assessment.identity.type : null,
+          verificationStatus: recordText(record, 'verification_status'),
+          providerReferenceId,
+          message,
+          // Identifiers and reason codes only: the Dojah record holds ID numbers, photos and addresses.
           metaData: {
             referenceId: userReferenceId,
-            verificationStatus: result.verification_status?.trim() || null,
-            verificationType: identityType || null,
+            outcome: assessment.outcome,
+            verificationStatus: assessment.status || null,
+            ...(assessment.outcome === 'review'
+              ? { reviewReasons: assessment.reasons }
+              : {}),
           },
         },
       });
 
-      if (isSuccessful) {
+      await this.recordOutcome(tx, user.id, assessment, message, now);
+      return {
+        status: 'success',
+        message: 'Dojah webhook processed successfully',
+      };
+    });
+
+    this.logger.log(
+      `Processed Dojah verification for user ${user.id}: ${assessment.outcome}` +
+        (assessment.outcome === 'review'
+          ? ` (${assessment.reasons.join(', ')})`
+          : ''),
+    );
+    return result;
+  }
+
+  private customerMessage(
+    assessment: VerificationAssessment,
+    providerMessage: string | null,
+  ): string {
+    switch (assessment.outcome) {
+      case 'approved':
+        return APPROVED_MESSAGE;
+      case 'review':
+        return KYC_REVIEW_MESSAGE;
+      case 'failed':
+        return providerMessage ?? FAILED_MESSAGE;
+      case 'in_progress':
+        return IN_PROGRESS_MESSAGE;
+    }
+  }
+
+  private profileUpdate(
+    assessment: VerificationAssessment,
+    message: string,
+    verificationUrl: string | null,
+    selfieUrl: string | null,
+    kycTierId: string | null,
+    now: Date,
+  ): Prisma.UserProfileUpdateInput {
+    const common = {
+      idVerificationMsg: message,
+      ...(verificationUrl ? { idVerificationUrl: verificationUrl } : {}),
+    };
+    switch (assessment.outcome) {
+      case 'approved': {
+        const { identity } = assessment;
+        return {
+          ...common,
+          ...(selfieUrl ? { selfieUrl } : {}),
+          identityType: identity.type,
+          identityNumber: identity.number,
+          identityVerifiedName: `${identity.firstName} ${identity.lastName}`,
+          ...(identity.dob ? { identityVerifiedDob: identity.dob } : {}),
+          ...(identity.phone ? { identityVerifiedPhone: identity.phone } : {}),
+          ...(identity.type === 'bvn'
+            ? {
+                bvnNumber: identity.number,
+                bvnVerified: true,
+                bvnVerifiedAt: now,
+              }
+            : {}),
+          ...(identity.type === 'nin'
+            ? {
+                ninNumber: identity.number,
+                ninVerified: true,
+                ninVerifiedAt: now,
+              }
+            : {}),
+          kycStatus: KycStatus.VERIFIED,
+          kycLevel: 2,
+          ...(kycTierId ? { kycTier: { connect: { id: kycTierId } } } : {}),
+          identityVerified: true,
+          identityVerifiedAt: now,
+          idVerificationIsProcessing: false,
+          isUnderReview: false,
+          reviewMessage: null,
+        };
+      }
+      case 'review':
+        // PENDING + processing: the app shows "in progress" until a person approves or rejects it.
+        return {
+          ...common,
+          kycStatus: KycStatus.PENDING,
+          idVerificationIsProcessing: true,
+          isUnderReview: true,
+          reviewMessage: message,
+        };
+      case 'failed':
+        return {
+          ...common,
+          kycStatus: KycStatus.FAILED,
+          idVerificationIsProcessing: false,
+          isUnderReview: false,
+          reviewMessage: message,
+        };
+      case 'in_progress':
+        return {
+          ...common,
+          kycStatus: KycStatus.PENDING,
+          idVerificationIsProcessing: true,
+          reviewMessage: message,
+        };
+    }
+  }
+
+  /** The customer-facing side effects of a newly recorded outcome: name, notification, activity log. */
+  private async recordOutcome(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    assessment: VerificationAssessment,
+    message: string,
+    now: Date,
+  ): Promise<void> {
+    switch (assessment.outcome) {
+      case 'approved':
+        // The name on the government record, already checked against the profile name.
         await tx.user.update({
-          where: { id: user.id },
+          where: { id: userId },
           data: {
-            ...(firstName ? { firstName } : {}),
-            ...(lastName ? { lastName } : {}),
+            firstName: assessment.identity.firstName,
+            lastName: assessment.identity.lastName,
           },
         });
         await tx.notification.create({
           data: {
-            userId: user.id,
+            userId,
             type: NotificationType.SYSTEM,
             title: 'Identity Verification Approved',
             body: 'Your identity has been verified successfully. Level 2 features are now unlocked.',
@@ -230,15 +331,33 @@ export class DojahService {
           },
         });
         await logUserActivity(tx, {
-          userId: user.id,
+          userId,
           action: USER_ACTIVITY.KYC_VERIFIED,
-          description: `Identity verified (${identityType || 'identity'})`,
-          meta: { kycLevel: 2, identityType },
+          description: `Identity verified (${assessment.identity.type})`,
+          meta: { kycLevel: 2, identityType: assessment.identity.type },
         });
-      } else if (isTerminalFailure) {
+        return;
+      case 'review':
         await tx.notification.create({
           data: {
-            userId: user.id,
+            userId,
+            type: NotificationType.SYSTEM,
+            title: 'Identity Verification Under Review',
+            body: message,
+            metaData: { underReviewAt: now.toISOString() },
+          },
+        });
+        await logUserActivity(tx, {
+          userId,
+          action: USER_ACTIVITY.KYC_UNDER_REVIEW,
+          description: 'Identity verification held for review',
+          meta: { reasons: assessment.reasons },
+        });
+        return;
+      case 'failed':
+        await tx.notification.create({
+          data: {
+            userId,
             type: NotificationType.SYSTEM,
             title: 'Identity Verification Failed',
             body: message,
@@ -246,23 +365,17 @@ export class DojahService {
           },
         });
         await logUserActivity(tx, {
-          userId: user.id,
+          userId,
           action: USER_ACTIVITY.KYC_FAILED,
           description: message,
         });
-      }
-    });
-
-    this.logger.log(
-      `Processed Dojah verification for user ${user.id}: ${verificationStatus || 'unknown'}`,
-    );
-    return {
-      status: 'success',
-      message: 'Dojah webhook processed successfully',
-    };
+        return;
+      case 'in_progress':
+        return;
+    }
   }
 
-  async getVerification(referenceId: string): Promise<DojahWebhookPayload> {
+  async getVerification(referenceId: string): Promise<DojahVerificationRecord> {
     const config = await this.apiKeyService.getDojahConfig();
     if (!config.appId || !config.secretKey) {
       throw new ServiceUnavailableException(
@@ -285,20 +398,17 @@ export class DojahService {
       );
     }
 
-    let response: AxiosResponse<{ entity?: DojahWebhookPayload }>;
+    let response: AxiosResponse<unknown>;
     try {
-      response = await axios.get<{ entity?: DojahWebhookPayload }>(
-        endpoint.toString(),
-        {
-          params: { reference_id: referenceId },
-          headers: {
-            Authorization: config.secretKey,
-            AppId: config.appId,
-          },
-          timeout: 10_000,
-          maxRedirects: 0,
+      response = await axios.get<unknown>(endpoint.toString(), {
+        params: { reference_id: referenceId },
+        headers: {
+          Authorization: config.secretKey,
+          AppId: config.appId,
         },
-      );
+        timeout: 10_000,
+        maxRedirects: 0,
+      });
     } catch (error) {
       this.logger.error(
         // The axios error carries the secret key in its headers: log its message only.
@@ -309,11 +419,14 @@ export class DojahService {
       );
     }
 
-    const entity = response.data?.entity;
-    if (!entity || typeof entity !== 'object') {
-      throw new ServiceUnavailableException('Dojah returned no verification record');
+    // EasyOnboard answers the record unwrapped; other Dojah products wrap it in `entity`.
+    const record = extractVerificationRecord(response.data);
+    if (!record) {
+      throw new ServiceUnavailableException(
+        'Dojah returned no verification record',
+      );
     }
-    return cleanJson(entity);
+    return cleanJson(record);
   }
 
   private async findUserByReference(referenceId: string) {
@@ -344,5 +457,4 @@ export class DojahService {
 
     return null;
   }
-
 }

@@ -7,7 +7,11 @@ import { throttleConfig } from '../../config/env.config';
 /** Marks a route for the per-identity ('identity') throttler. */
 export const IDENTITY_THROTTLE_METADATA = 'tencoinx:identity-throttle';
 
+/** Marks a route for the per-destination ('destination') throttler: code sends, counted by where the code goes. */
+export const DESTINATION_THROTTLE_METADATA = 'tencoinx:destination-throttle';
+
 const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
 
 /** Body fields that name the account a sign-in or recovery request is about. */
 const IDENTITY_FIELDS = ['email', 'userId'] as const;
@@ -69,6 +73,40 @@ export function requestIdentity(
   return source === 'session' ? sessionIdentity(req) : bodyIdentity(req);
 }
 
+/**
+ * Where a code is sent, for routes whose body names the destination itself rather than the account (the phone number a
+ * verification SMS goes to). Only the named field is read, so a client cannot dodge the budget by adding another one.
+ */
+export type DestinationField = 'phoneNumber';
+
+function destinationIdentity(
+  req: RequestLike,
+  source: IdentitySource,
+  field: DestinationField | undefined,
+): string | null {
+  if (field) {
+    const value =
+      req.body && typeof req.body === 'object'
+        ? (req.body as Record<string, unknown>)[field]
+        : undefined;
+    const digits = typeof value === 'string' ? value.replace(/\D/g, '') : '';
+    if (digits) return `phone:${sha256(digits)}`;
+  }
+  return requestIdentity(req, source);
+}
+
+/**
+ * B61: the destination alone, whatever the address or session. However many IPs (or sessions) ask, one inbox or phone
+ * gets at most this many codes, which bounds both SMS cost and harassment.
+ */
+function destinationTracker(
+  source: IdentitySource,
+  field: DestinationField | undefined,
+): ThrottlerGetTrackerFunction {
+  return (req: RequestLike) =>
+    destinationIdentity(req, source, field) ?? `ip:${clientIp(req)}`;
+}
+
 /** Identity plus client IP: one source cannot grind one account, and people behind one carrier IP do not share a budget. */
 function identityAndIpTracker(
   source: IdentitySource,
@@ -96,7 +134,7 @@ type Scope = 'identity-and-ip' | 'identity-only';
 
 /**
  * Budgets per preset, each route with its own counter. The per-IP cap on these routes (`authPerIpPerMinute`) bounds one
- * address trying many accounts.
+ * address trying many accounts. `destination`, when set, is a second budget keyed on where the code goes only.
  */
 export const AUTH_THROTTLE_PRESETS = {
   /** Password sign-in; also sends the email code. */
@@ -108,6 +146,12 @@ export const AUTH_THROTTLE_PRESETS = {
   otpSend: {
     identity: { limit: 5, ttl: 15 * MINUTE, blockDuration: 15 * MINUTE },
     scope: 'identity-and-ip',
+    /**
+     * B61: 10 codes an hour to one destination, from any number of addresses. The cost: anyone who knows a customer's
+     * email can use up this budget on forgot-password for an hour. The last code sent still reached the customer's
+     * inbox and stays valid, because no newer code replaces it.
+     */
+    destination: { limit: 10, ttl: HOUR, blockDuration: HOUR },
   },
   /**
    * Checks a one-time code. Identity only, so guesses spread over many addresses share one budget; each code also dies
@@ -122,36 +166,62 @@ export const AUTH_THROTTLE_PRESETS = {
     identity: { limit: 10, ttl: 15 * MINUTE, blockDuration: 15 * MINUTE },
     scope: 'identity-only',
   },
-} satisfies Record<string, { identity: Limit; scope: Scope }>;
+} satisfies Record<
+  string,
+  { identity: Limit; scope: Scope; destination?: Limit }
+>;
 
 export type AuthThrottlePreset = keyof typeof AUTH_THROTTLE_PRESETS;
 
 /**
  * Applies the preset's budget to a route. `source` must be `session` on routes behind AuthGuard (see IdentitySource).
+ * `destinationField` names the body field that holds where the code goes, when that is not the account itself.
  */
 export function AuthThrottle(
   preset: AuthThrottlePreset,
   source: IdentitySource = 'body',
+  destinationField?: DestinationField,
 ) {
-  const { identity, scope } = AUTH_THROTTLE_PRESETS[preset];
+  const config: { identity: Limit; scope: Scope; destination?: Limit } =
+    AUTH_THROTTLE_PRESETS[preset];
   const getTracker =
-    scope === 'identity-only'
+    config.scope === 'identity-only'
       ? identityOnlyTracker(source)
       : identityAndIpTracker(source);
+  const destination = config.destination;
   return applyDecorators(
     SetMetadata(IDENTITY_THROTTLE_METADATA, true),
+    SetMetadata(DESTINATION_THROTTLE_METADATA, Boolean(destination)),
     Throttle({
       default: {
         limit: () => throttleConfig().authPerIpPerMinute,
         ttl: MINUTE,
       },
-      identity: { ...identity, getTracker },
+      identity: { ...config.identity, getTracker },
+      ...(destination
+        ? {
+            destination: {
+              ...destination,
+              getTracker: destinationTracker(source, destinationField),
+            },
+          }
+        : {}),
     }),
   );
 }
 
 /** The `identity` throttler's own tracker, used only if a route is marked without a preset (never, today). */
 export const defaultIdentityTracker = identityAndIpTracker('body');
+
+/** The `destination` throttler's own tracker, likewise a fallback only. */
+export const defaultDestinationTracker = destinationTracker('body', undefined);
+
+export function hasDestinationThrottle(context: ExecutionContext): boolean {
+  if (context.getType() !== 'http') return false;
+  return Boolean(
+    Reflect.getMetadata(DESTINATION_THROTTLE_METADATA, context.getHandler()),
+  );
+}
 
 export function hasIdentityThrottle(context: ExecutionContext): boolean {
   if (context.getType() !== 'http') return false;

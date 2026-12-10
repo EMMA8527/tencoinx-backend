@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { Otp } from '@prisma/client';
+import { Otp, Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { hashSecret, verifySecret } from '../../utils/crypto.util';
 import {
@@ -43,11 +43,21 @@ export class OtpService {
     return this.verifyCode(userId, code, OTP_PURPOSE.PASSWORD_RESET);
   }
 
-  async markVerified(otpId: string): Promise<void> {
-    await this.prisma.otp.update({
-      where: { id: otpId },
-      data: { verifiedAt: new Date() },
+  /**
+   * Spends a checked code (B63). Sets `verifiedAt` only while the code is still unused and unexpired, in one conditional
+   * update, so of any number of requests that checked the same code in parallel exactly one gets true. Pass the
+   * transaction client to tie the claim to the change it authorizes: if that change rolls back, the code is unspent.
+   */
+  async consume(
+    otpId: string,
+    db: Pick<Prisma.TransactionClient, 'otp'> = this.prisma,
+  ): Promise<boolean> {
+    const now = new Date();
+    const { count } = await db.otp.updateMany({
+      where: { id: otpId, verifiedAt: null, expiresAt: { gt: now } },
+      data: { verifiedAt: now },
     });
+    return count === 1;
   }
 
   async issuePinResetCode(userId: string, email: string): Promise<string> {

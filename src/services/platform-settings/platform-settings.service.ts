@@ -58,11 +58,18 @@ const FEE_FIELDS = [
   'cryptoSellFeePercent',
 ] as const;
 
-const FLAG_FIELDS = [...PLATFORM_FEATURES, 'maintenanceMode', 'maintenanceMessage'] as const;
+const FLAG_FIELDS = [
+  ...PLATFORM_FEATURES,
+  'maintenanceMode',
+  'maintenanceMessage',
+] as const;
 const NUMBER_FIELDS = [...TRANSACTION_LIMIT_FIELDS, ...FEE_FIELDS] as const;
 
 /** Public settings; limits and fees are plain numbers. */
-export type PlatformStatus = Pick<PlatformSetting, (typeof FLAG_FIELDS)[number]> &
+export type PlatformStatus = Pick<
+  PlatformSetting,
+  (typeof FLAG_FIELDS)[number]
+> &
   Record<(typeof NUMBER_FIELDS)[number], number>;
 
 @Injectable()
@@ -72,7 +79,7 @@ export class PlatformSettingsService {
   private cache: { status: PlatformStatus; loadedAt: number } | null = null;
   private loading: Promise<PlatformStatus> | null = null;
 
-  constructor(private readonly prisma: PrismaService) { }
+  constructor(private readonly prisma: PrismaService) {}
 
   /** Served from memory and reloaded from the DB once the cached copy is older than `CACHE_TTL_MS`. */
   async getStatus(): Promise<PlatformStatus> {
@@ -89,20 +96,23 @@ export class PlatformSettingsService {
     return this.loading;
   }
 
-  /** Full settings record, including API keys. Never expose this publicly. */
+  /**
+   * Full settings record, including API keys. Never expose this publicly.
+   * On an empty table the defaults row is created with INSERT ... ON CONFLICT DO NOTHING and then read back (B22), so any
+   * number of first reads at once all get the one row; none fails on the unique key, whoever inserts it first.
+   */
   async getRecord(): Promise<PlatformSetting> {
     const existing = await this.prisma.platformSetting.findUnique({
       where: { key: PLATFORM_SETTINGS_KEY },
     });
     if (existing) return existing;
 
-    return this.prisma.platformSetting.upsert({
+    await this.prisma.platformSetting.createMany({
+      data: [{ key: PLATFORM_SETTINGS_KEY, modifiedBy: 'SYSTEM' }],
+      skipDuplicates: true,
+    });
+    return this.prisma.platformSetting.findUniqueOrThrow({
       where: { key: PLATFORM_SETTINGS_KEY },
-      update: {},
-      create: {
-        key: PLATFORM_SETTINGS_KEY,
-        modifiedBy: 'SYSTEM',
-      },
     });
   }
 
@@ -111,8 +121,10 @@ export class PlatformSettingsService {
       const status = this.toStatus(await this.getRecord());
       this.cache = { status, loadedAt: Date.now() };
       return status;
-    } catch (error: any) {
-      this.logger.error(`Failed to load platform settings: ${error?.message}`);
+    } catch (error) {
+      this.logger.error(
+        `Failed to load platform settings: ${error instanceof Error ? error.message : String(error)}`,
+      );
       if (this.cache) return this.cache.status;
       throw error;
     }
@@ -121,7 +133,9 @@ export class PlatformSettingsService {
   private toStatus(record: PlatformSetting): PlatformStatus {
     return {
       ...Object.fromEntries(FLAG_FIELDS.map((field) => [field, record[field]])),
-      ...Object.fromEntries(NUMBER_FIELDS.map((field) => [field, record[field].toNumber()])),
+      ...Object.fromEntries(
+        NUMBER_FIELDS.map((field) => [field, record[field].toNumber()]),
+      ),
     } as PlatformStatus;
   }
 }

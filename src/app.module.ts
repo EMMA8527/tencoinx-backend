@@ -18,7 +18,9 @@ import { SecurityModule } from './common/security/security.module';
 import { AppThrottlerGuard } from './common/throttle/app-throttler.guard';
 import { RedisThrottlerStorage } from './common/throttle/redis-throttler.storage';
 import {
+  defaultDestinationTracker,
   defaultIdentityTracker,
+  hasDestinationThrottle,
   hasIdentityThrottle,
 } from './common/throttle/auth-throttle.decorator';
 import { ResponseInterceptor } from './common/interceptor/response.interceptor';
@@ -72,6 +74,15 @@ const MINUTE_MS = 60_000;
             blockDuration: 15 * MINUTE_MS,
             getTracker: defaultIdentityTracker,
             skipIf: (context) => !hasIdentityThrottle(context),
+          },
+          // Only code-sending routes (B61): counted by where the code goes, from any address.
+          {
+            name: 'destination',
+            ttl: 60 * MINUTE_MS,
+            limit: 10,
+            blockDuration: 60 * MINUTE_MS,
+            getTracker: defaultDestinationTracker,
+            skipIf: (context) => !hasDestinationThrottle(context),
           },
         ],
         storage: new RedisThrottlerStorage(redis),

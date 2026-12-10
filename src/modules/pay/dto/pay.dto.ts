@@ -16,13 +16,6 @@ import {
 import { Type } from 'class-transformer';
 
 const SEARCH_METHODS = ['username', 'email', 'phone', 'uid'] as const;
-const NOTIFICATION_TYPES = [
-  'WITHDRAW',
-  'DEPOSIT_BANK_TRANSFER',
-  'MOBILE_MONEY_WITHDRAW',
-  'GENERAL',
-  'SYSTEM',
-] as const;
 
 export class InitiateWithdrawDto {
   @ApiProperty({ example: '10000.00' })
@@ -103,24 +96,6 @@ export class SendMoneyDto {
   idempotencyKey?: string;
 }
 
-export class CreateNotificationDto {
-  @ApiProperty({ enum: NOTIFICATION_TYPES, example: 'GENERAL' })
-  @IsEnum(NOTIFICATION_TYPES)
-  type: (typeof NOTIFICATION_TYPES)[number];
-
-  @ApiProperty({ example: 'Deposit received' })
-  @IsString()
-  @IsNotEmpty()
-  @MaxLength(120)
-  title: string;
-
-  @ApiProperty({ example: 'Your bank transfer deposit of ₦5,000 was credited.' })
-  @IsString()
-  @IsNotEmpty()
-  @MaxLength(500)
-  body: string;
-}
-
 export class TransactionHistoryQueryDto {
   @ApiPropertyOptional({ example: 20, default: 20 })
   @IsOptional()
@@ -166,4 +141,3 @@ export class TransactionHistoryQueryDto {
   @MaxLength(100)
   search?: string;
 }
-

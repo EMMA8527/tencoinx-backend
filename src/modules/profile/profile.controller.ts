@@ -42,7 +42,6 @@ import {
   VerifyPhoneNumberOTPDto,
 } from './dto/profile.dto';
 import { ProfileService } from './profile.service';
-import { CreateNotificationDto } from '../pay/dto/pay.dto';
 import { type AuthRequest } from 'src/common/types/guards.types';
 
 @ApiTags('profile')
@@ -53,7 +52,7 @@ export class ProfileController {
   constructor(private readonly profileService: ProfileService) {}
 
   @Post('phone-number/otp')
-  @AuthThrottle('otpSend', 'session')
+  @AuthThrottle('otpSend', 'session', 'phoneNumber')
   @ApiOperation({ summary: 'Request OTP to phone number' })
   @ApiOkResponse({ type: MessageResponseDto })
   @ApiUnauthorizedResponse({ type: ApiErrorResponseDto })
@@ -215,15 +214,5 @@ export class ProfileController {
   @ApiOperation({ summary: 'List user notifications' })
   listNotifications(@Req() req: AuthRequest) {
     return this.profileService.listNotifications(req.user.id);
-  }
-
-  @Post('notifications')
-  @HttpCode(HttpStatus.CREATED)
-  @ApiOperation({ summary: 'Create a simulated notification event' })
-  createNotification(
-    @Req() req: AuthRequest,
-    @Body() dto: CreateNotificationDto,
-  ) {
-    return this.profileService.createNotification(req.user.id, dto);
   }
 }
