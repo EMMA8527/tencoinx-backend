@@ -626,7 +626,8 @@ export class CryptoService {
       !prior.amount.equals(amount) ||
       canonicalTokenSymbol(prior.tokenSymbol) !==
         canonicalTokenSymbol(payload.token) ||
-      !(await this.isStoredChain(prior.blockchain, chainKey)) ||
+      // Rows store the wallet's canonical slug (B2.5 / B105): exact equality, never a list lookup.
+      prior.blockchain !== chainKey ||
       prior.toAddress !== payload.address
     ) {
       throw new ConflictException(
@@ -636,22 +637,6 @@ export class CryptoService {
     if (prior.status === CRYPTO_TX_STATUS.FAILED)
       throw withdrawalReplayFailed();
     return true;
-  }
-
-  /**
-   * Whether a chain stored on a row is `chainKey` (a canonical slug). Rows written since M-2 hold exactly that key; an
-   * older row (upper-case text, or a display name) is resolved through the list. B2.3 F1: no case-insensitive shortcut,
-   * so an old "BSC" is looked up, and is not "bsc" when it also names another chain. O(1) after the list is cached.
-   */
-  private async isStoredChain(
-    stored: string,
-    chainKey: string,
-  ): Promise<boolean> {
-    if (stored === chainKey) return true;
-    const found = await this.chains.resolve(stored);
-    return (
-      found.kind === 'found' && canonicalChain(found.chain.slug) === chainKey
-    );
   }
 
   /** The OpenXSwitch account the current keys point at; 503 when none is configured. */
