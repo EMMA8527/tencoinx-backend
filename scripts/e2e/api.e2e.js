@@ -754,6 +754,62 @@ async function deposit(email, amount, options = {}) {
 // ---------------------------------------------------------------------------------------------------------------------
 // The checks
 // ---------------------------------------------------------------------------------------------------------------------
+/**
+ * The OpenXSwitch deposit harness the B2.3 and B2.4 sections share: chain lists, provider views per scenario (transactions
+ * by id, balance lines, what our side did), customers with wallets sharing one EVM wallet id, and row readers.
+ */
+function oxsDepositHarness() {
+  const { handleOpenXSwitchWebhook } = dist('modules/crypto/lib/openxswitch-webhook');
+  const { refreshDepositBalance, BalanceNotListedYet } = dist('modules/crypto/lib/crypto-balance-refresh');
+  const { buildChainIndex, compareChains } = dist('services/openxswitch/openxswitch-chains');
+  const quiet = { log() {}, warn() {}, error() {} };
+  // The L-3 shape: chain "bsc" is named "BNB Smart Chain", chain "bep20" is named "BSC" (the reviewer's probes).
+  const L3_LIST = [{ symbol: 'USDT', blockchains: [{ slug: 'bsc', name: 'BNB Smart Chain' }, { slug: 'bep20', name: 'BSC' }] }];
+  // OpenXSwitch's own docs shape: a testnet sharing the mainnet's display name.
+  const ETH_LIST = [{ symbol: 'ETH', blockchains: [{ slug: 'ethereum', name: 'Ethereum' }, { slug: 'ethereum-sepolia', name: 'Ethereum' }] }];
+  const TRON_LIST = [{ symbol: 'USDT', blockchains: [{ slug: 'tron', name: 'Tron' }, { slug: 'bitcoin', name: 'Bitcoin' }] }];
+  const EVM_LIST = [{ symbol: 'USDT', blockchains: [{ slug: 'probe-eth', name: 'Ethereum' }, { slug: 'probe-bsc', name: 'BNB Smart Chain' }] }];
+  const chainsOf = (list) => {
+    const chains = new OpenXSwitchChains({ getSupportTokensWithBlockchain: async () => list });
+    chains.logger = quiet;
+    return chains;
+  };
+  const tag = () => randomUUID().slice(0, 8);
+  const incoming = (walletId, blockchain, overrides = {}) => ({
+    id: `oxs-b23-${randomUUID()}`, refId: 'ref-b23', idempotencyKey: null, walletId, txType: 'incoming', status: 'success',
+    tokenSymbol: 'USDT', tokenName: 'Tether', isNative: false, decimals: 6, blockchain,
+    amount: { formatted: '77', raw: '77000000' }, totalAmount: null, totalFee: null, txHash: `0x${randomUUID().replace(/-/g, '')}`,
+    confirmation: '12', confirmed: true, confirmedAt: '2026-07-02T10:00:00.000Z', ...overrides,
+  });
+  const balanceLine = (walletId, blockchain, formatted, updatedAt, symbol = 'USDT') => ({ walletId, token: { symbol, blockchain, decimals: 6 }, amount: { formatted, raw: '1' }, environment: 'test', createdAt: updatedAt, updatedAt });
+  // One provider view per scenario: OpenXSwitch's transactions by id and its balance lines, with what our side did.
+  const scenario = (list) => {
+    const s = { chains: chainsOf(list), txs: new Map(), lines: [], notes: [], refreshes: [], logs: [] };
+    s.deps = (db = prisma) => ({
+      prisma: db,
+      logger: { log() {}, warn: (m) => s.logs.push(String(m)), error: (m) => s.logs.push(String(m)) },
+      notifications: { notify: async (event) => { s.notes.push(event); } },
+      balanceRefresh: { request: async (id) => { s.refreshes.push(id); } },
+      chains: s.chains,
+      openXSwitch: { getTransaction: async (id) => s.txs.get(id), getWalletTokenBalances: async () => s.lines },
+    });
+    s.deliver = (tx, db = prisma, method = 'wallets:deposit.success') => {
+      s.txs.set(tx.id, { ...tx });
+      return handleOpenXSwitchWebhook(s.deps(db), { method, params: { id: tx.id } }).then((ok) => ({ status: 200, message: ok.message }), (error) => ({ status: error?.status ?? 500, message: error?.message }));
+    };
+    return s;
+  };
+  const customer = async (name) => {
+    const user = await signUpAndIn(name, 'ng_ngn');
+    return { ...user, walletId: `oxs-wallet-b23-${tag()}` };
+  };
+  const walletOn = (user, chain, protocol = 'EVM') => prisma.cryptoWallet.create({ data: { userId: user.userId, refId: `ref-${user.walletId}`, walletId: user.walletId, chain, protocol, address: `0x${user.walletId}` } });
+  const rowsOf = (tx) => prisma.cryptoTransaction.findMany({ where: { providerTransactionId: tx.id } });
+  const parkedOf = (tx) => prisma.unmatchedDeposit.findMany({ where: { providerTransactionId: tx.id } });
+  const linesOf = (user) => prisma.cryptoWalletAsset.findMany({ where: { userId: user.userId } });
+  return { handleOpenXSwitchWebhook, refreshDepositBalance, BalanceNotListedYet, buildChainIndex, compareChains, quiet, L3_LIST, ETH_LIST, TRON_LIST, EVM_LIST, chainsOf, tag, incoming, balanceLine, scenario, customer, walletOn, rowsOf, parkedOf, linesOf };
+}
+
 async function main() {
   await redis.flushdb();
   await boot();
@@ -3808,54 +3864,7 @@ async function main() {
 
   await section('B2.3: chain texts are looked up before they are compared (F1), precise classes (I2), mismatch flags under the deposit lock (F2), record conflicts parked (F3), settled deposits not retried (I1), review decisions stand (I6), chain names for withdrawals (F4)', async () => {
     await resetLimits();
-    const { handleOpenXSwitchWebhook } = dist('modules/crypto/lib/openxswitch-webhook');
-    const { refreshDepositBalance, BalanceNotListedYet } = dist('modules/crypto/lib/crypto-balance-refresh');
-    const { buildChainIndex, compareChains } = dist('services/openxswitch/openxswitch-chains');
-    const quiet = { log() {}, warn() {}, error() {} };
-    // The L-3 shape: chain "bsc" is named "BNB Smart Chain", chain "bep20" is named "BSC" (the reviewer's probes).
-    const L3_LIST = [{ symbol: 'USDT', blockchains: [{ slug: 'bsc', name: 'BNB Smart Chain' }, { slug: 'bep20', name: 'BSC' }] }];
-    // OpenXSwitch's own docs shape: a testnet sharing the mainnet's display name.
-    const ETH_LIST = [{ symbol: 'ETH', blockchains: [{ slug: 'ethereum', name: 'Ethereum' }, { slug: 'ethereum-sepolia', name: 'Ethereum' }] }];
-    const TRON_LIST = [{ symbol: 'USDT', blockchains: [{ slug: 'tron', name: 'Tron' }, { slug: 'bitcoin', name: 'Bitcoin' }] }];
-    const EVM_LIST = [{ symbol: 'USDT', blockchains: [{ slug: 'probe-eth', name: 'Ethereum' }, { slug: 'probe-bsc', name: 'BNB Smart Chain' }] }];
-    const chainsOf = (list) => {
-      const chains = new OpenXSwitchChains({ getSupportTokensWithBlockchain: async () => list });
-      chains.logger = quiet;
-      return chains;
-    };
-    const tag = () => randomUUID().slice(0, 8);
-    const incoming = (walletId, blockchain, overrides = {}) => ({
-      id: `oxs-b23-${randomUUID()}`, refId: 'ref-b23', idempotencyKey: null, walletId, txType: 'incoming', status: 'success',
-      tokenSymbol: 'USDT', tokenName: 'Tether', isNative: false, decimals: 6, blockchain,
-      amount: { formatted: '77', raw: '77000000' }, totalAmount: null, totalFee: null, txHash: `0x${randomUUID().replace(/-/g, '')}`,
-      confirmation: '12', confirmed: true, confirmedAt: '2026-07-02T10:00:00.000Z', ...overrides,
-    });
-    const balanceLine = (walletId, blockchain, formatted, updatedAt, symbol = 'USDT') => ({ walletId, token: { symbol, blockchain, decimals: 6 }, amount: { formatted, raw: '1' }, environment: 'test', createdAt: updatedAt, updatedAt });
-    // One provider view per scenario: OpenXSwitch's transactions by id and its balance lines, with what our side did.
-    const scenario = (list) => {
-      const s = { chains: chainsOf(list), txs: new Map(), lines: [], notes: [], refreshes: [], logs: [] };
-      s.deps = (db = prisma) => ({
-        prisma: db,
-        logger: { log() {}, warn: (m) => s.logs.push(String(m)), error: (m) => s.logs.push(String(m)) },
-        notifications: { notify: async (event) => { s.notes.push(event); } },
-        balanceRefresh: { request: async (id) => { s.refreshes.push(id); } },
-        chains: s.chains,
-        openXSwitch: { getTransaction: async (id) => s.txs.get(id), getWalletTokenBalances: async () => s.lines },
-      });
-      s.deliver = (tx, db = prisma, method = 'wallets:deposit.success') => {
-        s.txs.set(tx.id, { ...tx });
-        return handleOpenXSwitchWebhook(s.deps(db), { method, params: { id: tx.id } }).then((ok) => ({ status: 200, message: ok.message }), (error) => ({ status: error?.status ?? 500, message: error?.message }));
-      };
-      return s;
-    };
-    const customer = async (name) => {
-      const user = await signUpAndIn(name, 'ng_ngn');
-      return { ...user, walletId: `oxs-wallet-b23-${tag()}` };
-    };
-    const walletOn = (user, chain, protocol = 'EVM') => prisma.cryptoWallet.create({ data: { userId: user.userId, refId: `ref-${user.walletId}`, walletId: user.walletId, chain, protocol, address: `0x${user.walletId}` } });
-    const rowsOf = (tx) => prisma.cryptoTransaction.findMany({ where: { providerTransactionId: tx.id } });
-    const parkedOf = (tx) => prisma.unmatchedDeposit.findMany({ where: { providerTransactionId: tx.id } });
-    const linesOf = (user) => prisma.cryptoWalletAsset.findMany({ where: { userId: user.userId } });
+    const { handleOpenXSwitchWebhook, refreshDepositBalance, BalanceNotListedYet, buildChainIndex, compareChains, quiet, L3_LIST, ETH_LIST, TRON_LIST, EVM_LIST, chainsOf, tag, incoming, balanceLine, scenario, customer, walletOn, rowsOf, parkedOf, linesOf } = oxsDepositHarness();
 
     // ---- F1, the reviewer's l3-shortcut probe: the comparison itself.
     const l3Index = buildChainIndex(L3_LIST);
@@ -4055,10 +4064,12 @@ async function main() {
     const rsOther = await rs.deliver({ ...rsTx, blockchain: 'probe-bsc' });
     const rsRows = await rowsOf(rsTx);
     const rsHistory = await api('GET', '/crypto/transactions?limit=100', { token: rsUser.token });
-    check('F3: when the row we hold is already settled, a conflicting delivery is answered 200 and logged for a person: the row is not flagged (it stays in the customer\'s history) and nothing is parked (resolving it could credit twice)',
+    const rsParked = await parkedOf(rsTx);
+    check('F3 / B2.4 F-D: when the row we hold is already settled, a conflicting delivery is answered 200 and logged for a person: the row is not flagged (it stays in the customer\'s history), and the conflict is on record only as one review-only SETTLED_CONFLICT row (never a creditable reason)',
       rsSettled.message === 'Webhook processed successfully' && rsOther.status === 200 && rsRows.length === 1 && rsRows[0].cryptoWalletId === rsEth.id && rsRows[0].status === 'success' && !rsRows[0].needsReview
-        && (await parkedOf(rsTx)).length === 0 && rsHistory.body?.data?.total === 1 && rs.logs.some((m) => m.includes(rsTx.id) && m.includes('another wallet or token')),
-      { rsSettled, rsOther, rows: rsRows.map((r) => `${r.status}/${r.needsReview}`), history: rsHistory.body?.data?.total });
+        && rsParked.length === 1 && rsParked[0].reason === 'SETTLED_CONFLICT' && rsParked[0].status === 'NEEDS_REVIEW' && rsParked[0].amount.equals(77)
+        && rsHistory.body?.data?.total === 1 && rs.logs.some((m) => m.includes(rsTx.id) && m.includes('another wallet or token')),
+      { rsSettled, rsOther, rows: rsRows.map((r) => `${r.status}/${r.needsReview}`), parked: rsParked.map((p) => `${p.reason}/${p.status}`), history: rsHistory.body?.data?.total });
 
     // ---- I1: a deposit already settled, delivered again on a chain text the list does not know.
     const st = scenario(TRON_LIST);
@@ -4098,6 +4109,208 @@ async function main() {
       fnWalletRes.status === 201 && fnAssets.status === 201 && fnUsdt?.blockchains?.length === 1 && fnUsdt.blockchains[0].name === 'bsc' && fnUsdt.blockchains[0].balance === '12.5' && fnUsdt.blockchains[0].chainName === 'BNB Smart Chain'
         && Object.keys(fnUsdt.blockchains[0]).sort().join(',') === 'balance,chainName,name',
       { status: fnAssets.status, usdt: fnUsdt });
+  });
+
+  await section('B2.4: stored chains are slugs (F-A), one chain list per delivery (F-B), the settlement wins its parked row (F-C), settled conflicts on record (F-D), conflicts never auto-resolved (F-E)', async () => {
+    await resetLimits();
+    const { buildChainIndex, compareChains, refreshDepositBalance, TRON_LIST, EVM_LIST, scenario, customer, walletOn, incoming, balanceLine, rowsOf, parkedOf, linesOf } = oxsDepositHarness();
+    const { walletForChain } = dist('modules/crypto/lib/wallet-chain');
+    const { parseApiTransaction } = dist('modules/reconciliation/openxswitch-transaction');
+    const attempt = async (run) => { try { return await run(); } catch (error) { return { threw: error?.message ?? String(error) }; } };
+
+    // ---- F-A, the reviewer's probe P1: a listed slug with capitals ("BSC") whose lower-case form is ANOTHER chain's
+    // display name ("bsc"). Wallets store lower(slug), so the stored "bsc" is the BSC wallet.
+    const FA_LIST = [{ symbol: 'USDT', blockchains: [{ slug: 'BSC', name: 'BNB Smart Chain' }, { slug: 'bep20', name: 'bsc' }, { slug: 'eth', name: 'Ethereum' }] }];
+    const faIndex = buildChainIndex(FA_LIST);
+    const faPure = {
+      storedVsExactSlug: compareChains(faIndex, 'bsc', 'BSC'),
+      storedVsOwnName: compareChains(faIndex, 'bsc', 'BNB Smart Chain'),
+      reportedLowerCase: compareChains(faIndex, 'bsc', 'bsc'),
+      ethWithBscSibling: walletForChain(faIndex, [{ id: 'w-bsc', chain: 'bsc' }, { id: 'w-eth', chain: 'eth' }], 'eth'),
+      bep20ByName: walletForChain(faIndex, [{ id: 'w-bsc', chain: 'bsc' }, { id: 'w-bep20', chain: 'bep20' }], 'bep20'),
+    };
+    check('F-A: a stored chain is read as a slug: the stored "bsc" is the listed slug "BSC" (same) even though chain bep20 is NAMED "bsc"; a REPORTED "bsc" keeps the full rules (ambiguous); an eth deposit beside a bsc sibling matches the eth wallet',
+      faPure.storedVsExactSlug === 'same' && faPure.storedVsOwnName === 'same' && faPure.reportedLowerCase === 'ambiguous'
+        && faPure.ethWithBscSibling.kind === 'matched' && faPure.ethWithBscSibling.wallet?.id === 'w-eth' && faPure.bep20ByName.kind === 'matched' && faPure.bep20ByName.wallet?.id === 'w-bep20',
+      { ...faPure, ethWithBscSibling: faPure.ethWithBscSibling.kind, bep20ByName: faPure.bep20ByName.kind });
+
+    const fa = scenario(FA_LIST);
+    const faUser = await customer('fa24_e2e');
+    const faBsc = await walletOn(faUser, 'bsc');
+    const faEth = await walletOn(faUser, 'eth');
+    fa.lines = [balanceLine(faUser.walletId, 'BSC', '77', '2026-07-02T10:00:00.000Z'), balanceLine(faUser.walletId, 'eth', '5', '2026-07-02T10:00:00.000Z')];
+    const faBscTx = incoming(faUser.walletId, 'BSC');
+    const faBscRes = await fa.deliver(faBscTx);
+    const faBscRows = await rowsOf(faBscTx);
+    const faBscParked = await parkedOf(faBscTx);
+    check('F-A: a deposit on the capitalised slug "BSC" (another chain is named "bsc") settles on the bsc wallet: success, its balance line 77, one notification, nothing parked',
+      faBscRes.message === 'Webhook processed successfully' && faBscRows.length === 1 && faBscRows[0].cryptoWalletId === faBsc.id && faBscRows[0].status === 'success' && faBscRows[0].blockchain === 'bsc'
+        && faBscParked.length === 0 && (await linesOf(faUser)).some((l) => l.chain === 'bsc' && l.balance.equals(77)) && fa.notes.length === 1,
+      { faBscRes, rows: faBscRows.map((r) => `${r.blockchain}/${r.status}`), parked: faBscParked.map((p) => p.reason) });
+    const faEthTx = incoming(faUser.walletId, 'eth', { amount: { formatted: '5', raw: '5000000' } });
+    const faEthRes = await fa.deliver(faEthTx);
+    const faEthRows = await rowsOf(faEthTx);
+    const faEthParked = await parkedOf(faEthTx);
+    check('F-A: the sibling eth wallet sharing the OpenXSwitch wallet id is unaffected: a deposit on "eth" settles on it, nothing parked',
+      faEthRes.message === 'Webhook processed successfully' && faEthRows.length === 1 && faEthRows[0].cryptoWalletId === faEth.id && faEthRows[0].status === 'success' && faEthParked.length === 0
+        && (await linesOf(faUser)).some((l) => l.chain === 'eth' && l.balance.equals(5)),
+      { faEthRes, rows: faEthRows.map((r) => `${r.blockchain}/${r.status}`), parked: faEthParked.map((p) => p.reason) });
+    const faAsked = [];
+    const faRefresh = faBscRows[0]
+      ? await attempt(() => refreshDepositBalance({ prisma, chains: fa.chains, openXSwitch: { getWalletTokenBalances: async (args) => { faAsked.push(args.blockchain); return fa.lines; } } }, faBscRows[0].id))
+      : 'no deposit recorded';
+    check('F-A: the balance refresh job asks OpenXSwitch for the bsc wallet with the listed slug "BSC" (as its list spells it), not the stored "bsc"',
+      faAsked.length === 1 && faAsked[0] === 'BSC' && (faRefresh === 'saved' || faRefresh === 'newer-kept'), { faAsked, faRefresh });
+    // A real slug clash still parks: "BSC" and "bsc" listed as two chains would be one wallet.
+    const CLASH_LIST = [{ symbol: 'USDT', blockchains: [{ slug: 'BSC', name: 'BNB Smart Chain' }, { slug: 'bsc', name: 'BNB Smart Chain Legacy' }, { slug: 'eth', name: 'Ethereum' }] }];
+    const cl = scenario(CLASH_LIST);
+    const clUser = await customer('cl24_e2e');
+    await walletOn(clUser, 'bsc');
+    await walletOn(clUser, 'eth');
+    cl.lines = [balanceLine(clUser.walletId, 'eth', '5', '2026-07-02T10:00:00.000Z')];
+    const clEthTx = incoming(clUser.walletId, 'eth');
+    const clBscTx = incoming(clUser.walletId, 'BSC');
+    const clEthRes = await cl.deliver(clEthTx);
+    const clBscRes = await cl.deliver(clBscTx);
+    const clParked = [...(await parkedOf(clEthTx)), ...(await parkedOf(clBscTx))];
+    check('F-A (guard): a true slug clash ("BSC" and "bsc" both listed) still parks: deposits on "eth" (a sibling of the clashing bsc wallet) and on "BSC" are CHAIN_AMBIGUOUS, nothing recorded',
+      clEthRes.status === 200 && clBscRes.status === 200 && clParked.length === 2 && clParked.every((p) => p.reason === 'CHAIN_AMBIGUOUS' && p.status === 'NEEDS_REVIEW')
+        && (await rowsOf(clEthTx)).length === 0 && (await rowsOf(clBscTx)).length === 0 && (await linesOf(clUser)).length === 0,
+      { clEthRes, clBscRes, parked: clParked.map((p) => p.reason) });
+
+    // ---- F-B, the reviewer's probe P2: the list changes between two reads. List A has only bsc; list B adds chain bep20
+    // named "BSC", which makes a "BSC" balance line ambiguous. One delivery must judge the match and the line under one list.
+    const LIST_A = [{ symbol: 'USDT', blockchains: [{ slug: 'bsc', name: 'BNB Smart Chain' }] }];
+    const LIST_B = [{ symbol: 'USDT', blockchains: [{ slug: 'bsc', name: 'BNB Smart Chain' }, { slug: 'bep20', name: 'BSC' }] }];
+    const flipping = () => {
+      const reads = { count: 0 };
+      const read = () => buildChainIndex(reads.count++ === 0 ? LIST_A : LIST_B);
+      return { reads, chains: { snapshot: async () => read(), compare: async (stored, reported) => compareChains(read(), stored, reported), resolve: async () => { throw new Error('e2e: resolve is not expected here'); }, requestRefresh() {} } };
+    };
+    const fb = scenario(LIST_A);
+    const fbFlip = flipping();
+    fb.chains = fbFlip.chains;
+    const fbUser = await customer('fb24_e2e');
+    await walletOn(fbUser, 'bsc');
+    fb.lines = [balanceLine(fbUser.walletId, 'BSC', '99', '2026-07-02T10:00:00.000Z')];
+    const fbTx = incoming(fbUser.walletId, 'BSC');
+    const fbRes = await fb.deliver(fbTx);
+    const fbLines = await linesOf(fbUser);
+    check('F-B: one webhook delivery reads the chain list once (snapshot() exactly 1): matched under list A, its "BSC" balance line is judged under list A too (99 saved, no refresh queued)',
+      fbFlip.reads.count === 1 && fbRes.message === 'Webhook processed successfully' && fbLines.length === 1 && fbLines[0].balance.equals(99) && fb.refreshes.length === 0,
+      { reads: fbFlip.reads.count, fbRes, lines: fbLines.map((l) => `${l.chain}=${l.balance}`), refreshes: fb.refreshes.length });
+    // The reconciler: one list read per item (compare and the balance line on one snapshot).
+    const reconciler = app.get(WithdrawalReconcilerService, { strict: false });
+    const rbUser = await customer('rb24_e2e');
+    const rbWallet = await walletOn(rbUser, 'bsc');
+    const rbRow = await prisma.cryptoTransaction.create({ data: { reference: `B24-RB-${randomUUID().slice(0, 8)}`, tokenName: 'Tether', tokenSymbol: 'USDT', tokenTicker: 'USDT_bsc', blockchain: 'bsc', protocol: 'EVM', amount: '4', totalAmount: '4', type: 'WITHDRAW', status: 'pending', userId: rbUser.userId, cryptoWalletId: rbWallet.id } });
+    const rbTx = parseApiTransaction({ ...incoming(rbUser.walletId, 'BSC'), txType: 'outgoing', idempotencyKey: rbRow.id, refId: rbRow.reference, amount: { formatted: '4', raw: '4000000' } });
+    oxs.balances.push(balanceLine(rbUser.walletId, 'BSC', '6', '2026-07-02T10:00:00.000Z'));
+    const rbFlip = flipping();
+    const rbRowFull = await prisma.cryptoTransaction.findUniqueOrThrow({ where: { id: rbRow.id }, include: { cryptoWallet: true } });
+    const rbVerdict = await withPatched(reconciler, 'chains', rbFlip.chains, () => attempt(() => reconciler.applyCryptoOutcome(rbRowFull, rbTx)));
+    const rbAfter = await prisma.cryptoTransaction.findUniqueOrThrow({ where: { id: rbRow.id } });
+    const rbLine = await prisma.cryptoWalletAsset.findFirst({ where: { cryptoWalletId: rbWallet.id } });
+    check('F-B: one reconciler item reads the chain list once: the chain comparison and the balance line share one snapshot, so the withdrawal completes with balance 6',
+      rbFlip.reads.count === 1 && rbVerdict?.kind === 'closed' && rbVerdict.action === 'completed' && rbAfter.status === 'success' && rbLine?.balance.equals(6),
+      { reads: rbFlip.reads.count, rbVerdict, status: rbAfter.status, line: rbLine && String(rbLine.balance) });
+    for (let i = oxs.balances.length - 1; i >= 0; i--) if (oxs.balances[i].walletId === rbUser.walletId) oxs.balances.splice(i, 1);
+
+    // ---- F-C: a resolver that skips the deposit lock flips the parked row to RESOLVED between the settlement's read of
+    // the row and its resolving update. The settlement must not credit beside that decision.
+    const fc = scenario(TRON_LIST);
+    const fcUser = await customer('fc24_e2e');
+    await walletOn(fcUser, 'tron', 'TRC20');
+    fc.lines = [balanceLine(fcUser.walletId, 'tron', '31', '2026-07-02T10:00:00.000Z')];
+    const fcTx = incoming(fcUser.walletId, 'bitcoin', { amount: { formatted: '31', raw: '31000000' } });
+    const fcPark = await fc.deliver(fcTx);
+    let fcPaused = false;
+    let fcFlipped = null;
+    // Runs the rogue resolver right after the first unmatched-deposit read inside a transaction, then lets it go on.
+    const rogue = (db, inTx = false) => new Proxy(db, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop);
+        if (prop === 'unmatchedDeposit' && inTx) {
+          return new Proxy(value, {
+            get(model, name) {
+              const fn = Reflect.get(model, name);
+              if (name !== 'findUnique') return typeof fn === 'function' ? fn.bind(model) : fn;
+              return async (...args) => {
+                const found = await fn.apply(model, args);
+                if (!fcPaused) {
+                  fcPaused = true;
+                  fcFlipped = await prisma.unmatchedDeposit.updateMany({ where: { providerTransactionId: fcTx.id, status: 'NEEDS_REVIEW' }, data: { status: 'RESOLVED', resolvedBy: 'ops-e2e-nolock', resolvedAt: new Date(), resolutionNote: 'credited by hand' } });
+                }
+                return found;
+              };
+            },
+          });
+        }
+        if (prop === '$transaction') return (run, ...rest) => value.call(target, (inner) => run(rogue(inner, true)), ...rest);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const fcRace = await fc.deliver({ ...fcTx, blockchain: 'tron' }, rogue(prisma));
+    const fcLater = await fc.deliver({ ...fcTx, blockchain: 'tron' });
+    const fcParked = await parkedOf(fcTx);
+    check('F-C: when the parked row is flipped to RESOLVED between the settlement\'s read and its update, the settlement rolls back: answered 502, no crypto transaction, no balance, no notification; the next delivery is held for review and the person\'s decision stands',
+      fcPark.status === 200 && fcPaused && fcFlipped?.count === 1 && fcRace.status === 502 && fcLater.status === 200 && fcLater.message === 'Event flagged for review'
+        && (await rowsOf(fcTx)).length === 0 && (await linesOf(fcUser)).length === 0 && fc.notes.length === 0
+        && fcParked.length === 1 && fcParked[0].status === 'RESOLVED' && fcParked[0].resolvedBy === 'ops-e2e-nolock',
+      { fcPark, fcPaused, flipped: fcFlipped?.count, fcRace, fcLater, rows: (await rowsOf(fcTx)).map((r) => r.status), parked: fcParked.map((p) => `${p.status}/${p.resolvedBy}`) });
+
+    // ---- F-D: a settled deposit that a verified answer now places on another chain.
+    const fd = scenario(TRON_LIST);
+    const fdUser = await customer('fd24_e2e');
+    await walletOn(fdUser, 'tron', 'TRC20');
+    fd.lines = [balanceLine(fdUser.walletId, 'tron', '21', '2026-07-02T10:00:00.000Z')];
+    const fdTx = incoming(fdUser.walletId, 'tron', { amount: { formatted: '21', raw: '21000000' } });
+    const fdSettled = await fd.deliver(fdTx);
+    const fdOther = await fd.deliver({ ...fdTx, blockchain: 'bitcoin' });
+    const fdReplay = await fd.deliver({ ...fdTx, blockchain: 'bitcoin' });
+    const fdRight = await fd.deliver(fdTx);
+    const fdRows = await rowsOf(fdTx);
+    const fdParked = await parkedOf(fdTx);
+    const fdHistory = await api('GET', '/crypto/transactions?limit=100', { token: fdUser.token });
+    check('F-D: a settled deposit redelivered on another listed chain leaves a durable review-only record (one SETTLED_CONFLICT row, NEEDS_REVIEW, 21 USDT, the customer), replays add none, a matching delivery does not resolve it; the deposit stays success, unflagged, in the history',
+      fdSettled.message === 'Webhook processed successfully' && fdOther.status === 200 && fdReplay.status === 200 && fdRight.status === 200
+        && fdRows.length === 1 && fdRows[0].status === 'success' && !fdRows[0].needsReview && fdHistory.body?.data?.total === 1
+        && fdParked.length === 1 && fdParked[0].reason === 'SETTLED_CONFLICT' && fdParked[0].status === 'NEEDS_REVIEW' && fdParked[0].amount.equals(21) && fdParked[0].userId === fdUser.userId && fd.notes.length === 1,
+      { fdOther, fdReplay, fdRight, rows: fdRows.map((r) => `${r.status}/${r.needsReview}`), parked: fdParked.map((p) => `${p.reason}/${p.status}`), history: fdHistory.body?.data?.total });
+    // A row parked before the deposit settled (resolved by that settlement) is reopened as SETTLED_CONFLICT, history kept.
+    const fo = scenario(TRON_LIST);
+    const foUser = await customer('fo24_e2e');
+    await walletOn(foUser, 'tron', 'TRC20');
+    fo.lines = [balanceLine(foUser.walletId, 'tron', '13', '2026-07-02T10:00:00.000Z')];
+    const foTx = incoming(foUser.walletId, 'Tron Mainnet (TRC20)', { amount: { formatted: '13', raw: '13000000' } });
+    const foUnknown = await fo.deliver(foTx);
+    const foSettled = await fo.deliver({ ...foTx, blockchain: 'tron' });
+    const foBetween = (await parkedOf(foTx))[0];
+    const foOther = await fo.deliver({ ...foTx, blockchain: 'bitcoin' });
+    const foParked = await parkedOf(foTx);
+    check('F-D: a deposit parked CHAIN_UNRESOLVED, then settled (row resolved by system), then placed on another chain: the one suspense row is reopened as SETTLED_CONFLICT (NEEDS_REVIEW) and its note keeps the earlier resolution',
+      foUnknown.status === 502 && foSettled.message === 'Webhook processed successfully' && foBetween?.status === 'RESOLVED' && foOther.status === 200
+        && foParked.length === 1 && foParked[0].reason === 'SETTLED_CONFLICT' && foParked[0].status === 'NEEDS_REVIEW' && foParked[0].resolvedBy === null
+        && /CHAIN_UNRESOLVED, RESOLVED by system/.test(foParked[0].resolutionNote ?? '') && (await rowsOf(foTx))[0]?.status === 'success',
+      { foUnknown: foUnknown.status, foSettled, between: foBetween && `${foBetween.reason}/${foBetween.status}`, parked: foParked.map((p) => `${p.reason}/${p.status}/${p.resolutionNote}`) });
+
+    // ---- F-E: an open RECORD_CONFLICT row is never resolved by a delivery, and holds the deposit for a person.
+    const fe = scenario(EVM_LIST);
+    const feUser = await customer('fe24_e2e');
+    const feEth = await walletOn(feUser, 'probe-eth');
+    await walletOn(feUser, 'probe-bsc');
+    fe.lines = [balanceLine(feUser.walletId, 'probe-eth', '40', '2026-07-02T10:00:00.000Z')];
+    const feTx = incoming(feUser.walletId, 'probe-eth', { status: 'pending', amount: { formatted: '40', raw: '40000000' } });
+    await fe.deliver(feTx, prisma, 'wallets:deposit.pending');
+    const feConflict = await fe.deliver({ ...feTx, status: 'success', blockchain: 'probe-bsc' });
+    const feBack = await fe.deliver({ ...feTx, status: 'success', blockchain: 'probe-eth' });
+    const feRows = await rowsOf(feTx);
+    const feParked = await parkedOf(feTx);
+    check('F-E: after a RECORD_CONFLICT, a delivery that matches the wallet we hold the deposit on does not settle it or resolve the row: held for review (200), the eth row stays pending and flagged, the row stays NEEDS_REVIEW, no balance, no notification',
+      feConflict.status === 200 && feBack.status === 200 && feBack.message === 'Event flagged for review'
+        && feRows.length === 1 && feRows[0].cryptoWalletId === feEth.id && feRows[0].status === 'pending' && feRows[0].reviewReason === 'record-conflict'
+        && feParked.length === 1 && feParked[0].reason === 'RECORD_CONFLICT' && feParked[0].status === 'NEEDS_REVIEW' && (await linesOf(feUser)).length === 0 && fe.notes.length === 0,
+      { feConflict, feBack, rows: feRows.map((r) => `${r.status}/${r.reviewReason}`), parked: feParked.map((p) => `${p.reason}/${p.status}/${p.resolvedBy}`) });
   });
 
   await section('Settings and integrations: push opt-in, country config refresh (B44), CoinMarketCap keyed (B21), exact trade limits and currencies (B68, B75, B31)', async () => {

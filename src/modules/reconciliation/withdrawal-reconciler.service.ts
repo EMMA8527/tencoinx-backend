@@ -31,8 +31,9 @@ import {
 } from '../crypto/lib/crypto-wallet-lock';
 import { applyWalletEvent } from '../crypto/lib/openxswitch-webhook';
 import {
+  compareChains,
   OpenXSwitchChains,
-  type ChainComparison,
+  type ChainIndex,
 } from '../../services/openxswitch/openxswitch-chains';
 import {
   walletEventFromApi,
@@ -858,6 +859,8 @@ export class WithdrawalReconcilerService {
    *   since a newly listed chain is not a mismatch;
    * - a chain that resolves elsewhere (`different`, I2: also when the wallet's own chain has left the list) or that names
    *   more than one chain (`ambiguous`) goes to a person, and the withdrawal keeps its hold.
+   * B2.4 F-B: one list snapshot for the item: the chain comparison and the balance line are judged under the same list.
+   * A list we cannot get leaves the item unclear (retried with backoff), whatever its status.
    */
   private async applyCryptoOutcome(
     row: CryptoRow,
@@ -868,17 +871,19 @@ export class WithdrawalReconcilerService {
       action: 'left-unclear',
       detail: `reason=${reason}:${redactForLog(error).replace(/\s+/g, '-')}`,
     });
+    let index: ChainIndex;
+    try {
+      index = await this.chains.snapshot();
+    } catch (error) {
+      return unclear('chain-list-unavailable', error);
+    }
     if (tx.blockchain) {
-      let comparison: ChainComparison;
-      try {
-        // B2.3 F1: no text shortcut; both texts are looked up, ambiguity first (compareChains).
-        comparison = await this.chains.compare(
-          row.cryptoWallet.chain,
-          tx.blockchain,
-        );
-      } catch (error) {
-        return unclear('chain-list-unavailable', error);
-      }
+      // B2.3 F1: no text shortcut; both texts are looked up, ambiguity first (compareChains).
+      const comparison = compareChains(
+        index,
+        row.cryptoWallet.chain,
+        tx.blockchain,
+      );
       switch (comparison) {
         case 'same':
           break;
@@ -904,7 +909,7 @@ export class WithdrawalReconcilerService {
     }
     let event: Awaited<ReturnType<typeof walletEventFromApi>>;
     try {
-      event = await walletEventFromApi(this.openXSwitch, this.chains, tx, {
+      event = await walletEventFromApi(this.openXSwitch, index, tx, {
         walletId: row.cryptoWallet.walletId,
         walletChain: row.cryptoWallet.chain,
         queryChain: tx.blockchain ?? row.cryptoWallet.chain,

@@ -6,7 +6,7 @@ import {
 
 export type ChainDirectory = Pick<
   OpenXSwitchChains,
-  'compare' | 'resolve' | 'snapshot' | 'requestRefresh'
+  'resolve' | 'snapshot' | 'requestRefresh'
 >;
 
 /**
@@ -31,7 +31,9 @@ export function balanceLineOnWalletChain(
  * - `different`: the text resolves, and to a chain none of the wallets is on (I2: a wallet whose own chain has left the
  *   list is not on it either). A list refresh will not change that.
  * - `ambiguous`: more than one wallet answers to it, the text names more than one chain (L-3), or a wallet's own chain
- *   does.
+ *   is a real slug clash (two listed slugs that differ only in case). B2.4 F-A: a wallet's own chain is a stored slug
+ *   (lookupStoredChain), so another chain's display name equal to it never makes it ambiguous, and never blocks the
+ *   sibling wallets sharing its OpenXSwitch wallet id.
  * Only `matched` may be applied. Answering anything else never picks a wallet.
  */
 export type WalletMatch<W> =

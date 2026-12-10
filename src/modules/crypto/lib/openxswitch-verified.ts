@@ -7,7 +7,8 @@ import { canonicalChain, canonicalTokenSymbol } from './chains';
 import { CRYPTO_TX_STATUS, type CryptoTxStatus } from './crypto-wallet-lock';
 import type { WalletEvent } from './openxswitch-webhook';
 import type { OpenXSwitchLib } from './openxswitchlib';
-import { balanceLineOnWalletChain, type ChainDirectory } from './wallet-chain';
+import type { ChainIndex } from '../../../services/openxswitch/openxswitch-chains';
+import { balanceLineOnWalletChain } from './wallet-chain';
 
 /** An API transaction whose status we know how to apply. */
 export type KnownApiTransaction = ApiTransaction & { status: CryptoTxStatus };
@@ -39,12 +40,15 @@ export function isKnownApiTransaction(
  * its balance line are stored under, never OpenXSwitch's raw text. A balance line counts when its token is the
  * transaction's (any case) and its chain is the wallet's under the canonical identity, so a line spelled "BNB Smart
  * Chain" settles a "bsc" wallet, and (B2.3 F1) a line whose text names more than one chain settles none. Two such lines:
- * the newer wins. `where.queryChain` is the text OpenXSwitch is asked with. Throws when the chain list is needed and
- * unavailable (the caller retries). One list snapshot for every line; O(lines).
+ * the newer wins. `where.queryChain` is the text OpenXSwitch is asked with. Throws on a balance request error (the caller
+ * retries).
+ *
+ * B2.4 F-B: `index` is the caller's one list snapshot for the whole delivery (or reconciler item), the same one the
+ * wallet was matched under, so the match and the balance line can never be judged under two lists. O(lines).
  */
 export async function walletEventFromApi(
   openXSwitch: Pick<OpenXSwitchLib, 'getWalletTokenBalances'>,
-  chains: Pick<ChainDirectory, 'snapshot'>,
+  index: ChainIndex,
   tx: KnownApiTransaction,
   where: {
     walletId: string;
@@ -64,7 +68,6 @@ export async function walletEventFromApi(
         blockchain: where.queryChain,
       }),
     );
-    const index = await chains.snapshot();
     const symbol = canonicalTokenSymbol(tx.tokenSymbol);
     let line: (typeof lines)[number] | null = null;
     for (const item of lines) {

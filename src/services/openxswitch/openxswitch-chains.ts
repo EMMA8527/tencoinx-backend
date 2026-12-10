@@ -20,6 +20,12 @@ export type ChainIndex = {
   byExactSlug: ReadonlyMap<string, ChainIdentity>;
   /** By canonicalChain(slug). Only keys that are not in `ambiguous`. */
   bySlug: ReadonlyMap<string, ChainIdentity>;
+  /**
+   * B2.4 F-A: by canonicalChain(slug), for the chains we STORE (lookupStoredChain). Every listed slug except the
+   * `slugClashes`: unlike `bySlug`, a display name another chain carries does not remove a key, because a stored chain is
+   * always a slug, never a name.
+   */
+  byStoredSlug: ReadonlyMap<string, ChainIdentity>;
   /** By canonicalChain(name). Only keys that are not in `ambiguous`. */
   byName: ReadonlyMap<string, ChainIdentity>;
   /**
@@ -101,6 +107,8 @@ export function buildChainIndex(tokens: readonly unknown[]): ChainIndex {
     if (bySlug.has(key)) slugClashes.add(key);
     else bySlug.set(key, chain);
   }
+  const byStoredSlug = new Map(bySlug);
+  for (const key of slugClashes) byStoredSlug.delete(key);
 
   // Each canonical name, with every chain that carries it.
   const nameOwners = new Map<string, ChainIdentity[]>();
@@ -124,7 +132,7 @@ export function buildChainIndex(tokens: readonly unknown[]): ChainIndex {
     bySlug.delete(key);
     byName.delete(key);
   }
-  return { byExactSlug, bySlug, byName, ambiguous, slugClashes };
+  return { byExactSlug, bySlug, byStoredSlug, byName, ambiguous, slugClashes };
 }
 
 /**
@@ -143,19 +151,40 @@ export function lookupChain(index: ChainIndex, input: string): ChainLookup {
 }
 
 /**
+ * B2.4 F-A: the chain a STORED chain names. We store a chain as canonicalChain(its listed slug) (crypto.service.ts
+ * ensureWallet), so it is looked up among the listed slugs first, by canonical form, and is ambiguous only when two
+ * listed slugs share that form (`slugClashes`). Another chain's display name never makes it ambiguous: lookupChain
+ * would, and for a listed slug "BSC" next to a chain NAMED "bsc" the stored "bsc" was ambiguous there, which parked every
+ * deposit to that wallet and to every wallet sharing its OpenXSwitch wallet id.
+ *
+ * A text that is no listed slug (a row stored by display name before B83; none exist, nothing was carried over) is
+ * found by a name exactly one chain carries (`byName`); a name more than one chain carries is `unknown` for it, never
+ * `ambiguous`. Use lookupChain for texts a client or OpenXSwitch sends. O(1).
+ */
+export function lookupStoredChain(
+  index: ChainIndex,
+  stored: string,
+): ChainLookup {
+  const key = canonicalChain(stored);
+  if (index.slugClashes.has(key)) return { kind: 'ambiguous' };
+  const chain = index.byStoredSlug.get(key) ?? index.byName.get(key);
+  return chain ? { kind: 'found', chain } : { kind: 'unknown' };
+}
+
+/**
  * Whether `reported` (a chain text from OpenXSwitch: a transaction's or a balance line's) names the chain `stored` (our
  * wallet's chain) is on, under the canonical identity. Pure; O(1).
  *
  * B2.3 F1: both texts are looked up before anything else, so the only shortcut is lookupChain's exact listed slug. Text
  * equality is never trusted first: "BSC" is the slug "bsc" in another case AND, say, chain "bep20"'s display name, so it
  * is `ambiguous`, never `same` as a "bsc" wallet.
- * - either text names more than one chain: `ambiguous`, whatever the other is;
+ * B2.4 F-A: `stored` is looked up as a stored slug (lookupStoredChain), `reported` under the full rules (lookupChain).
+ * - either text names more than one chain (for `stored`: only a real slug clash): `ambiguous`, whatever the other is;
  * - both resolve: `same` or `different` by slug;
  * - neither is in the list: `same` only for the same text up to case and end spaces (a chain the list has dropped),
  *   else `unknown`;
- * - only `reported` is in the list (I2): `different`. `stored` was resolved through the list when the wallet was made,
- *   and is not a spelling of the reported chain now (that spelling would resolve), so a fresher list cannot make them
- *   one chain;
+ * - only `reported` is in the list (I2): `different`. `stored` was resolved through the list when the wallet was made
+ *   and names no listed chain now (the chain left the list), so a fresher list cannot make it the reported chain;
  * - only `stored` is in the list: `unknown`. The reported text may be a spelling a fresher list adds (M-1(a)).
  * Callers act automatically on `same` only.
  */
@@ -164,7 +193,7 @@ export function compareChains(
   stored: string,
   reported: string,
 ): ChainComparison {
-  const ours = lookupChain(index, stored);
+  const ours = lookupStoredChain(index, stored);
   const theirs = lookupChain(index, reported);
   if (ours.kind === 'ambiguous' || theirs.kind === 'ambiguous') {
     return 'ambiguous';
@@ -234,12 +263,11 @@ export class OpenXSwitchChains {
     return lookupChain((await this.load()).index, input);
   }
 
-  /** compareChains under the current list: `stored` is our wallet's chain, `reported` OpenXSwitch's text. */
-  async compare(stored: string, reported: string): Promise<ChainComparison> {
-    return compareChains((await this.load()).index, stored, reported);
-  }
-
-  /** The whole index, for many lookups against one list (history pages, a set of wallets or balance lines). */
+  /**
+   * The whole index, for many lookups against one list (history pages, a set of wallets or balance lines). B2.4 F-B: a
+   * webhook delivery or a reconciler item takes ONE snapshot and passes it down, so a refresh landing midway cannot
+   * match the wallet under one list and pick its balance line under another.
+   */
   async snapshot(): Promise<ChainIndex> {
     return (await this.load()).index;
   }

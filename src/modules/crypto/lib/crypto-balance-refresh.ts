@@ -8,7 +8,7 @@ import { canonicalTokenSymbol } from './chains';
 import { lockCryptoWallet } from './crypto-wallet-lock';
 import { saveTokenBalance } from './openxswitch-webhook';
 import type { OpenXSwitchLib } from './openxswitchlib';
-import { lookupChain } from '../../../services/openxswitch/openxswitch-chains';
+import { lookupStoredChain } from '../../../services/openxswitch/openxswitch-chains';
 import { balanceLineOnWalletChain, type ChainDirectory } from './wallet-chain';
 
 /**
@@ -43,7 +43,7 @@ export type BalanceRefreshOutcome = 'saved' | 'newer-kept' | 'deposit-gone';
  * (saveTokenBalance keeps a newer balance already stored). M-2 / B88: the line is the token's on the wallet's chain under
  * the canonical identity (a line spelled by display name counts; B2.3 F1: one whose text names more than one chain does
  * not), and it is stored under the wallet's slug. OpenXSwitch is asked with the slug as its own list spells it when the
- * list has it. One list snapshot and one provider call, O(lines) to find the line. Throws when the chain list is needed
+ * list has it (B2.4 F-A: found among the listed slugs, lookupStoredChain, so a display name never redirects it). One list snapshot and one provider call, O(lines) to find the line. Throws when the chain list is needed
  * and unavailable (the queue retries).
  */
 export async function refreshDepositBalance(
@@ -63,7 +63,7 @@ export async function refreshDepositBalance(
   const wallet = deposit.cryptoWallet;
 
   const index = await chains.snapshot();
-  const listed = lookupChain(index, wallet.chain);
+  const listed = lookupStoredChain(index, wallet.chain);
   const symbol = canonicalTokenSymbol(deposit.tokenSymbol);
   let line: ApiTokenBalance | null = null;
   for (const item of parseApiTokenBalances(

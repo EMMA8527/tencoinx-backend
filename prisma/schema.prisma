@@ -876,7 +876,12 @@ enum UnmatchedDepositReason {
   /// B2.3 F3 (OpenXSwitch): a successful deposit matches one wallet, but the crypto transaction we already hold for it is
   /// on another of the wallet id's wallets or in another token. Nothing is applied; that transaction is flagged
   /// `record-conflict`. Parked only while our transaction is not settled, so resolving this row can never credit twice.
+  /// Never resolved by a delivery (B2.4 F-E): an open row holds the deposit for a person.
   RECORD_CONFLICT
+  /// B2.4 F-D (OpenXSwitch): REVIEW ONLY, NEVER CREDITABLE. A deposit we already settled (credited) that a verified
+  /// answer now places on another chain, wallet or token. The crypto transaction is left as it is, in the customer's
+  /// history; this row is the durable record for a person. Resolving it records a decision; it never credits.
+  SETTLED_CONFLICT
 }
 
 enum UnmatchedDepositStatus {
@@ -894,11 +899,19 @@ enum UnmatchedDepositStatus {
 /// that wallet id is one customer's). Such a deposit has no crypto transaction, no balance change and nothing the customer
 /// sees until it is matched.
 ///
-/// B2.3 I6, for the admin tool that will resolve OpenXSwitch rows: take the deposit lock first
-/// (`pg_advisory_xact_lock(hashtextextended('oxs-deposit:' || provider_transaction_id, 0))`, openxswitch-webhook.ts
-/// lockOpenXSwitchDeposit) and change the row only `WHERE status = 'NEEDS_REVIEW'`, in the same transaction. A later
-/// delivery that matches settles the deposit and resolves the row as "system" only while it is still NEEDS_REVIEW; once a
-/// person has resolved it, deliveries never settle that deposit automatically.
+/// Resolver contract for OpenXSwitch rows (B2.3 I6, B2.4 F-C/F-D/F-E), for the admin tool that will resolve them. In ONE
+/// transaction:
+/// 1. take the deposit lock first: `SELECT pg_advisory_xact_lock(hashtextextended('oxs-deposit:' || provider_transaction_id, 0))`
+///    (openxswitch-webhook.ts lockOpenXSwitchDeposit), before reading the row or the crypto transaction;
+/// 2. change the row only with a status guard: `UPDATE ... WHERE id = $1 AND status = 'NEEDS_REVIEW'`;
+/// 3. check the count: exactly 1, or roll back (someone else decided first). Any credit made for the decision goes in
+///    the same transaction, after this check.
+/// SETTLED_CONFLICT rows are review only: the deposit was already credited, so resolving one never credits (a
+/// correction, if one is due, is its own audited adjustment). A later delivery settles the deposit and resolves the row
+/// as "system" only while it is NEEDS_REVIEW with a chain reason (CHAIN_UNRESOLVED, CHAIN_MISMATCH, CHAIN_AMBIGUOUS);
+/// once a person has resolved it, or while it is RECORD_CONFLICT or SETTLED_CONFLICT, deliveries never settle it. The
+/// settlement checks it resolved the row it saw (F-C) and rolls back otherwise, so a resolver that skipped the lock
+/// cannot end up beside an automatic credit.
 model UnmatchedDeposit {
   id                    String                 @id @default(uuid(7)) @db.Uuid
   provider              String
