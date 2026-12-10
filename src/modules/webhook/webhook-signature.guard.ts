@@ -25,6 +25,8 @@ type SignatureScheme = {
   header: string;
   /** What the header must contain, given the exact bytes received. */
   expected: (rawBody: Buffer, secret: string) => string;
+  /** The header is a hex digest whose letters may come in either case: compared as decoded bytes (hexDigestEqual). */
+  hexAnyCase?: true;
 };
 
 const hmacSha256Hex = (rawBody: Buffer, secret: string) =>
@@ -39,13 +41,46 @@ const SCHEMES: Record<WebhookProvider, SignatureScheme> = {
   dojah: { header: 'x-dojah-signature', expected: hmacSha256Hex },
   // Quidax Ramp: hex HMAC-SHA256 of the exact raw body with the webhook secret (docs.quidax.io/docs/ramp-introduction).
   // Node lower-cases header names, so this matches X-Ramp-Signature.
-  quidax: { header: 'x-ramp-signature', expected: hmacSha256Hex },
+  // Hex case is not documented, so upper and lower case are both accepted, compared as bytes.
+  quidax: {
+    header: 'x-ramp-signature',
+    expected: hmacSha256Hex,
+    hexAnyCase: true,
+  },
 };
 
 /** Compares in constant time; hashing first hides the length as well. */
 function safeEqual(a: string, b: string): boolean {
   const digest = (value: string) => createHash('sha256').update(value).digest();
   return timingSafeEqual(digest(a), digest(b));
+}
+
+const SHA256_HEX = /^[0-9a-fA-F]{64}$/;
+
+/**
+ * A hex SHA-256 digest in either letter case, compared as the 32 bytes it encodes, in constant time. Anything that is not
+ * exactly 64 hex digits fails before comparing, which reveals only that the header is malformed, nothing about the secret.
+ */
+export function hexDigestEqual(received: string, expectedHex: string): boolean {
+  if (!SHA256_HEX.test(received) || !SHA256_HEX.test(expectedHex)) {
+    return false;
+  }
+  return timingSafeEqual(
+    Buffer.from(received, 'hex'),
+    Buffer.from(expectedHex, 'hex'),
+  );
+}
+
+function signatureMatches(
+  scheme: SignatureScheme,
+  signature: string,
+  rawBody: Buffer,
+  secret: string,
+): boolean {
+  const wanted = scheme.expected(rawBody, secret);
+  return scheme.hexAnyCase
+    ? hexDigestEqual(signature, wanted)
+    : safeEqual(signature, wanted);
 }
 
 /**
@@ -66,7 +101,8 @@ export class WebhookSignatureGuard implements CanActivate {
       WEBHOOK_PROVIDER_KEY,
       context.getHandler(),
     );
-    const { header, expected } = SCHEMES[provider];
+    const scheme = SCHEMES[provider];
+    const { header } = scheme;
     const request = context
       .switchToHttp()
       .getRequest<RawBodyRequest<Request>>();
@@ -83,7 +119,7 @@ export class WebhookSignatureGuard implements CanActivate {
     if (
       typeof signature !== 'string' ||
       !request.rawBody ||
-      !safeEqual(signature, expected(request.rawBody, secret))
+      !signatureMatches(scheme, signature, request.rawBody, secret)
     ) {
       this.logger.warn(
         `${provider} webhook refused: missing or wrong ${header}`,

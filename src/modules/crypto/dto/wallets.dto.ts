@@ -1,11 +1,12 @@
 import { IsOptional, IsString, Matches, MaxLength } from 'class-validator';
-import { CHAIN_SLUG } from '../lib/chains';
+import { CHAIN_NAME } from '../lib/chains';
 
-const CHAIN_MESSAGE = 'chain must be a chain name such as "tron" or "ethereum"';
+export const CHAIN_MESSAGE =
+  'chain must be a supported chain name or slug, such as "Tron" or "ethereum"';
 
 export class GetWalletsDto {
   @IsString()
-  @Matches(CHAIN_SLUG, { message: CHAIN_MESSAGE })
+  @Matches(CHAIN_NAME, { message: CHAIN_MESSAGE })
   chain: string;
 }
 
@@ -18,13 +19,13 @@ export class GetAssetsDto {
 
   @IsString()
   @IsOptional()
-  @Matches(CHAIN_SLUG, { message: CHAIN_MESSAGE })
+  @Matches(CHAIN_NAME, { message: CHAIN_MESSAGE })
   chain?: string;
 }
 
 export class GetTokensDto {
   @IsString()
   @IsOptional()
-  @Matches(CHAIN_SLUG, { message: CHAIN_MESSAGE })
+  @Matches(CHAIN_NAME, { message: CHAIN_MESSAGE })
   chain?: string;
 }

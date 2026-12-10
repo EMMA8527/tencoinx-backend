@@ -30,6 +30,8 @@ import {
   lockCryptoWallet,
 } from '../crypto/lib/crypto-wallet-lock';
 import { applyWalletEvent } from '../crypto/lib/openxswitch-webhook';
+import { compareWalletChain } from '../crypto/lib/wallet-chain';
+import { OpenXSwitchChains } from '../../services/openxswitch/openxswitch-chains';
 import {
   walletEventFromApi,
   type KnownApiTransaction,
@@ -208,6 +210,7 @@ export class WithdrawalReconcilerService {
     @Inject('OpenXSwitchLib') private readonly openXSwitch: OpenXSwitchLib,
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
     private readonly quidax: QuidaxService,
+    private readonly chains: OpenXSwitchChains,
   ) {}
 
   async runOnce(now = new Date()): Promise<ReconcileSummary> {
@@ -846,11 +849,37 @@ export class WithdrawalReconcilerService {
     }
   }
 
-  /** A final answer from OpenXSwitch, applied through the webhook's own path. */
+  /**
+   * A final answer from OpenXSwitch, applied through the webhook's own path. B81: as in the webhook, a transaction on a
+   * chain that is not the wallet's (under the canonical identity) is never applied; the withdrawal goes to a person.
+   */
   private async applyCryptoOutcome(
     row: CryptoRow,
     tx: KnownApiTransaction,
   ): Promise<Verdict> {
+    if (tx.blockchain) {
+      let comparison: Awaited<ReturnType<typeof compareWalletChain>>;
+      try {
+        comparison = await compareWalletChain(
+          this.chains,
+          row.cryptoWallet.chain,
+          tx.blockchain,
+        );
+      } catch (error) {
+        return {
+          kind: 'retry',
+          action: 'left-unclear',
+          detail: `reason=chain-list-unavailable:${redactForLog(error).replace(/\s+/g, '-')}`,
+        };
+      }
+      if (comparison !== 'same') {
+        return {
+          kind: 'review',
+          reason: 'chain-mismatch',
+          detail: `wallet=${row.cryptoWallet.chain} provider=${tx.blockchain} comparison=${comparison}`,
+        };
+      }
+    }
     const event = await walletEventFromApi(this.openXSwitch, tx, {
       walletId: row.cryptoWallet.walletId,
       blockchain: tx.blockchain ?? row.blockchain,

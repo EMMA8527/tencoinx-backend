@@ -26,7 +26,9 @@ export type ReviewReason =
   /** B70: the fetched order does not match ours (reference, id, side, currencies or amount). */
   | 'provider-record-mismatch'
   /** B70: Quidax reports a final status other than the final status we already recorded. */
-  | 'conflicting-final-status';
+  | 'conflicting-final-status'
+  /** B81: OpenXSwitch's transaction names a chain that is not the chain of the wallet it names. */
+  | 'chain-mismatch';
 
 type ReviewDb = Pick<
   Prisma.TransactionClient,

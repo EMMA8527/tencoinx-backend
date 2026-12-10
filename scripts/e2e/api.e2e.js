@@ -122,7 +122,10 @@ function check(name, ok, detail) {
   results.push({ name, ok: Boolean(ok), detail });
   print(`${ok ? 'PASS' : 'FAIL'}  ${name}${!ok && detail !== undefined ? `\n      ${util.inspect(detail, { depth: 4, breakLength: 160 }).slice(0, 1500)}` : ''}`);
 }
+/** E2E_ONLY=<regex>: run only the sections whose name matches (a development aid; sections that rely on earlier ones fail). */
+const ONLY = process.env.E2E_ONLY ? new RegExp(process.env.E2E_ONLY) : null;
 async function section(name, run) {
+  if (ONLY && !ONLY.test(name)) return;
   print(`\n== ${name}`);
   try {
     await run();
@@ -272,6 +275,7 @@ const { TermiiService } = dist('services/termii/termii.service');
 const { DojahService } = dist('services/dojah/dojah.service');
 const { QuidaxService } = dist('services/quidax/quidax.service');
 const { OpenXSwitchService } = dist('services/openxswitch/openxswitch.service');
+const { OpenXSwitchChains } = dist('services/openxswitch/openxswitch-chains');
 const { FlutterWaveService } = dist('services/flutterwave/flutterwave.service');
 const { NotificationService } = dist('services/notification/notification.service');
 const { CountryPaymentConfigService } = dist('services/country-payment/country-payment-config.service');
@@ -425,19 +429,29 @@ async function boot() {
     }
     return oxs.walletsByKey.get(key);
   };
-  // The supported token list (chain filter): answered at the HTTP seam, so the app's own parsing runs.
-  oxs.tokenListCalls = 0;
+  // The supported token list (chain filter, chain identity): answered at the HTTP seam, so the app's own paging and
+  // parsing run. Like OpenXSwitch, it pages (here 2 tokens a page, whatever pageLimit asks) and echoes pageNo (B85).
+  // `tokenPageMode`: 'normal' | 'ignore-page' (always answers page 1) | 'endless' (claims 999 pages).
+  oxs.tokenListCalls = []; // the pageNo of every request, in order
+  oxs.tokenPageMode = 'normal';
+  oxs.tokenList = [
+    { name: 'Tether', symbol: 'USDT', decimals: 6, isNative: false, standards: [], media: {}, features: [], blockchains: [{ slug: 'tron', name: 'Tron', symbol: 'TRX' }, { slug: 'bsc', name: 'BNB Smart Chain', symbol: 'BNB' }] },
+    { name: 'Bitcoin', symbol: 'BTC', decimals: 8, isNative: true, standards: [], media: {}, features: [], blockchains: [{ slug: 'bitcoin', name: 'Bitcoin', symbol: 'BTC' }] },
+    // Only on page 2: a chain is known only if every page was read. Its name carries "(" and "/" (L4).
+    { name: 'USD Coin', symbol: 'USDC', decimals: 6, isNative: false, standards: [], media: {}, features: [], blockchains: [{ slug: 'eth', name: 'Ethereum', symbol: 'ETH' }, { slug: 'bsc', name: 'BNB Smart Chain', symbol: 'BNB' }, { slug: 'bsc-bep20', name: 'BNB Chain (BEP20)/BSC', symbol: 'BNB' }] },
+  ];
+  const TOKEN_PAGE_SIZE = 2;
   const realHttpGet = lib.http.get.bind(lib.http);
   lib.http.get = async (urlPath, config) => {
     if (urlPath !== '/v2/chains/tokens-with-chains') return realHttpGet(urlPath, config);
-    oxs.tokenListCalls++;
-    return {
-      success: true, totalPage: 1, pageNo: 1, pageLimit: 100,
-      data: [
-        { name: 'Tether', symbol: 'USDT', decimals: 6, isNative: false, standards: [], media: {}, features: [], blockchains: [{ slug: 'tron', name: 'Tron', symbol: 'TRX' }, { slug: 'bsc', name: 'BNB Smart Chain', symbol: 'BNB' }] },
-        { name: 'Bitcoin', symbol: 'BTC', decimals: 8, isNative: true, standards: [], media: {}, features: [], blockchains: [{ slug: 'bitcoin', name: 'Bitcoin', symbol: 'BTC' }] },
-      ],
-    };
+    const asked = Number(config?.params?.pageNo ?? 1);
+    oxs.tokenListCalls.push(asked);
+    const pageNo = oxs.tokenPageMode === 'ignore-page' ? 1 : asked;
+    const totalPage = oxs.tokenPageMode === 'endless' ? 999 : Math.ceil(oxs.tokenList.length / TOKEN_PAGE_SIZE);
+    const data = oxs.tokenPageMode === 'endless'
+      ? oxs.tokenList.slice(0, TOKEN_PAGE_SIZE)
+      : oxs.tokenList.slice((pageNo - 1) * TOKEN_PAGE_SIZE, pageNo * TOKEN_PAGE_SIZE);
+    return { success: true, totalPage, pageNo, pageLimit: TOKEN_PAGE_SIZE, data };
   };
   lib.getFiatPrices = openx.getFiatPrices;
   lib.estimateWithdrawFee = async () => ({ fee: '1', token: 'USDT', feeInUSD: '1' });
@@ -1312,15 +1326,21 @@ async function main() {
    * A finished EasyOnboard record as Dojah's verification lookup answers it, with a selfie match, liveness and a BVN record
    * for `user`. `name` is the name on the government record; `selfie`, `government` and `top` override parts of it.
    */
-  const kycRecord = (user, { name = ['Tester', 'Ade', user.username.split('_')[0]], selfie, governmentEntity = {}, top = {} } = {}) => ({
+  /** Each customer's own BVN, so approving one never collides with another's (B86 sends a BVN already in use to review). */
+  const kycIds = new Map();
+  const kycIdFor = (user) => {
+    if (!kycIds.has(user.userId)) kycIds.set(user.userId, String(22_200_000_001 + kycIds.size));
+    return kycIds.get(user.userId);
+  };
+  const kycRecord = (user, { name = ['Tester', 'Ade', user.username.split('_')[0]], selfie, governmentEntity = {}, top = {}, idNumber = kycIdFor(user) } = {}) => ({
     reference_id: user.userId,
     status: true,
     verification_status: 'Completed',
     verification_mode: 'LIVENESS',
     id_type: 'BVN',
-    value: '22222222222',
+    value: idNumber,
     verification_type: 'BVN',
-    verification_value: '22222222222',
+    verification_value: idNumber,
     message: 'Successfully completed the verification.',
     selfie_url: 'https://files.dojah.test/selfie.jpg',
     data: {
@@ -1329,7 +1349,7 @@ async function main() {
         : selfie,
       government_data: {
         status: true,
-        data: { bvn: { entity: { bvn: '22222222222', first_name: name[0], middle_name: name[1], last_name: name[2], date_of_birth: '1990-01-01', ...governmentEntity } } },
+        data: { bvn: { entity: { bvn: idNumber, first_name: name[0], middle_name: name[1], last_name: name[2], date_of_birth: '1990-01-01', ...governmentEntity } } },
       },
       // What the app pre-fills into the widget: never trusted for the name check.
       user_data: { status: true, data: { first_name: user.username, last_name: 'Tester' } },
@@ -1355,7 +1375,7 @@ async function main() {
     const again = await dojahWebhook(payload);
     const histories = await prisma.kycHistory.findMany({ where: { userId: alice.userId, provider: 'DOJAH' } });
     check('a replay adds no second history row', again.status === 200 && histories.length === 1, histories.length);
-    check('the history row keeps identifiers only, no ID number', !JSON.stringify(histories[0]?.metaData).includes('22222222222'), histories[0]?.metaData);
+    check('the history row keeps identifiers only, no ID number', histories.length === 1 && !JSON.stringify(histories[0]?.metaData).includes(kycIdFor(alice)), histories[0]?.metaData);
 
     const spacedRaw = `{ "extra" : { "x" : 1 },\n  "verification_status":"Completed",\n  "reference_id" : "${alice.userId}" }`;
     const reserialized = JSON.stringify(JSON.parse(spacedRaw));
@@ -1407,6 +1427,32 @@ async function main() {
     const deadHistory = await kycHistory(dead);
     check('B72: liveness failed (selfie step status false) is held for review, not approved', deadRes.status === 200 && heldForReview(deadProfile) && deadHistory[0]?.metaData?.reviewReasons?.includes('selfie_step_failed'), { deadRes, reasons: deadHistory[0]?.metaData });
 
+    // M1: approval needs a positive liveness signal (liveness_check true, or a score at or above the threshold). Each case
+    // is a fresh customer with a strong selfie match, so only liveness decides.
+    const livenessCase = async (label, data) => {
+      const u = await signUpAndIn(label, 'ng_ngn');
+      dojahEntity = kycRecord(u, { selfie: { status: true, message: 'ok', data: { selfie_url: 'https://files.dojah.test/s.jpg', match_score: 96, ...data } } });
+      const res = await kycWebhook(u);
+      const profile = await kycProfile(u);
+      const history = await kycHistory(u);
+      return { res: res.status, profile, reasons: history.at(-1)?.metaData?.reviewReasons ?? [], outcome: history.at(-1)?.metaData?.outcome };
+    };
+    const reviewedForMissingLiveness = (r) => r.res === 200 && heldForReview(r.profile) && r.profile.kycStatus !== 'FAILED' && r.outcome === 'review' && r.reasons.includes('liveness_missing');
+    const noField = await livenessCase('lvnone_e2e', {});
+    check('M1: a selfie with no liveness field at all is held for review (liveness_missing), never approved or failed', reviewedForMissingLiveness(noField), { kycStatus: noField.profile.kycStatus, reasons: noField.reasons });
+    const nullScore = await livenessCase('lvnull_e2e', { liveness_score: null, liveness_probability: null });
+    check('M1: a null liveness score is held for review (liveness_missing), never approved', reviewedForMissingLiveness(nullScore), { kycStatus: nullScore.profile.kycStatus, reasons: nullScore.reasons });
+    const noCheck = await livenessCase('lvnochk_e2e', { liveness: true, liveness_check: 'true' });
+    check('M1: liveness_check missing (only an undocumented liveness: true, or a non-boolean "true") is held for review (liveness_missing)', reviewedForMissingLiveness(noCheck), { kycStatus: noCheck.profile.kycStatus, reasons: noCheck.reasons });
+    const positive = await livenessCase('lvcheck_e2e', { liveness_check: true });
+    check('M1: liveness_check true with no score is a positive signal: approved', positive.res === 200 && positive.profile.kycStatus === 'VERIFIED' && positive.profile.identityVerified === true && positive.outcome === 'approved', { kycStatus: positive.profile.kycStatus, reasons: positive.reasons });
+    const scored = await livenessCase('lvscore_e2e', { liveness_probability: 95 });
+    check('M1: a liveness score above the threshold is a positive signal: approved', scored.res === 200 && scored.profile.kycStatus === 'VERIFIED' && scored.outcome === 'approved', { kycStatus: scored.profile.kycStatus, reasons: scored.reasons });
+    const checkButLow = await livenessCase('lvchklow_e2e', { liveness_check: true, liveness_score: 20 });
+    check('M1: liveness_check true does not excuse a score below the threshold (review)', checkButLow.res === 200 && heldForReview(checkButLow.profile) && checkButLow.reasons.includes('liveness_below_threshold'), { kycStatus: checkButLow.profile.kycStatus, reasons: checkButLow.reasons });
+    const checkFalse = await livenessCase('lvchkno_e2e', { liveness_check: false, liveness_score: 99 });
+    check('M1: liveness_check false is a failure signal even with a high score (review, liveness_failed)', checkFalse.res === 200 && heldForReview(checkFalse.profile) && checkFalse.reasons.includes('liveness_failed') && !checkFalse.reasons.includes('liveness_missing'), { kycStatus: checkFalse.profile.kycStatus, reasons: checkFalse.reasons });
+
     // No selfie block at all.
     const bare = await signUpAndIn('kycbare_e2e', 'ng_ngn');
     const bareRecord = kycRecord(bare);
@@ -1424,7 +1470,7 @@ async function main() {
     const goodProfile = await kycProfile(good);
     const tier2 = await prisma.kycTierRule.findFirst({ where: { fiatCurrencyConfigId: 'ng_ngn', level: 2 } });
     const goodUser = await prisma.user.findUnique({ where: { id: good.userId } });
-    check('B72: a good result (match and liveness above thresholds, BVN, compatible name) is approved', goodRes.status === 200 && goodProfile.kycStatus === 'VERIFIED' && goodProfile.identityVerified === true && goodProfile.kycLevel === 2 && goodProfile.kycTierId === tier2.id && goodProfile.bvnVerified === true && goodProfile.bvnNumber === '22222222222' && goodProfile.isUnderReview === false, { goodRes, kycStatus: goodProfile.kycStatus, level: goodProfile.kycLevel });
+    check('B72: a good result (match and liveness above thresholds, BVN, compatible name) is approved', goodRes.status === 200 && goodProfile.kycStatus === 'VERIFIED' && goodProfile.identityVerified === true && goodProfile.kycLevel === 2 && goodProfile.kycTierId === tier2.id && goodProfile.bvnVerified === true && goodProfile.bvnNumber === kycIdFor(good) && goodProfile.isUnderReview === false, { goodRes, kycStatus: goodProfile.kycStatus, level: goodProfile.kycLevel });
     check('B72: the verified name comes from the government record, not the app-filled user_data', goodProfile.identityVerifiedName === 'TÉSTER KYCGOOD' && goodUser.firstName === 'TÉSTER' && goodUser.lastName === 'KYCGOOD', { name: goodProfile.identityVerifiedName, first: goodUser.firstName });
 
     // B29: later results never touch a verified customer.
@@ -1449,6 +1495,46 @@ async function main() {
     dojahEntity = kycRecord(bare);
     await kycWebhook(bare);
     check('a customer held for review is approved by a later good attempt', (await kycProfile(bare)).kycStatus === 'VERIFIED');
+
+    // B86 (AML): one BVN or NIN verifies one account. The second account goes to review (identity_in_use), never approved,
+    // and nothing about the first account reaches the second customer, the history row or the logs.
+    const sharedId = '22233344455';
+    const holder = await signUpAndIn('idfirst_e2e', 'ng_ngn');
+    dojahEntity = kycRecord(holder, { idNumber: sharedId });
+    await kycWebhook(holder);
+    const copier = await signUpAndIn('idsecond_e2e', 'ng_ngn');
+    dojahEntity = kycRecord(copier, { idNumber: sharedId });
+    const logsBefore = capturedLogs.length;
+    const copyRes = await kycWebhook(copier);
+    const copyProfile = await kycProfile(copier);
+    const copyHistory = await kycHistory(copier);
+    const copyNotes = await prisma.notification.findMany({ where: { userId: copier.userId } });
+    const copyLogs = capturedLogs.slice(logsBefore).join('\n');
+    const shownToCopier = JSON.stringify({ profile: copyProfile, history: copyHistory, notes: copyNotes });
+    check('B86: a BVN already verified on another account sends the second account to review (identity_in_use), never approved',
+      (await kycProfile(holder)).kycStatus === 'VERIFIED' && copyRes.status === 200 && heldForReview(copyProfile) && copyHistory.at(-1)?.metaData?.outcome === 'review' && JSON.stringify(copyHistory.at(-1)?.metaData?.reviewReasons) === '["identity_in_use"]',
+      { kycStatus: copyProfile.kycStatus, reasons: copyHistory.at(-1)?.metaData });
+    check('B86: nothing about the other account (id, username, email) or the ID number reaches the second customer\'s profile, history, notifications or the logs',
+      ![holder.userId, holder.email, 'idfirst', sharedId].some((leak) => shownToCopier.includes(leak)) && !copyLogs.includes(sharedId) && !copyLogs.includes(holder.userId) && /reviewing/i.test(copyProfile.reviewMessage ?? ''),
+      { leaked: [holder.userId, holder.email, 'idfirst', sharedId].filter((leak) => shownToCopier.includes(leak) || copyLogs.includes(leak)) });
+    const twinA = await signUpAndIn('idtwina_e2e', 'ng_ngn');
+    const twinB = await signUpAndIn('idtwinb_e2e', 'ng_ngn');
+    const twinId = '22233344466';
+    const twinRecords = new Map([[twinA.userId, kycRecord(twinA, { idNumber: twinId })], [twinB.userId, kycRecord(twinB, { idNumber: twinId })]]);
+    const twinRes = await withPatched(app.get(DojahService), 'getVerification', async (reference) => twinRecords.get(reference), () => Promise.all([kycWebhook(twinA), kycWebhook(twinB)]));
+    const twinStatuses = [(await kycProfile(twinA)).kycStatus, (await kycProfile(twinB)).kycStatus].sort();
+    check('B86: two accounts verifying the same BVN at the same moment: exactly one is approved, the other goes to review, no 500',
+      twinRes.every((r) => r.status === 200) && JSON.stringify(twinStatuses) === '["PENDING","VERIFIED"]' && (await prisma.userProfile.count({ where: { identityVerified: true, identityNumber: twinId } })) === 1,
+      { statuses: twinRes.map((r) => r.status), twinStatuses });
+    let indexRefused = false;
+    try {
+      await prisma.userProfile.update({ where: { userId: copier.userId }, data: { identityVerified: true, identityType: 'bvn', identityNumber: sharedId } });
+    } catch (error) {
+      indexRefused = error?.code === 'P2002';
+    }
+    const unverifiedDupe = await prisma.userProfile.update({ where: { userId: copier.userId }, data: { identityVerified: false, identityType: 'bvn', identityNumber: sharedId } }).then(() => true, () => false);
+    await prisma.userProfile.update({ where: { userId: copier.userId }, data: { identityType: null, identityNumber: null } });
+    check('B86: the partial unique index refuses a second VERIFIED row for one ID, and allows the same ID on an unverified row', indexRefused && unverifiedDupe, { indexRefused, unverifiedDupe });
 
     // Units: the lookup's two answer shapes, thresholds from the environment, the name rule.
     check('B72: the lookup accepts the unwrapped EasyOnboard record and the entity-wrapped one, and nothing else',
@@ -2145,6 +2231,13 @@ async function main() {
     const noKeyInWindow = await withdraw('1000');
     check('the 2-minute limit still holds for a new withdrawal (429)', noKeyInWindow.status === 429, noKeyInWindow);
 
+    // L1: Flutterwave later reports the first payout FAILED (refunded). A replay of its key must not say "initiated".
+    const firstRow = (await withdrawRows())[0];
+    flw.transfers.get(String(firstRow.providerTransactionId)).status = 'FAILED';
+    const failedHook = await flutterwaveWebhook({ event: 'transfer.completed', data: { id: Number(firstRow.providerTransactionId) } });
+    const failedReplay = await withdraw('2000', key);
+    check('L1: a replay of a fiat withdrawal that later failed answers 409 "did not go through", never "initiated"; nothing new is paid out', failedHook.status === 200 && (await prisma.fiatTransaction.findUnique({ where: { id: firstRow.id } })).status === 'FAILED' && failedReplay.status === 409 && /did not go through/.test(failedReplay.body?.message ?? '') && (await withdrawRows()).length === 1 && (await payoutsFor()) === 1, { failedHook: failedHook.status, failedReplay });
+
     await resetLimits();
     const parallelKey = `wd-${randomUUID()}`;
     const balanceBefore = await balanceOf(nina.userId);
@@ -2411,6 +2504,8 @@ async function main() {
     check('B61: 11 SMS codes to one phone number from 11 addresses: the 11th is 429', smsSpread.slice(0, 10).every((st) => st < 300) && smsSpread[10] === 429, smsSpread);
     const spacedPhone = await api('POST', '/profile/phone-number/otp', { token: sam.token, headers: ip(77), body: { phoneNumber: ` +${sam.phone.slice(0, 3)} ${sam.phone.slice(3)}` } });
     check('B61: the same number written with + and spaces counts against the same budget', spacedPhone.status === 429, spacedPhone.status);
+    const localPhone = await api('POST', '/profile/phone-number/otp', { token: sam.token, headers: ip(78), body: { phoneNumber: `0${sam.phone.slice(3)}` } });
+    check('L5: the same number in local form ("0803...") shares the budget of "+234803..." (keyed on the normalised number): 429', localPhone.status === 429, { local: `0${sam.phone.slice(3, 6)}...`, status: localPhone.status });
     await resetLimits();
 
     // B49: audit IPs come from req.ip (TRUST_PROXY hops), not the first X-Forwarded-For entry a client can write.
@@ -2471,18 +2566,12 @@ async function main() {
     await resetLimits();
     const NG = 'ng_ngn';
 
-    // m04: five FIRST deliveries of a new charge for an unknown email, held together until all have looked for a parked
-    // row, so they all reach the insert: one parks it, the other four collide on the unique key and answer as the first.
+    // m04: five FIRST deliveries of a new charge for an unknown email at once: one parks it, the other four answer as the first.
     const strangerId = stubCharge('Never.Seen@Example.TEST', 4_200);
-    const gate = barrier(5);
-    const realFindParked = prisma.unmatchedDeposit.findUnique;
-    const firsts = await withPatched(prisma.unmatchedDeposit, 'findUnique', async (...args) => {
-      const found = await realFindParked.apply(prisma.unmatchedDeposit, args);
-      await gate.wait();
-      return found;
-    }, () => Promise.all(Array.from({ length: 5 }, () => deliverCharge(strangerId))));
+    // Since M2 every delivery decides under the charge's lock, so they take turns; the first parks, the rest find its row.
+    const firsts = await Promise.all(Array.from({ length: 5 }, () => deliverCharge(strangerId)));
     const strangerParked = await prisma.unmatchedDeposit.findMany({ where: { provider: 'flutterWave', providerTransactionId: String(strangerId) } });
-    check('m04: 5 simultaneous first deliveries of an unknown-email charge: all 200, one unmatched_deposits row, no 500', gate.arrived >= 5 && firsts.every((r) => r.status === 200) && strangerParked.length === 1 && strangerParked[0].reason === 'UNKNOWN_CUSTOMER', { arrived: gate.arrived, statuses: firsts.map((r) => r.status), rows: strangerParked.length });
+    check('m04: 5 simultaneous first deliveries of an unknown-email charge: all 200, one unmatched_deposits row, no 500', firsts.every((r) => r.status === 200) && strangerParked.length === 1 && strangerParked[0].reason === 'UNKNOWN_CUSTOMER' && firsts.filter((r) => r.body?.alreadyProcessed === true).length === 4, { statuses: firsts.map((r) => r.status), rows: strangerParked.length, bodies: firsts.map((r) => r.body) });
 
     // M5/B73: a pending charge is answered 200 and recorded for the requery; Flutterwave's retry, once the charge is
     // successful, credits it once and closes the record.
@@ -2800,6 +2889,24 @@ async function main() {
       unsigned.status === 401 && wrongKey.status === 401 && tampered.status === 401 && noSecret.status === 503 && (await fresh(t1)).status === 'PENDING' && quidax.getCalls.length === callsBeforeSig,
       { unsigned: unsigned.status, wrongKey: wrongKey.status, tampered: tampered.status, noSecret: noSecret.status });
 
+    // Hex case: the signature is compared as the bytes it encodes. An event for no order of ours answers 200 once the
+    // signature is accepted (and 401 if not), so these deliveries change nothing.
+    const caseRaw = JSON.stringify({ event: 'buy_transaction.processing', data: { merchant_reference: `not-ours-${randomUUID()}` } });
+    const goodSig = hmacHex(SECRETS.quidaxWebhookSecret, caseRaw);
+    const mixed = goodSig.split('').map((c, i) => (i % 2 ? c.toUpperCase() : c)).join('');
+    const sendSig = (signature) => api('POST', '/webhooks/quidax', { rawBody: caseRaw, headers: { 'x-ramp-signature': signature } });
+    const sigAnswers = {
+      lower: (await sendSig(goodSig)).status,
+      upper: (await sendSig(goodSig.toUpperCase())).status,
+      mixed: (await sendSig(mixed)).status,
+      wrongUpper: (await sendSig(hmacHex('not-the-secret', caseRaw).toUpperCase())).status,
+      short: (await sendSig(goodSig.slice(0, 63))).status,
+      nonHex: (await sendSig(`${goodSig.slice(0, 63)}g`)).status,
+      padded: (await sendSig(`${goodSig}00`)).status,
+    };
+    check('Quidax signature: lower, upper and mixed-case hex of the right HMAC are accepted; a wrong key in upper case, 63 digits, a non-hex digit or extra digits are refused (401)',
+      sigAnswers.lower === 200 && sigAnswers.upper === 200 && sigAnswers.mixed === 200 && ['wrongUpper', 'short', 'nonHex', 'padded'].every((k) => sigAnswers[k] === 401), sigAnswers);
+
     // A lying body: it says completed, Quidax's record says processing. The record wins.
     const lying = await quidaxWebhook(event(t1, 'buy_transaction.successful'));
     const afterLie = await fresh(t1);
@@ -2824,7 +2931,9 @@ async function main() {
       late.status === 200 && t1Done.status === 'COMPLETED' && t1Done.completed && t1Done.completedAt instanceof Date && notified(evDone, 'crypto.buy.completed', t1) === 1 && notified(evDone, 'crypto.buy.processing', t1) === 0,
       { late: late.body, status: t1Done.status });
 
-    // Backwards and conflicting records never move a final buy. Refund events carry no public_id: deduped by refund_reference.
+    // Backwards and conflicting records never move a final buy. These refund events carry refund_reference and
+    // merchant_reference (no public_id): the buy is found by merchant_reference. refund_reference alone names no order of
+    // ours (L2, checked below); it is only the key of the receipt that stops a replay of the same event.
     order(t1, 'pending');
     const back = await quidaxWebhook({ event: 'buy_transaction.refund.details_requested', data: { refund_reference: `rf-${randomUUID()}`, merchant_reference: t1.sequenceId, amount: '16000', currency: 'ngn' } });
     const t1Back = await fresh(t1);
@@ -2833,6 +2942,18 @@ async function main() {
     const conflict = await quidaxWebhook({ event: 'buy_transaction.refund.completed', data: { refund_reference: `rf-${randomUUID()}`, merchant_reference: t1.sequenceId } });
     const t1Conflict = await fresh(t1);
     check('B70: Quidax reporting another final status (failed after completed) is flagged for a person, never applied', conflict.status === 200 && t1Conflict.status === 'COMPLETED' && t1Conflict.needsReview && t1Conflict.reviewReason === 'conflicting-final-status', { status: t1Conflict.status, reason: t1Conflict.reviewReason });
+
+    // L2 (the reviewer's PROBE 2): a signed refund event that names the order only by refund_reference.
+    const t1BeforeOrphan = await fresh(t1);
+    const getCallsBefore = quidax.getCalls.length;
+    const orphanLogs = capturedLogs.length;
+    const orphanRef = `rf-${randomUUID()}`;
+    const orphan = await quidaxWebhook({ event: 'buy_transaction.refund.completed', data: { refund_reference: orphanRef } });
+    const orphanLines = capturedLogs.slice(orphanLogs).filter((line) => line.includes(orphanRef));
+    check('L2: a refund event naming the order only by refund_reference is acknowledged (200), looks nothing up, changes nothing, and is logged at warn (provider reference only)',
+      orphan.status === 200 && orphan.body.message === 'Event ignored: no matching order' && quidax.getCalls.length === getCallsBefore && (await fresh(t1)).status === t1BeforeOrphan.status
+        && orphanLines.length === 1 && orphanLines[0].startsWith('WARN') && !/@|phone|email/i.test(orphanLines[0]),
+      { orphan: orphan.body, lines: orphanLines });
 
     // Limits before and after a transition: an open buy counts, an expired one stops counting.
     const ng = await prisma.fiatCurrencyConfig.findFirstOrThrow({ where: { id: 'ng_ngn' } });
@@ -2995,6 +3116,55 @@ async function main() {
     check('sendMoney refuses a deleted recipient (404), and the recheck under lock catches one the first read missed (404), nothing moved', refusedSend.status === 404 && raceSend.status === 404 && (await balanceOf(gone.userId)).isZero() && (await balanceOf(pc.userId)).equals(12_000) && (await prisma.fiatTransaction.count({ where: { userId: pc.userId, type: 'SEND' } })) === 0, { refusedSend: refusedSend.body, raceSend: raceSend.body });
   });
 
+  await section('M2: one charge is never both credited and parked, whatever happens to the account between two deliveries', async () => {
+    // Delivery B has found no deposit and no parked row for the charge. Right before B looks the customer up by email,
+    // delivery A runs (given up to 1.5 s) and then the account changes. Without a per-charge lock, A credits and B parks
+    // the same money (the reviewer's PROBE 1: credited 1, parked ACCOUNT_CLOSED). The pause sits in the pg driver, so it
+    // holds wherever the lookup runs (a transaction client or not).
+    const pg = require('pg');
+    const raceCharge = async (label, changeAccount) => {
+      const u = await signUpAndIn(label, 'ng_ngn');
+      const id = stubCharge(u.email, 7_000);
+      let armed = true;
+      let deliveryA;
+      const realQuery = pg.Client.prototype.query;
+      pg.Client.prototype.query = function query(config, ...rest) {
+        const text = typeof config === 'string' ? config : config?.text;
+        const values = (typeof config === 'object' && config?.values) || rest[0];
+        if (armed && /"users"/.test(text ?? '') && /"email"/.test(text ?? '') && Array.isArray(values) && values.includes(u.email)) {
+          armed = false;
+          const client = this;
+          return (async () => {
+            deliveryA = deliverCharge(id);
+            await Promise.race([deliveryA, sleep(1_500)]);
+            await changeAccount(u);
+            return realQuery.call(client, config, ...rest);
+          })();
+        }
+        return realQuery.call(this, config, ...rest);
+      };
+      let second;
+      try {
+        second = await deliverCharge(id);
+      } finally {
+        pg.Client.prototype.query = realQuery;
+      }
+      const first = await deliveryA;
+      const credited = await prisma.fiatTransaction.count({ where: { reference: `FLW-MOCK-${id}` } });
+      const parked = await prisma.unmatchedDeposit.findMany({ where: { providerTransactionId: String(id) } });
+      const balance = await balanceOf(u.userId);
+      return { paused: !armed, statuses: [first?.status, second.status], credited, parked: parked.map((p) => p.reason), balance };
+    };
+    const closed = await raceCharge('m2closed_e2e', (u) => prisma.user.update({ where: { id: u.userId }, data: { deletedAt: new Date() } }));
+    check('M2 (PROBE 1): a charge credited by one delivery is never also parked ACCOUNT_CLOSED by a concurrent one',
+      closed.paused && closed.statuses.every((s) => s === 200) && !(closed.credited === 1 && closed.parked.length === 1) && closed.credited + closed.parked.length === 1 && (closed.credited === 1 ? closed.balance.equals(7_000) : closed.balance.isZero()),
+      { ...closed, balance: String(closed.balance) });
+    const renamed = await raceCharge('m2email_e2e', (u) => prisma.user.update({ where: { id: u.userId }, data: { email: `moved-${u.email}` } }));
+    check('M2: a charge credited by one delivery is never also parked UNKNOWN_CUSTOMER by a concurrent one (email changed in between)',
+      renamed.paused && renamed.statuses.every((s) => s === 200) && !(renamed.credited === 1 && renamed.parked.length === 1) && renamed.credited + renamed.parked.length === 1 && (renamed.credited === 1 ? renamed.balance.equals(7_000) : renamed.balance.isZero()),
+      { ...renamed, balance: String(renamed.balance) });
+  });
+
   await section('Crypto: wallets once (B74), chain filter, assets (B24, B31), withdrawal replays (B66, B69), no-balance looks (B79), balance refresh races', async () => {
     await resetLimits();
     const HOUR = 60 * 60_000;
@@ -3022,23 +3192,24 @@ async function main() {
       duplicateRefused = error?.code === 'P2002';
     }
     check('B74: the database refuses a second wallet for the same customer and chain (unique user_id, chain)', duplicateRefused);
-    // OpenXSwitch takes a chain's name ("Tron") or slug and documents neither as case-insensitive: it gets the chain as
-    // the client named it; only our row is lower-case.
+    // B83/L3: OpenXSwitch is asked with the chain's slug from its own list, whatever the client sent ("Tron").
     const wn = await signUpAndIn('wn_e2e', 'ng_ngn');
     const namedBefore = oxs.walletCreates.length;
     const named = await api('GET', '/crypto/wallets?chain=Tron', { token: wn.token });
     const namedCall = oxs.walletCreates.slice(namedBefore);
     const namedRow = await prisma.cryptoWallet.findFirst({ where: { userId: wn.userId } });
-    check('B74: OpenXSwitch is asked for the chain exactly as the client named it ("Tron"); our row stores "tron"', named.status === 201 && namedCall.length === 1 && namedCall[0].blockchain === 'Tron' && namedRow?.chain === 'tron', { status: named.status, sent: namedCall.map((c) => c.blockchain), stored: namedRow?.chain });
+    check('B83: OpenXSwitch is asked for the chain\'s slug ("tron") when the client names it "Tron"; our row stores "tron"', named.status === 201 && namedCall.length === 1 && namedCall[0].blockchain === 'tron' && namedRow?.chain === 'tron', { status: named.status, sent: namedCall.map((c) => c.blockchain), stored: namedRow?.chain });
 
     // Chain filter on tokens-with-chains: honoured by the server, validated against the chains OpenXSwitch lists.
-    const listCallsBefore = oxs.tokenListCalls;
+    app.get(OpenXSwitchChains).cache = null; // a cold cache, so this block's own fetches are counted
+    const listCallsBefore = oxs.tokenListCalls.length;
     const all = await api('GET', '/crypto/tokens-with-chains', { token: wz.token });
     const tron = await api('GET', '/crypto/tokens-with-chains?chain=Tron', { token: wz.token });
     const unknown = await api('GET', '/crypto/tokens-with-chains?chain=solana', { token: wz.token });
     const malformed = await api('GET', `/crypto/tokens-with-chains?chain=${encodeURIComponent("tron'; --")}`, { token: wz.token });
-    check('chain filter: no chain lists every token; chain=Tron lists only tokens on Tron, each with only that chain', all.status === 200 && all.body.data.length === 2 && tron.status === 200 && tron.body.data.length === 1 && tron.body.data[0].symbol === 'USDT' && tron.body.data[0].blockchains.length === 1 && tron.body.data[0].blockchains[0].slug === 'tron', { all: all.body?.data?.length, tron: tron.body?.data });
-    check('chain filter: an unknown chain (400) and a malformed one (422, the app-wide validation status) are refused; the list is fetched once and cached', unknown.status === 400 && malformed.status === 422 && oxs.tokenListCalls - listCallsBefore === 1, { unknown: unknown.status, malformed: malformed.status, calls: oxs.tokenListCalls - listCallsBefore });
+    const listCalls = oxs.tokenListCalls.slice(listCallsBefore);
+    check('chain filter: no chain lists every token; chain=Tron lists only tokens on Tron, each with only that chain', all.status === 200 && all.body.data.length === 3 && tron.status === 200 && tron.body.data.length === 1 && tron.body.data[0].symbol === 'USDT' && tron.body.data[0].blockchains.length === 1 && tron.body.data[0].blockchains[0].slug === 'tron', { all: all.body?.data?.length, tron: tron.body?.data });
+    check('chain filter: an unknown chain (400) and a malformed one (422, the app-wide validation status) are refused; the list is fetched once (both pages) and cached', unknown.status === 400 && malformed.status === 422 && JSON.stringify(listCalls) === '[1,2]', { unknown: unknown.status, malformed: malformed.status, calls: listCalls });
 
     // B24/B31: exact USD values, plain decimals; filters by query string.
     const wzTron = wzWallets[0];
@@ -3176,6 +3347,139 @@ async function main() {
       return { answer: answer.status, job: Boolean(job), asset: asset && String(asset.balance) };
     });
     check('r_replay_no_reask: a deposit recorded while the refresh enqueue failed (200, no job); the redelivery queues crypto-balance:<id> and the balance refreshes (25)', lost.status === 200 && noJob && replay.answer === 200 && replay.job && replay.asset === '25', { lost: lost.status, noJob, replay });
+    oxs.ledger.length = 0;
+  });
+
+  await section('Chains: one canonical identity (B83, L3, L4), every page of the list (B85), deposits matched by wallet id and chain (B81), failed replays (L1)', async () => {
+    await resetLimits();
+    const { walletIdempotencyKey } = dist('modules/crypto/crypto.service');
+    const chains = app.get(OpenXSwitchChains);
+    const wallets = (user, chain) => api('GET', `/crypto/wallets?chain=${encodeURIComponent(chain)}`, { token: user.token });
+
+    // B83/L3: every spelling of one chain is one wallet, one key, one body.
+    const cw = await signUpAndIn('cw_e2e', 'ng_ngn');
+    const createsBefore = oxs.walletCreates.length;
+    const tronAnswers = [];
+    for (const spelling of ['Tron', 'TRON', 'tron', ' tron ']) tronAnswers.push(await wallets(cw, spelling));
+    const bscAnswers = [await wallets(cw, 'BNB Smart Chain'), await wallets(cw, 'bsc')];
+    const cwRows = await prisma.cryptoWallet.findMany({ where: { userId: cw.userId }, orderBy: { chain: 'asc' } });
+    const cwCalls = oxs.walletCreates.slice(createsBefore);
+    check('B83: "Tron", "TRON", "tron" and " tron " are one wallet, and "BNB Smart Chain" and "bsc" one more: two rows stored by slug, two OpenXSwitch calls',
+      [...tronAnswers, ...bscAnswers].every((r) => r.status === 201) && cwRows.map((r) => r.chain).join(',') === 'bsc,tron' && cwCalls.length === 2 && new Set(tronAnswers.map((r) => r.body.data.id)).size === 1 && bscAnswers[0].body.data.id === bscAnswers[1].body.data.id,
+      { statuses: [...tronAnswers, ...bscAnswers].map((r) => r.status), rows: cwRows.map((r) => r.chain), calls: cwCalls });
+    check('B83: each chain gets one body (its slug) and one key, derived from the slug',
+      cwCalls.map((c) => c.blockchain).sort().join(',') === 'bsc,tron' && cwCalls.every((c) => c.idempotencyKey === walletIdempotencyKey(cw.userId, c.blockchain)) && walletIdempotencyKey(cw.userId, 'tron') !== walletIdempotencyKey(cw.userId, 'bsc'),
+      cwCalls);
+    const rowKeys = Object.keys(JSON.parse(JSON.stringify(cwRows.find((r) => r.chain === 'tron')))).sort().join(',');
+    check('B83: the wallet response keeps its shape (the stored wallet row, chain = the slug)', Object.keys(tronAnswers[0].body.data).sort().join(',') === rowKeys && tronAnswers[0].body.data.chain === 'tron', { got: Object.keys(tronAnswers[0].body.data), rowKeys });
+    const unknownBefore = oxs.walletCreates.length;
+    const unknownChain = await wallets(cw, 'Solana');
+    check('B83: a chain OpenXSwitch does not list is a 400, and nothing is created', unknownChain.status === 400 && oxs.walletCreates.length === unknownBefore, unknownChain);
+
+    // L4: real chain names carry punctuation; validation is membership in the list, with a length cap and a safe class.
+    const punctuated = await wallets(cw, 'BNB Chain (BEP20)/BSC');
+    const punctRow = await prisma.cryptoWallet.findFirst({ where: { userId: cw.userId, chain: 'bsc-bep20' } });
+    const unsafe = await Promise.all(['tron%', 'tron\\x', 'a'.repeat(65), '"tron"', ' '].map((c) => wallets(cw, c)));
+    check('L4: a listed chain whose name has "(" and "/" (and is only on page 2 of the list) is accepted and stored by its slug', punctuated.status === 201 && punctRow?.chain === 'bsc-bep20' && oxs.walletCreates.at(-1)?.blockchain === 'bsc-bep20', { punctuated: punctuated.status, stored: punctRow?.chain });
+    check('L4: "%", a backslash, quotes, a blank or more than 64 characters are refused at validation (422)', unsafe.every((r) => r.status === 422), unsafe.map((r) => r.status));
+
+    // B85: the list is read to its last page, with a bound; a broken pager never yields a partial list.
+    const tokensAnswer = () => api('GET', '/crypto/tokens-with-chains', { token: cw.token });
+    chains.cache = null;
+    let callsBefore = oxs.tokenListCalls.length;
+    oxs.tokenPageMode = 'ignore-page';
+    const ignored = await tokensAnswer();
+    const ignoredCalls = oxs.tokenListCalls.slice(callsBefore);
+    callsBefore = oxs.tokenListCalls.length;
+    oxs.tokenPageMode = 'endless';
+    const endless = await tokensAnswer();
+    const endlessCalls = oxs.tokenListCalls.slice(callsBefore);
+    oxs.tokenPageMode = 'normal';
+    const whole = await tokensAnswer();
+    check('B85: a pager that ignores pageNo (page 1 again) or claims 999 pages gives no partial list: 503 with nothing cached, and at most 50 requests',
+      ignored.status === 503 && JSON.stringify(ignoredCalls) === '[1,2]' && endless.status === 503 && endlessCalls.length === 50 && endlessCalls.at(-1) === 50,
+      { ignored: ignored.status, ignoredCalls, endless: endless.status, endlessCalls: endlessCalls.length });
+    chains.cache.loadedAt = 0; // expired
+    oxs.tokenPageMode = 'endless';
+    const stale = await tokensAnswer();
+    oxs.tokenPageMode = 'normal';
+    check('B85: every page is read (3 tokens over 2 pages); when a refresh fails, the last good list is served', whole.status === 200 && whole.body.data.length === 3 && stale.status === 200 && stale.body.data.length === 3, { whole: whole.body?.data?.length, stale: stale.status });
+
+    // B81: OpenXSwitch events find the wallet by its wallet id alone, then the chain must agree under the canonical identity.
+    const tronWallet = cwRows.find((r) => r.chain === 'tron');
+    const bscWallet = cwRows.find((r) => r.chain === 'bsc');
+    const lg = await signUpAndIn('lg_e2e', 'ng_ngn');
+    // A row stored the old way, by display name (rows written before B83, had there been any).
+    const legacy = await prisma.cryptoWallet.create({ data: { userId: lg.userId, refId: 'ref-lg', walletId: 'oxs-wallet-lg', chain: 'bnb smart chain', protocol: 'EVM', address: '0xLgAddress' } });
+    const deposit81 = (wallet, blockchain, balance = '10') => {
+      const tx = {
+        id: `oxs-b81-${randomUUID()}`, refId: 'ref', idempotencyKey: null, walletId: wallet.walletId, txType: 'incoming', status: 'success',
+        tokenSymbol: 'USDT', tokenName: 'Tether', isNative: false, decimals: 6, blockchain,
+        amount: { formatted: balance, raw: '1' }, totalAmount: null, totalFee: null, txHash: `0x${randomUUID().replace(/-/g, '')}`,
+        confirmation: '12', confirmed: true, confirmedAt: '2026-07-01T10:00:00.000Z',
+      };
+      oxs.ledger.push(tx);
+      oxs.balances.push({ walletId: wallet.walletId, token: { symbol: 'USDT', blockchain, decimals: 6 }, amount: { formatted: balance, raw: '1' }, environment: 'test', createdAt: '2026-07-01T10:00:00.000Z', updatedAt: '2026-07-01T10:00:00.000Z' });
+      return tx;
+    };
+    const hook81 = (tx) => openxswitchWebhook({ requestId: '', method: 'wallets:deposit.success', params: { id: tx.id } });
+    const rowFor = (tx) => prisma.cryptoTransaction.findUnique({ where: { providerTransactionId: tx.id } });
+
+    const byName = deposit81(bscWallet, 'BNB Smart Chain', '11');
+    const byNameRes = await hook81(byName);
+    const byNameRow = await rowFor(byName);
+    const bySlug = deposit81(legacy, 'bsc', '12');
+    const bySlugRes = await hook81(bySlug);
+    const bySlugRow = await rowFor(bySlug);
+    check('B81: a deposit whose chain is the display name ("BNB Smart Chain") lands on the wallet stored by slug ("bsc"), and a slug on a wallet stored by name: recorded, not ignored',
+      byNameRes.status === 200 && byNameRow?.cryptoWalletId === bscWallet.id && !byNameRow.needsReview && bySlugRes.status === 200 && bySlugRow?.cryptoWalletId === legacy.id && !bySlugRow.needsReview,
+      { byNameRes: byNameRes.body, byNameRow: byNameRow && byNameRow.cryptoWalletId, bySlugRes: bySlugRes.body, bySlugRow: bySlugRow && bySlugRow.cryptoWalletId });
+    const upper = deposit81(tronWallet, 'TRON', '13');
+    const upperRes = await hook81(upper);
+    const upperRow = await rowFor(upper);
+    const upperAsset = await prisma.cryptoWalletAsset.findFirst({ where: { cryptoWalletId: tronWallet.id } });
+    check('B81: a case difference ("TRON" on a "tron" wallet) is the same chain: recorded, balance saved', upperRes.status === 200 && upperRow?.cryptoWalletId === tronWallet.id && !upperRow.needsReview && upperAsset?.balance.equals(13), { upperRes: upperRes.body, asset: upperAsset && String(upperAsset.balance) });
+
+    const notesBefore = notifyEvents.length;
+    const wrong = deposit81(tronWallet, 'bitcoin', '99');
+    const wrongRes = await hook81(wrong);
+    const wrongAgain = await hook81(wrong);
+    const wrongRows = await prisma.cryptoTransaction.findMany({ where: { providerTransactionId: wrong.id } });
+    const tronAssetAfter = await prisma.cryptoWalletAsset.findMany({ where: { cryptoWalletId: tronWallet.id } });
+    check('B81: a true mismatch (a "bitcoin" transaction on a Tron wallet id) is recorded once and flagged (chain-mismatch), never ignored, never applied: no balance change, no notification',
+      wrongRes.status === 200 && wrongRes.body.message === 'Event flagged for review' && wrongAgain.status === 200 && wrongRows.length === 1 && wrongRows[0].needsReview && wrongRows[0].reviewReason === 'chain-mismatch' && wrongRows[0].cryptoWalletId === tronWallet.id && wrongRows[0].blockchain === 'bitcoin'
+        && tronAssetAfter.length === 1 && tronAssetAfter[0].balance.equals(13) && !notifyEvents.slice(notesBefore).some((e) => e.userId === cw.userId)
+        && capturedLogs.some((line) => line.includes(wrong.id) && line.includes('chain-mismatch')),
+      { wrongRes: wrongRes.body, rows: wrongRows.map((r) => ({ needsReview: r.needsReview, reason: r.reviewReason, chain: r.blockchain })), assets: tronAssetAfter.map((a) => String(a.balance)) });
+
+    // B81 on the reconciler's path (it shares applyWalletEvent): a final answer on another chain is sent to a person.
+    const reconciler = app.get(WithdrawalReconcilerService, { strict: false });
+    await prisma.cryptoTransaction.updateMany({ where: { type: 'WITHDRAW', status: 'pending', needsReview: false }, data: { needsReview: true, reviewReason: 'e2e-parked' } });
+    oxs.withdrawMode = 'timeout';
+    const stuckRes = await api('POST', '/crypto/withdraw', { token: cw.token, body: { idempotencyKey: randomUUID(), token: 'USDT', chain: 'Tron', address: 'TDestination81', amount: '3', pin: PIN } });
+    oxs.withdrawMode = 'accept';
+    const stuckRow = await prisma.cryptoTransaction.findFirst({ where: { userId: cw.userId, type: 'WITHDRAW' }, orderBy: { createdAt: 'desc' } });
+    await prisma.cryptoTransaction.update({ where: { id: stuckRow.id }, data: { createdAt: new Date(Date.now() - 2 * 60 * 60_000), nextReconcileAt: new Date(Date.now() - 60_000) } });
+    oxs.ledger.push({ id: `oxs-b81-out-${randomUUID()}`, refId: stuckRow.reference, idempotencyKey: stuckRow.id, walletId: tronWallet.walletId, txType: 'outgoing', status: 'success', tokenSymbol: 'USDT', tokenName: 'Tether', isNative: false, decimals: 6, blockchain: 'bitcoin', amount: { formatted: '3', raw: '3000000' }, totalAmount: null, totalFee: null, txHash: '0xb81', confirmation: '1', confirmed: true, confirmedAt: '2026-07-01T11:00:00.000Z' });
+    await reconciler.runOnce();
+    const stuckAfter = await prisma.cryptoTransaction.findUnique({ where: { id: stuckRow.id } });
+    check('B81: the reconciler never settles a withdrawal OpenXSwitch reports on another chain: flagged (chain-mismatch), hold kept',
+      stuckRes.status === 201 && stuckAfter.status === 'pending' && stuckAfter.needsReview && stuckAfter.reviewReason === 'chain-mismatch',
+      { stuckRes: stuckRes.status, status: stuckAfter.status, reason: stuckAfter.reviewReason });
+
+    // L1: a crypto withdrawal that OpenXSwitch later reports failed: its replay says so (409), never "accepted".
+    await resetLimits();
+    const l1Key = randomUUID();
+    const l1Body = { idempotencyKey: l1Key, token: 'USDT', chain: 'tron', address: 'TDestinationL1', amount: '2', pin: PIN };
+    const l1First = await api('POST', '/crypto/withdraw', { token: cw.token, body: l1Body });
+    const l1Row = await prisma.cryptoTransaction.findFirst({ where: { userId: cw.userId, idempotencyKey: l1Key } });
+    oxs.ledger.push({ id: l1Row.providerTransactionId, refId: l1Row.reference, idempotencyKey: l1Row.id, walletId: tronWallet.walletId, txType: 'outgoing', status: 'failed', tokenSymbol: 'USDT', tokenName: 'Tether', isNative: false, decimals: 6, blockchain: 'tron', amount: { formatted: '2', raw: '2000000' }, totalAmount: null, totalFee: null, txHash: null, confirmation: '0', confirmed: false, confirmedAt: null });
+    const l1Failed = await openxswitchWebhook({ requestId: '', method: 'wallets:withdraw.failed', params: { id: l1Row.providerTransactionId } });
+    const sendsBefore = oxs.withdrawCalls.length;
+    const l1Replay = await api('POST', '/crypto/withdraw', { token: cw.token, body: l1Body });
+    check('L1: a replay of a crypto withdrawal that later failed answers 409 "did not go through", never "accepted"; nothing is sent again',
+      l1First.status === 201 && l1Failed.status === 200 && (await prisma.cryptoTransaction.findUnique({ where: { id: l1Row.id } })).status === 'failed' && l1Replay.status === 409 && /did not go through/.test(l1Replay.body?.message ?? '') && oxs.withdrawCalls.length === sendsBefore,
+      { first: l1First.status, failed: l1Failed.body, replay: l1Replay });
     oxs.ledger.length = 0;
   });
 

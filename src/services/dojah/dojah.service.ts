@@ -105,7 +105,7 @@ export class DojahService {
     }
 
     const record = await this.getVerification(userReferenceId);
-    const assessment = assessVerification(
+    const assessed = assessVerification(
       record,
       {
         firstName: user.firstName,
@@ -124,7 +124,7 @@ export class DojahService {
       recordText(record, 'verification_url') ?? payload.verificationUrl;
     const providerMessage = recordText(record, 'message');
     const identityTier =
-      assessment.outcome === 'approved' && profile.fiatCurrencyConfigId
+      assessed.outcome === 'approved' && profile.fiatCurrencyConfigId
         ? await this.prisma.kycTierRule.findFirst({
             where: {
               fiatCurrencyConfigId: profile.fiatCurrencyConfigId,
@@ -135,74 +135,100 @@ export class DojahService {
         : null;
     const now = new Date();
 
-    const result = await this.prisma.$transaction(async (tx) => {
-      const locked = await tx.$queryRaw<{ identity_verified: boolean }[]>`
+    const { result, assessment } = await this.prisma.$transaction(
+      async (tx) => {
+        const locked = await tx.$queryRaw<{ identity_verified: boolean }[]>`
         SELECT identity_verified FROM user_profiles WHERE user_id = ${user.id}::uuid FOR UPDATE`;
-      // B29 again, under the lock: a success that landed while we were asking Dojah wins.
-      if (locked[0]?.identity_verified !== false) {
-        return { status: 'ignored', message: 'Customer is already verified' };
-      }
+        // B29 again, under the lock: a success that landed while we were asking Dojah wins.
+        if (locked[0]?.identity_verified !== false) {
+          return {
+            assessment: assessed,
+            result: {
+              status: 'ignored',
+              message: 'Customer is already verified',
+            },
+          };
+        }
+        // B86: one ID, one verified account (AML). Checked under the identity's own lock, so two accounts verifying the
+        // same ID at once take turns; the partial unique index on verified identities is the backstop.
+        const assessment = await this.withIdentityUniqueness(
+          tx,
+          user.id,
+          assessed,
+        );
 
-      const historyStatus = historyStatusOf(assessment);
-      const latest = await tx.kycHistory.findFirst({
-        where: { userId: user.id, provider: 'DOJAH' },
-        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-        select: { status: true, providerReferenceId: true, metaData: true },
-      });
-      const latestOutcome = (latest?.metaData as { outcome?: unknown } | null)
-        ?.outcome;
-      if (
-        latest &&
-        latest.status === historyStatus &&
-        latest.providerReferenceId === providerReferenceId &&
-        latestOutcome === assessment.outcome
-      ) {
-        // Dojah retries: a replay of the result already recorded adds no row and no notification.
-        return { status: 'success', message: 'Verification already recorded' };
-      }
+        const historyStatus = historyStatusOf(assessment);
+        const latest = await tx.kycHistory.findFirst({
+          where: { userId: user.id, provider: 'DOJAH' },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          select: { status: true, providerReferenceId: true, metaData: true },
+        });
+        const latestOutcome = (latest?.metaData as { outcome?: unknown } | null)
+          ?.outcome;
+        if (
+          latest &&
+          latest.status === historyStatus &&
+          latest.providerReferenceId === providerReferenceId &&
+          latestOutcome === assessment.outcome
+        ) {
+          // Dojah retries: a replay of the result already recorded adds no row and no notification.
+          return {
+            assessment,
+            result: {
+              status: 'success',
+              message: 'Verification already recorded',
+            },
+          };
+        }
 
-      const message = this.customerMessage(assessment, providerMessage);
-      await tx.userProfile.update({
-        where: { userId: user.id },
-        data: this.profileUpdate(
-          assessment,
-          message,
-          verificationUrl,
-          selfieUrlOf(record),
-          identityTier?.id ?? null,
-          now,
-        ),
-      });
+        const message = this.customerMessage(assessment, providerMessage);
+        await tx.userProfile.update({
+          where: { userId: user.id },
+          data: this.profileUpdate(
+            assessment,
+            message,
+            verificationUrl,
+            selfieUrlOf(record),
+            identityTier?.id ?? null,
+            now,
+          ),
+        });
 
-      await tx.kycHistory.create({
-        data: {
-          userId: user.id,
-          status: historyStatus,
-          level: assessment.outcome === 'approved' ? 2 : profile.kycLevel,
-          provider: 'DOJAH',
-          verificationType:
-            assessment.outcome === 'approved' ? assessment.identity.type : null,
-          verificationStatus: recordText(record, 'verification_status'),
-          providerReferenceId,
-          message,
-          // Identifiers and reason codes only: the Dojah record holds ID numbers, photos and addresses.
-          metaData: {
-            referenceId: userReferenceId,
-            outcome: assessment.outcome,
-            verificationStatus: assessment.status || null,
-            ...(assessment.outcome === 'review'
-              ? { reviewReasons: assessment.reasons }
-              : {}),
+        await tx.kycHistory.create({
+          data: {
+            userId: user.id,
+            status: historyStatus,
+            level: assessment.outcome === 'approved' ? 2 : profile.kycLevel,
+            provider: 'DOJAH',
+            verificationType:
+              assessment.outcome === 'approved'
+                ? assessment.identity.type
+                : null,
+            verificationStatus: recordText(record, 'verification_status'),
+            providerReferenceId,
+            message,
+            // Identifiers and reason codes only: the Dojah record holds ID numbers, photos and addresses.
+            metaData: {
+              referenceId: userReferenceId,
+              outcome: assessment.outcome,
+              verificationStatus: assessment.status || null,
+              ...(assessment.outcome === 'review'
+                ? { reviewReasons: assessment.reasons }
+                : {}),
+            },
           },
-        },
-      });
+        });
 
-      await this.recordOutcome(tx, user.id, assessment, message, now);
-      return {
-        status: 'success',
-        message: 'Dojah webhook processed successfully',
-      };
-    });
+        await this.recordOutcome(tx, user.id, assessment, message, now);
+        return {
+          assessment,
+          result: {
+            status: 'success',
+            message: 'Dojah webhook processed successfully',
+          },
+        };
+      },
+    );
 
     this.logger.log(
       `Processed Dojah verification for user ${user.id}: ${assessment.outcome}` +
@@ -211,6 +237,41 @@ export class DojahService {
           : ''),
     );
     return result;
+  }
+
+  /**
+   * B86: an approval for an ID that another account already verified becomes a review with `identity_in_use`. The other
+   * account is never named, logged or hinted at; the customer sees the usual review message.
+   *
+   * Lock order: the customer's `user_profiles` row (FOR UPDATE, taken by the caller) -> `kyc-identity:<type>:<number>`.
+   * Nothing else takes a `kyc-identity:` lock, and different customers lock different profile rows, so this cannot
+   * deadlock. The key is hashed by Postgres (hashtextextended) and never logged; the ID number is compared exactly as it
+   * is stored (identity_type lower case, identity_number trimmed). O(1): one indexed lookup.
+   */
+  private async withIdentityUniqueness(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    assessment: VerificationAssessment,
+  ): Promise<VerificationAssessment> {
+    if (assessment.outcome !== 'approved') return assessment;
+    const { type, number } = assessment.identity;
+    const key = `kyc-identity:${type}:${number}`;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
+    const holder = await tx.userProfile.findFirst({
+      where: {
+        identityVerified: true,
+        identityType: type,
+        identityNumber: number,
+        userId: { not: userId },
+      },
+      select: { id: true },
+    });
+    if (!holder) return assessment;
+    return {
+      outcome: 'review',
+      status: assessment.status,
+      reasons: ['identity_in_use'],
+    };
   }
 
   private customerMessage(

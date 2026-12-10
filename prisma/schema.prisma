@@ -209,6 +209,9 @@ model UserProfile {
   idVerificationIsProcessing Boolean   @default(false) @map("id_verification_is_processing")
   identityVerified           Boolean   @default(false) @map("identity_verified")
   identityVerifiedAt         DateTime? @map("identity_verified_at") @db.Timestamptz
+  // B86 (AML): one ID, one verified account. A partial unique index on (identity_type, identity_number) WHERE
+  // identity_verified is written by hand at the end of the init migration (Prisma cannot express a partial index without
+  // a preview feature, and ignores one it did not create). The Dojah webhook also checks it under a lock.
   identityType               String?   @map("identity_type")
   identityNumber             String?   @map("identity_number")
   ninVerified                Boolean   @default(false) @map("nin_verified")

@@ -14,6 +14,10 @@ export const OPENXSWITCH_BASE_URL = 'https://api.openxswitch.com';
 export type OpenXSwitchConfig = { API_KEY: string; ACCOUNT_ID: string };
 export type OpenXSwitchConfigResolver = () => Promise<OpenXSwitchConfig>;
 
+/** B85: tokens-with-chains is paged. 100 per page and at most 50 pages: 5,000 tokens, far above today's list. */
+const TOKEN_LIST_PAGE_LIMIT = 100;
+const TOKEN_LIST_MAX_PAGES = 50;
+
 const WITHDRAWALS_UNAVAILABLE =
   'Crypto withdrawals are unavailable right now. Please try again later.';
 
@@ -123,25 +127,48 @@ export class OpenXSwitchLib {
   }
 
   /**
-   * Tokens and chains OpenXSwitch supports (GET /v2/chains/tokens-with-chains). The body's `data` is passed through to the
-   * app unread, so it stays `unknown` here: nothing on our side may act on it without parsing it first.
-   */
-  /**
-   * Every token OpenXSwitch supports, with the chains it is on. The body is { success, data: Token[], totalPage, ... };
-   * the list is returned unfiltered (CryptoService filters and caches it) and unparsed beyond being an array.
-   * Pagination is not followed: OpenXSwitch returns the whole list on the first page today (see the report).
+   * Every token OpenXSwitch supports, with the chains it is on (GET /v2/chains/tokens-with-chains), across every page
+   * (B85). The body is { success, data: Token[], totalPage, pageNo, pageLimit }; pages are requested with `pageNo` and
+   * `pageLimit` (OpenXSwitch's pagination guide; its default page is 10 items). The list is returned unfiltered and
+   * unparsed beyond being an array: OpenXSwitchChains caches it and builds the chain identity from it.
+   *
+   * Bounded: at most TOKEN_LIST_MAX_PAGES requests. A list longer than that, a page that is not an array, or a page
+   * number that comes back different from the one asked for (pagination ignored, so pages would repeat) throws: an
+   * incomplete list would wrongly refuse real chains, so the caller serves its last good copy instead. O(pages).
    */
   async getSupportTokensWithBlockchain(): Promise<unknown[]> {
     const config = await this.resolveConfig();
-    const res = await this.http.get<{ data?: unknown }>(
-      '/v2/chains/tokens-with-chains',
-      this.auth(config),
-    );
-    const tokens: unknown = res?.data;
-    if (!isUnknownArray(tokens)) {
-      throw new Error('OpenXSwitch returned no token list');
+    const tokens: unknown[] = [];
+    for (let pageNo = 1; ; pageNo++) {
+      const body = await this.http.get<{
+        data?: unknown;
+        totalPage?: unknown;
+        pageNo?: unknown;
+      }>('/v2/chains/tokens-with-chains', {
+        ...this.auth(config),
+        params: { pageNo, pageLimit: TOKEN_LIST_PAGE_LIMIT },
+      });
+      const page: unknown = body?.data;
+      if (!isUnknownArray(page)) {
+        throw new Error(`OpenXSwitch returned no token list on page ${pageNo}`);
+      }
+      if (body.pageNo !== undefined && Number(body.pageNo) !== pageNo) {
+        throw new Error(
+          `OpenXSwitch answered another page when asked for page ${pageNo}`,
+        );
+      }
+      tokens.push(...page);
+
+      const totalPage = Number(body.totalPage);
+      const lastPage =
+        Number.isSafeInteger(totalPage) && totalPage >= 1 ? totalPage : 1;
+      if (pageNo >= lastPage || page.length === 0) return tokens;
+      if (pageNo >= TOKEN_LIST_MAX_PAGES) {
+        throw new Error(
+          `OpenXSwitch token list has ${lastPage} pages, more than the ${TOKEN_LIST_MAX_PAGES} read`,
+        );
+      }
     }
-    return tokens;
   }
 
   /**

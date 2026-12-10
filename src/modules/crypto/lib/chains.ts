@@ -1,14 +1,16 @@
 /**
- * Chain names as we store and compare them (B74). OpenXSwitch and the app write a chain in any case ("TRON", "tron"), so
- * every stored CryptoWallet.chain is the trimmed lower-case form: the unique (user_id, chain) index then also stops two
- * wallets that differ only in case.
+ * Chain names as we store and compare them (B74, B83). A wallet's CryptoWallet.chain is the trimmed lower-case form of
+ * the chain's OpenXSwitch slug (OpenXSwitchChains resolves a name or slug to it), so the unique (user_id, chain) index
+ * stops a second wallet for one chain however the app spells it.
  */
 
 /**
- * A chain name as clients send it (the `name` or `slug` of an OpenXSwitch blockchain): letters, digits, space, ".", "_"
- * and "-". Checked in the DTOs before any lookup; it keeps control characters and LIKE wildcards out.
+ * L4: a chain as clients send it, an OpenXSwitch chain's `name` or `slug` ("BNB Smart Chain (BEP20)", "tron"). What
+ * validates it is membership in OpenXSwitch's list (OpenXSwitchChains.resolve, a 400 otherwise); this pattern only caps
+ * the length and keeps a safe character class: ASCII letters, digits, space and the punctuation real chain names use
+ * (. _ - ( ) / + : ,), with at least one letter or digit. No control characters, quotes, `%`, `\` or `;`.
  */
-export const CHAIN_SLUG = /^[A-Za-z0-9 ._-]{1,64}$/;
+export const CHAIN_NAME = /^(?=.*[A-Za-z0-9])[A-Za-z0-9 ._()/+:,-]{1,64}$/;
 
 /** The stored form of a chain name. Pure, O(length). */
 export function canonicalChain(chain: string): string {

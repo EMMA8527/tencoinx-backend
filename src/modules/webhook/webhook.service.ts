@@ -12,6 +12,7 @@ import { DojahService } from '../../services/dojah/dojah.service';
 import { FlutterWaveService } from '../../services/flutterwave/flutterwave.service';
 import { NotificationService } from '../../services/notification/notification.service';
 import { QuidaxService } from '../../services/quidax/quidax.service';
+import { OpenXSwitchChains } from '../../services/openxswitch/openxswitch-chains';
 import { redactForLog } from '../../utils/text.util';
 import { handleOpenXSwitchWebhook } from '../crypto/lib/openxswitch-webhook';
 import { syncQuidaxBuy } from '../crypto/lib/quidax-buy';
@@ -53,6 +54,7 @@ export class WebhookService {
     @Inject('OpenXSwitchLib') private readonly openXSwitch: OpenXSwitchLib,
     private readonly balanceRefresh: CryptoBalanceRefreshProducer,
     private readonly quidax: QuidaxService,
+    private readonly chains: OpenXSwitchChains,
   ) {}
 
   /** The body only says which record to fetch. Amount, currency, status, reference and owner come from the API. */
@@ -258,6 +260,7 @@ export class WebhookService {
         notifications: this.notifications,
         openXSwitch: this.openXSwitch,
         balanceRefresh: this.balanceRefresh,
+        chains: this.chains,
       },
       event,
     );
@@ -298,6 +301,16 @@ export class WebhookService {
       select: { id: true },
     });
     if (seen) return { message: 'Webhook already processed' };
+
+    // L2: a refund event that names the order only by refund_reference names no buy of ours (we never learn refund
+    // references). Nothing to re-fetch: logged at warn with provider references only, acknowledged, no receipt. The buy
+    // requery (B70) settles the order from Quidax's own record.
+    if (!event.merchantReference && !event.publicId) {
+      this.logger.warn(
+        `[Quidax Webhook] ${event.event} names no order (refund_reference=${event.refundReference ?? 'none'} only): acknowledged, the requery settles the buy`,
+      );
+      return { message: 'Event ignored: no matching order' };
+    }
 
     // The body may name any order; it only decides which of OUR buys to re-fetch. Ours by merchant reference first.
     const or: Prisma.CryptoTradeTransactionWhereInput[] = [];

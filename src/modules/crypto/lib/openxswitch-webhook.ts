@@ -35,8 +35,10 @@ import {
 import {
   isKnownApiTransaction,
   walletEventFromApi,
+  type KnownApiTransaction,
 } from './openxswitch-verified';
 import type { OpenXSwitchLib } from './openxswitchlib';
+import { walletForChain, type ChainDirectory } from './wallet-chain';
 
 export type WebhookDeps = {
   prisma: PrismaService;
@@ -55,7 +57,12 @@ export type OpenXSwitchWebhookDeps = WebhookDeps & {
     'getTransaction' | 'getWalletTokenBalances'
   >;
   balanceRefresh: DepositBalanceRefresher;
+  /** B81: the canonical chain identity, to match the event's chain to the wallet's. */
+  chains: ChainDirectory;
 };
+
+/** At most this many of our wallets can share one OpenXSwitch wallet id (one per EVM chain); more is a data problem. */
+const MAX_WALLETS_PER_PROVIDER_WALLET = 50;
 
 type Json = Record<string, unknown>;
 
@@ -110,10 +117,15 @@ function retryLater(reason: string): never {
  * so, the signed body is used for one thing only, the transaction id. Amount, status, token, wallet and balance are
  * fetched from OpenXSwitch's API (GET /v2/transactions, then /v2/wallets/balances for a success), as AGENTS.md §4 requires.
  *
+ * B81: the wallet is found by OpenXSwitch's wallet id alone, then the transaction's chain must be the wallet's chain
+ * under the canonical identity (wallet-chain.ts): a display name and a slug for one chain agree. Rows sharing one
+ * wallet id (one EVM address on several chains) are told apart the same way. A real mismatch is never ignored: it is
+ * logged and flagged for review (chain-mismatch), and nothing about it is applied automatically.
+ *
  * Answers: 200 once the event is recorded, already recorded, not ours, or flagged for a person; 502 whenever the re-fetch
- * is unclear (timeout, 5xx, 404, an unreadable or different transaction, a balance lookup that failed, or a successful
- * withdrawal with no balance line yet), so OpenXSwitch retries; 400 only for a body without an id, or an event that
- * names another customer's withdrawal.
+ * is unclear (timeout, 5xx, 404, an unreadable or different transaction, a balance lookup that failed, a successful
+ * withdrawal with no balance line yet, or a chain list we needed and could not get), so OpenXSwitch retries; 400 only
+ * for a body without an id, or an event that names another customer's withdrawal.
  *
  * A successful deposit with no balance line yet (M4) is recorded and answered 200: retrying could lose it after 12 hours.
  * Its balance is left as it was and refreshed by a queued job, or by the token's next event.
@@ -155,17 +167,32 @@ export async function handleOpenXSwitchWebhook(
   if (!tx.walletId || !tx.blockchain)
     retryLater('no wallet on the transaction');
 
-  const wallet = await prisma.cryptoWallet.findFirst({
-    where: { walletId: tx.walletId, chain: equalsIgnoreCase(tx.blockchain) },
+  const candidates = await prisma.cryptoWallet.findMany({
+    where: { walletId: tx.walletId },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    take: MAX_WALLETS_PER_PROVIDER_WALLET,
   });
 
   // Normal for wallets that are not a customer's, such as our settlement wallet.
-  if (!wallet) {
+  if (candidates.length === 0) {
     logger.warn(
-      `[OpenXSwitch Webhook] transaction ${tx.id} ignored: no customer wallet ${tx.walletId} on ${tx.blockchain}`,
+      `[OpenXSwitch Webhook] transaction ${tx.id} ignored: no customer wallet ${tx.walletId}`,
     );
     return { message: 'Event ignored' };
   }
+
+  const eventChain = tx.blockchain;
+  const wallet = await walletForChain(
+    deps.chains,
+    candidates,
+    eventChain,
+  ).catch((error: unknown) => {
+    logger.warn(
+      `[OpenXSwitch Webhook] chain list unavailable for ${tx.id}: ${redactForLog(error)}`,
+    );
+    return retryLater('chain list unavailable');
+  });
+  if (!wallet) return flagChainMismatch(deps, candidates, tx, eventChain);
 
   if (!isKnownApiTransaction(tx)) {
     return flagUnknownStatus(deps, wallet, tx);
@@ -215,6 +242,100 @@ function ourRowId(idempotencyKey: string | null): string | null {
     ? idempotencyKey
     : null;
 }
+
+/**
+ * B81: OpenXSwitch's transaction names one of our customers' wallet ids but a chain none of those wallets is on (or more
+ * than one could be). Nothing is applied automatically, and nothing is dropped:
+ * - our own withdrawal (found by OpenXSwitch's id or the key we sent) is flagged; its hold stays until a person decides;
+ * - a deposit is recorded once on the first wallet with that id, flagged, with OpenXSwitch's chain as sent, and no
+ *   balance change and no notification;
+ * - anything else (a status we cannot read, a withdrawal we did not start) is logged at error level.
+ * Answered 200: a retry would find the same mismatch. Logs carry provider ids and chain names only.
+ */
+async function flagChainMismatch(
+  deps: OpenXSwitchWebhookDeps,
+  candidates: CryptoWallet[],
+  tx: ApiTransaction,
+  eventChain: string,
+) {
+  const { prisma, logger } = deps;
+  const walletChains = candidates.map((wallet) => wallet.chain).join(',');
+  const rowId = tx.outgoing ? ourRowId(tx.idempotencyKey) : null;
+  const ids: Prisma.CryptoTransactionWhereInput[] = [
+    { providerTransactionId: tx.id },
+    ...(rowId ? [{ id: rowId }] : []),
+  ];
+  const recorded = await prisma.cryptoTransaction.findFirst({
+    where: {
+      OR: ids,
+      cryptoWalletId: { in: candidates.map((wallet) => wallet.id) },
+    },
+    select: { id: true },
+  });
+
+  let flaggedId: string | null = recorded?.id ?? null;
+  if (!recorded && !tx.outgoing && isKnownApiTransaction(tx)) {
+    flaggedId = await recordFlaggedDeposit(deps, candidates[0], tx, eventChain);
+  }
+  if (flaggedId) {
+    await flagCryptoForReview(prisma, flaggedId, 'chain-mismatch');
+  }
+  logger.error(
+    `[OpenXSwitch Webhook] transaction ${tx.id} is on chain ${eventChain}, wallet ${tx.walletId} is on ${walletChains}: ` +
+      (flaggedId
+        ? `crypto transaction=${flaggedId} flagged for review (chain-mismatch)`
+        : 'nothing of ours to flag; needs a person'),
+  );
+  return { message: 'Event flagged for review' };
+}
+
+/**
+ * A deposit whose chain does not match its wallet, recorded once (under the wallet lock, and the unique provider id) so a
+ * person can see it. Its balance is not touched: which balance line it belongs to is exactly what is in doubt.
+ */
+async function recordFlaggedDeposit(
+  { prisma }: OpenXSwitchWebhookDeps,
+  wallet: CryptoWallet,
+  tx: KnownApiTransaction,
+  eventChain: string,
+): Promise<string> {
+  const event = await walletEventFromApi(NO_BALANCE_LOOKUP, tx, {
+    walletId: wallet.walletId,
+    blockchain: eventChain,
+    ownReference: tx.id,
+  });
+  if (!event) throw new Error(`No event for deposit ${tx.id}`);
+  try {
+    return await prisma.$transaction(async (db) => {
+      await lockCryptoWallet(db, wallet.id);
+      const existing = await db.cryptoTransaction.findUnique({
+        where: { providerTransactionId: tx.id },
+        select: { id: true },
+      });
+      if (existing) return existing.id;
+      const created = await createTransaction(db, wallet, event);
+      return created.id;
+    });
+  } catch (error) {
+    // The same deposit delivered twice at once: the other delivery recorded it.
+    if (
+      error instanceof Prisma.PrismaClientKnownRequestError &&
+      error.code === 'P2002'
+    ) {
+      const existing = await prisma.cryptoTransaction.findUnique({
+        where: { providerTransactionId: tx.id },
+        select: { id: true },
+      });
+      if (existing) return existing.id;
+    }
+    throw error;
+  }
+}
+
+/** A balance source with no lines: a flagged deposit is recorded without a balance (walletEventFromApi, M4). */
+const NO_BALANCE_LOOKUP: Pick<OpenXSwitchLib, 'getWalletTokenBalances'> = {
+  getWalletTokenBalances: () => Promise.resolve([]),
+};
 
 /**
  * B41: a status we cannot interpret is never acted on. Our open withdrawal is flagged for a person (once) and leaves the

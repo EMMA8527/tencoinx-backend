@@ -58,7 +58,14 @@ import type Redis from 'ioredis';
 import { REDIS_CLIENT } from 'src/redis/redis.constants';
 import { acquireLease } from 'src/redis/redis-lock';
 import { canonicalChain } from './lib/chains';
-import { withdrawalReplayGone } from 'src/common/errors/withdrawal-replay-gone';
+import {
+  withdrawalReplayFailed,
+  withdrawalReplayGone,
+} from 'src/common/errors/withdrawal-replay-gone';
+import {
+  OpenXSwitchChains,
+  type ChainIdentity,
+} from 'src/services/openxswitch/openxswitch-chains';
 import { decimalString, parseDecimal } from 'src/utils/decimal.util';
 import { containsIgnoreCase, equalsIgnoreCase } from 'src/utils/query.util';
 import { bestEffort } from 'src/utils/best-effort.util';
@@ -98,9 +105,6 @@ function usdString(value: Prisma.Decimal): string {
 /** Stablecoins priced at 1 USD when the price feed has no entry for them. */
 const USD_PEGGED: ReadonlySet<string> = new Set(['USDT', 'USDC', 'USD']);
 
-/** How long the supported token list from OpenXSwitch is reused (it changes when OpenXSwitch adds a chain). */
-const SUPPORTED_TOKENS_TTL_MS = 5 * 60 * 1000;
-
 /** B74: how long one request may hold the right to create a customer's wallet on a chain, and how long others wait. */
 const WALLET_CREATE_LEASE_MS = 45_000;
 const WALLET_CREATE_WAIT_MS = 40_000;
@@ -108,8 +112,9 @@ const WALLET_CREATE_POLL_MS = 150;
 
 /**
  * The idempotency key sent to OpenXSwitch for a customer's wallet on a chain (B74): the same for every request, so a
- * retry or a race on another instance gets the wallet OpenXSwitch already made, never a second one. UUID-shaped
- * (version nibble 5, RFC 4122 variant) from SHA-256, since OpenXSwitch's examples use UUIDs. Pure.
+ * retry or a race on another instance gets the wallet OpenXSwitch already made, never a second one. `chain` is the
+ * chain's OpenXSwitch slug (B83/L3), so "Tron", "TRON" and "tron" give one key. UUID-shaped (version nibble 5, RFC 4122
+ * variant) from SHA-256, since OpenXSwitch's examples use UUIDs. Pure.
  */
 export function walletIdempotencyKey(userId: string, chain: string): string {
   const hex = createHash('sha256')
@@ -143,10 +148,19 @@ export class CryptoService {
     private readonly exchangeRateService: ExchangeRateService,
     private readonly notifications: NotificationService,
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
+    private readonly chains: OpenXSwitchChains,
   ) {}
 
-  private supportedTokens: { tokens: unknown[]; loadedAt: number } | null =
-    null;
+  /**
+   * B83/L3: the canonical chain for whatever the app sent (a chain's name or slug, any case), from OpenXSwitch's list.
+   * A chain OpenXSwitch does not list is a 400, before anything is created or sent.
+   */
+  private async requireChain(requested: string): Promise<ChainIdentity> {
+    const chain = await this.chains.resolve(requested);
+    if (!chain)
+      throw new BadRequestException(`Unsupported chain: ${requested}`);
+    return chain;
+  }
 
   async getAssets(req: AuthRequest, query: GetAssetsDto) {
     return {
@@ -243,9 +257,13 @@ export class CryptoService {
    *    mid-call, Redis flushed) gets the wallet OpenXSwitch already made.
    * 3. The unique (user_id, chain) index is the last word: a losing insert reads the winner's row.
    * Redis being down refuses (503) rather than skipping step 1; steps 2 and 3 would still hold.
+   *
+   * B83/L3: whatever the app sends ("Tron", "TRON", "tron", or a chain's display name) is resolved to OpenXSwitch's slug
+   * first. The row, the lease, the idempotency key and the create body all use the slug, so one chain is one wallet.
    */
   async ensureWallet(user: User, rawChain: string): Promise<CryptoWallet> {
-    const chain = canonicalChain(rawChain);
+    const identity = await this.requireChain(rawChain);
+    const chain = canonicalChain(identity.slug);
     const find = () =>
       this.prisma.cryptoWallet.findUnique({
         where: { userId_chain: { userId: user.id, chain } },
@@ -274,8 +292,7 @@ export class CryptoService {
     }
     try {
       return (
-        (await find()) ??
-        (await this.createWallet(user, chain, rawChain.trim()))
+        (await find()) ?? (await this.createWallet(user, chain, identity.slug))
       );
     } finally {
       await lease.release().catch((error: unknown) => {
@@ -288,20 +305,20 @@ export class CryptoService {
 
   /**
    * Creates the wallet at OpenXSwitch and stores it. Call through ensureWallet only. OpenXSwitch takes a chain's `name`
-   * ("Ethereum") or `slug` ("ethereum-sepolia") and documents neither as case-insensitive, so it gets the chain exactly as
-   * the client named it (`requested`); only our own row and key use the lower-case form (`chain`).
+   * or `slug`; it gets the slug exactly as its own list spells it (`slug`), and our row and key use its lower-case form
+   * (`chain`).
    */
   private async createWallet(
     user: User,
     chain: string,
-    requested: string,
+    slug: string,
   ): Promise<CryptoWallet> {
     const userId = user.id;
     const refId = user.walletRefId;
 
     const created = await this.openXSwitchLib.createWallet({
       refId,
-      blockchain: requested,
+      blockchain: slug,
       idempotencyKey: walletIdempotencyKey(userId, chain),
     });
 
@@ -391,7 +408,6 @@ export class CryptoService {
     const user = req.user;
 
     const tokenSymbol = payload.token.toUpperCase();
-    const blockchain = payload.chain.toUpperCase();
     const { address } = payload;
 
     const amount = parsePlainCryptoAmount(payload.amount);
@@ -408,10 +424,11 @@ export class CryptoService {
     // B69: let through without the 2-minute slot as a replay, but the first withdrawal was released in between.
     if (req.withdrawalReplayOnly) throw withdrawalReplayGone();
 
-    const wallet = await this.prisma.cryptoWallet.findFirst({
+    // B83: the wallet is stored under the chain's slug; the app may name the chain either way.
+    const chain = await this.requireChain(payload.chain);
+    const wallet = await this.prisma.cryptoWallet.findUnique({
       where: {
-        userId: user.id,
-        chain: equalsIgnoreCase(blockchain),
+        userId_chain: { userId: user.id, chain: canonicalChain(chain.slug) },
       },
     });
 
@@ -455,7 +472,7 @@ export class CryptoService {
         address,
         amount: decimalString(amount),
         tokenSymbol,
-        blockchain: payload.chain,
+        blockchain: chain.slug,
       });
 
       await bestEffort(
@@ -522,7 +539,9 @@ export class CryptoService {
   /**
    * True when a withdrawal with this key is already recorded and matches this request (B66), so the caller answers as
    * the first request did. The same key for a different withdrawal is a 409. A refused withdrawal released its key, so
-   * it is not found here and the retry is a new withdrawal. O(1): one unique lookup.
+   * it is not found here and the retry is a new withdrawal. L1: a withdrawal that failed later (OpenXSwitch or the
+   * reconciler said failed) keeps its key, and its replay is a 409 saying it did not go through, never "accepted"; fiat
+   * answers the same way. O(1): one unique lookup.
    */
   private async replayCryptoWithdrawal(
     userId: string,
@@ -538,6 +557,7 @@ export class CryptoService {
       },
       select: {
         type: true,
+        status: true,
         amount: true,
         tokenSymbol: true,
         blockchain: true,
@@ -556,6 +576,8 @@ export class CryptoService {
         'This request key was already used for a different transaction',
       );
     }
+    if (prior.status === CRYPTO_TX_STATUS.FAILED)
+      throw withdrawalReplayFailed();
     return true;
   }
 
@@ -734,10 +756,13 @@ export class CryptoService {
     if (!amount?.greaterThan(0))
       throw new BadRequestException('Amount must be greater than zero');
 
-    const wallet = await this.prisma.cryptoWallet.findFirst({
+    const chain = await this.requireChain(payload.chain);
+    const wallet = await this.prisma.cryptoWallet.findUnique({
       where: {
-        userId: req.user.id,
-        chain: equalsIgnoreCase(payload.chain),
+        userId_chain: {
+          userId: req.user.id,
+          chain: canonicalChain(chain.slug),
+        },
       },
     });
     if (!wallet) throw new BadRequestException('Wallet not found');
@@ -749,7 +774,7 @@ export class CryptoService {
         amount: payload.amount,
         address: payload.address,
         tokenSymbol,
-        blockchain: payload.chain,
+        blockchain: chain.slug,
       });
     } catch (error: unknown) {
       throw new BadRequestException(
@@ -786,21 +811,19 @@ export class CryptoService {
   }
 
   /**
-   * The tokens OpenXSwitch supports and their chains. With `chain`, only tokens on that chain, each listing that chain
-   * only; the chain must be one OpenXSwitch lists (by slug or name, any case), else 400. The list is cached for
-   * SUPPORTED_TOKENS_TTL_MS and a stale copy is served when OpenXSwitch is down. O(tokens x chains) per call.
+   * The tokens OpenXSwitch supports and their chains (every page, B85). With `chain`, only tokens on that chain, each
+   * listing that chain only; the chain must be one OpenXSwitch lists (by slug or name, any case), else 400. The list is
+   * cached by OpenXSwitchChains, which serves a stale copy when OpenXSwitch is down. O(tokens x chains) per call.
    */
   async getSupportedTokens(query: GetTokensDto) {
-    const tokens = await this.supportedTokenList();
+    const tokens = await this.chains.supportedTokens();
     if (!query.chain) return { data: tokens };
 
-    const wanted = canonicalChain(query.chain);
-    const onChain = (chain: unknown) => {
-      if (!isPlainObject(chain)) return false;
-      return [chain.slug, chain.name].some(
-        (name) => typeof name === 'string' && canonicalChain(name) === wanted,
-      );
-    };
+    const wanted = canonicalChain((await this.requireChain(query.chain)).slug);
+    const onChain = (chain: unknown) =>
+      isPlainObject(chain) &&
+      typeof chain.slug === 'string' &&
+      canonicalChain(chain.slug) === wanted;
     const data: Record<string, unknown>[] = [];
     for (const token of tokens) {
       if (!isPlainObject(token) || !Array.isArray(token.blockchains)) continue;
@@ -811,28 +834,6 @@ export class CryptoService {
       throw new BadRequestException(`Unsupported chain: ${query.chain}`);
     }
     return { data };
-  }
-
-  private async supportedTokenList(): Promise<unknown[]> {
-    const cached = this.supportedTokens;
-    if (cached && Date.now() - cached.loadedAt < SUPPORTED_TOKENS_TTL_MS) {
-      return cached.tokens;
-    }
-    try {
-      const tokens = await this.openXSwitchLib.getSupportTokensWithBlockchain();
-      this.supportedTokens = { tokens, loadedAt: Date.now() };
-      return tokens;
-    } catch (error) {
-      if (cached) {
-        this.logger.warn(
-          `Supported tokens served from a stale copy: ${redactForLog(error)}`,
-        );
-        return cached.tokens;
-      }
-      throw new ServiceUnavailableException(
-        'Supported tokens are unavailable right now. Please try again shortly.',
-      );
-    }
   }
 
   /**

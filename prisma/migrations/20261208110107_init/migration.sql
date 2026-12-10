@@ -1284,3 +1284,7 @@ ALTER TABLE "fiat_balance_histories" ADD CONSTRAINT "fiat_balance_histories_afte
 
 -- Written by hand (L4): every fiat row satisfies amount + fee = total_amount (schema.prisma, FiatTransaction).
 ALTER TABLE "fiat_transactions" ADD CONSTRAINT "fiat_transactions_amounts_add_up_check" CHECK ("amount" + "fee" = "total_amount");
+
+-- Written by hand (B86, AML): one ID number verifies one account. Partial, so unverified attempts and rows without an ID
+-- are unconstrained. Prisma ignores partial indexes it did not create, so this causes no drift (schema.prisma, UserProfile).
+CREATE UNIQUE INDEX "user_profiles_verified_identity_key" ON "user_profiles" ("identity_type", "identity_number") WHERE "identity_verified";

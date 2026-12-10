@@ -5,7 +5,8 @@
  * so approval needs every one of them, read from the record we fetched back from Dojah (never the webhook body):
  *  - Dojah's own outcome: `status === true` and `verification_status` "Completed";
  *  - the selfie step passed, with a selfie-to-ID match confidence at or above the threshold (and no explicit "no match");
- *  - liveness passed, with its score at or above the threshold wherever Dojah sends one;
+ *  - a positive liveness signal (M1): `liveness_check === true`, or a liveness score at or above the threshold; every
+ *    score Dojah sends must clear it, and any explicit `false` is a failure. No signal at all is `liveness_missing`;
  *  - an ID type and number;
  *  - the name on the government record (or the ID document) compatible with the customer's profile name.
  * Anything missing, unreadable or below a threshold is `review`, never `approved`. Field names Dojah has not documented
@@ -17,7 +18,7 @@
 export type VerificationThresholds = {
   /** Minimum selfie-to-ID match confidence, 0-100. */
   selfieMatch: number;
-  /** Minimum liveness score, 0-100, applied only when Dojah sends one. */
+  /** Minimum liveness score, 0-100. A score at or above it is a positive liveness signal; every score sent must clear it. */
   liveness: number;
 };
 
@@ -39,6 +40,8 @@ export type ReviewReason =
   | 'selfie_match_below_threshold'
   | 'liveness_failed'
   | 'liveness_unreadable'
+  /** M1: no positive liveness signal (no `liveness_check: true` and no score): never approved, never failed outright. */
+  | 'liveness_missing'
   | 'liveness_below_threshold'
   | 'id_type_missing'
   | 'id_number_missing'
@@ -46,7 +49,9 @@ export type ReviewReason =
   | 'government_check_failed'
   | 'record_name_missing'
   | 'profile_name_too_short'
-  | 'name_mismatch';
+  | 'name_mismatch'
+  /** B86: another account already verified this ID type and number. Never names or hints at the other account. */
+  | 'identity_in_use';
 
 export type VerifiedIdentity = {
   /** Lower case, e.g. "bvn", "nin". */
@@ -269,19 +274,25 @@ function assessSelfieMatch(
   return lowest;
 }
 
-/** Liveness: the selfie step (Dojah's liveness capture) passed, and any liveness score clears the threshold. */
+/**
+ * Liveness (M1). Approval needs a positive signal: Dojah's `liveness_check === true`, or a liveness score at or above the
+ * threshold. Anything weaker is a review reason, never an approval and never an outright failure:
+ * - an explicit `false` (`liveness_check` or `liveness`): `liveness_failed`;
+ * - a score that is not a number: `liveness_unreadable`; any score below the threshold: `liveness_below_threshold`;
+ * - no signal at all (fields missing, null, or a non-boolean flag such as "true"): `liveness_missing`.
+ * `liveness === true` is not taken as a pass: Dojah documents `liveness_check`, and an undocumented field may only make a
+ * check fail. Returns the lowest score, or null when there is none.
+ */
 function assessLiveness(
   record: JsonRecord,
   threshold: number,
   reasons: ReviewReason[],
 ): number | null {
   const selfieData = at(record, 'data', 'selfie', 'data');
-  if (
-    at(selfieData, 'liveness_check') === false ||
-    at(selfieData, 'liveness') === false
-  ) {
-    reasons.push('liveness_failed');
-  }
+  const check = at(selfieData, 'liveness_check');
+  const failed = check === false || at(selfieData, 'liveness') === false;
+  if (failed) reasons.push('liveness_failed');
+
   const scores = [
     readScore(at(selfieData, 'liveness_score')),
     readScore(at(selfieData, 'liveness_probability')),
@@ -293,10 +304,13 @@ function assessLiveness(
   const values = scores.flatMap((score) =>
     score.kind === 'value' ? [score.value] : [],
   );
-  if (values.length === 0) return null;
-  const lowest = Math.min(...values);
-  if (lowest < threshold) reasons.push('liveness_below_threshold');
-  return lowest;
+  if (values.length > 0) {
+    const lowest = Math.min(...values);
+    if (lowest < threshold) reasons.push('liveness_below_threshold');
+    return lowest;
+  }
+  if (!failed && check !== true) reasons.push('liveness_missing');
+  return null;
 }
 
 /**

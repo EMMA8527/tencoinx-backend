@@ -48,7 +48,10 @@ import {
 } from 'src/services/flutterwave/flutterwave.types';
 import { formatUserName } from '../../utils/user-name.util';
 import { ProviderRejectedException } from '../../common/errors/provider-rejected.exception';
-import { withdrawalReplayGone } from '../../common/errors/withdrawal-replay-gone';
+import {
+  withdrawalReplayFailed,
+  withdrawalReplayGone,
+} from '../../common/errors/withdrawal-replay-gone';
 import { bestEffort } from '../../utils/best-effort.util';
 import {
   fiatPercentage,
@@ -334,7 +337,8 @@ export class PayService {
 
   /**
    * B32: the withdrawal this key already made, answered as the first request was. Null when the key is new. The same
-   * key for another amount or payout account is a client bug, refused rather than guessed at.
+   * key for another amount or payout account is a client bug, refused rather than guessed at. L1: a withdrawal that
+   * failed or was cancelled after it was recorded answers 409 (did not go through), never "initiated", as crypto does.
    */
   private async replayWithdrawal(userId: string, dto: InitiateWithdrawDto) {
     const prior = await this.findByIdempotencyKey(userId, dto.idempotencyKey);
@@ -348,6 +352,12 @@ export class PayService {
       throw new ConflictException(
         'This request key was already used for a different transaction',
       );
+    }
+    if (
+      prior.status === TransactionStatus.FAILED ||
+      prior.status === TransactionStatus.CANCELLED
+    ) {
+      throw withdrawalReplayFailed();
     }
     return WITHDRAWAL_INITIATED;
   }

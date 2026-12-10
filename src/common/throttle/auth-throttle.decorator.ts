@@ -3,6 +3,7 @@ import { Throttle, type ThrottlerGetTrackerFunction } from '@nestjs/throttler';
 import { createHash } from 'crypto';
 import { normalizeIp } from '@nestjs/throttler/dist/ip';
 import { throttleConfig } from '../../config/env.config';
+import { normalizePhoneNumber } from '../../utils/phone.util';
 
 /** Marks a route for the per-identity ('identity') throttler. */
 export const IDENTITY_THROTTLE_METADATA = 'tencoinx:identity-throttle';
@@ -89,8 +90,9 @@ function destinationIdentity(
       req.body && typeof req.body === 'object'
         ? (req.body as Record<string, unknown>)[field]
         : undefined;
-    const digits = typeof value === 'string' ? value.replace(/\D/g, '') : '';
-    if (digits) return `phone:${sha256(digits)}`;
+    // L5: keyed on the normalised number, so "+234 803...", "234803..." and "0803..." share one budget.
+    const phone = typeof value === 'string' ? normalizePhoneNumber(value) : '';
+    if (phone) return `phone:${sha256(phone)}`;
   }
   return requestIdentity(req, source);
 }

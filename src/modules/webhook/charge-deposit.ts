@@ -56,35 +56,137 @@ export type ChargeCreditResult =
  * Credits a charge Flutterwave verified as successful, once (B5, B28, B37). The one path for the webhook and the charge
  * requery (B73), so a charge is credited the same way whoever settles it first.
  *
- * Claim-once: the deposit row's reference (flw_ref) is unique, so two callers at the same moment write one row and the
- * other finds it. A charge we cannot credit is parked once per Flutterwave transaction, and a parked charge is never
- * re-evaluated: a person decides. Every fact comes from `verified`, the API's answer. O(1) queries.
+ * M2: one charge is decided once. Every delivery (and the requery) runs the whole decision in ONE transaction that first
+ * takes the charge's lock (lockCharge), then re-reads the deposit and the parked row, then the customer, then parks or
+ * credits. A second delivery waits for the first to commit and finds what it wrote, so one charge can never be both
+ * credited and parked, however the account changes in between (deleted, email changed).
+ *
+ * A charge we cannot credit is parked once per Flutterwave transaction, and a parked charge is never re-evaluated: a
+ * person decides. Every fact comes from `verified`, the API's answer. O(1) queries.
  */
 export async function creditVerifiedCharge(
   { prisma, notifications, logger }: ChargeDepositDeps,
   verified: FlutterWaveVerifiedTransaction,
   metaData: Prisma.InputJsonObject | null,
 ): Promise<ChargeCreditResult> {
-  const { flw_ref: reference, currency } = verified;
+  let result: ChargeDecision;
+  try {
+    result = await prisma.$transaction((tx) =>
+      decideCharge(tx, verified, metaData),
+    );
+  } catch (error) {
+    // Defensive: the lock is per Flutterwave id while the deposit row is unique on flw_ref. Should Flutterwave ever
+    // report one flw_ref under two ids, the unique index stops the second credit; answer with the first.
+    if (
+      error instanceof Prisma.PrismaClientKnownRequestError &&
+      error.code === 'P2002'
+    ) {
+      const duplicate = await findDeposit(prisma, verified.flw_ref);
+      if (duplicate) return duplicate;
+    }
+    throw error;
+  }
 
-  const existing = await findDeposit(prisma, reference);
+  // After the commit only: a rolled-back decision is never logged or announced.
+  switch (result.outcome) {
+    case 'parked':
+      if (!result.alreadyProcessed) {
+        logger.error(
+          `[FlutterWave] charge ${verified.id} held for review: reason=${result.reason} unmatchedDeposit=${result.unmatchedDepositId}`,
+        );
+      }
+      return result;
+    case 'credited': {
+      const { transactionId, reference } = result;
+      await bestEffort(logger, `Deposit notification for ${reference}`, () =>
+        notifications.notify({
+          kind: 'deposit.credited',
+          userId: result.userId,
+          fiatTransactionId: transactionId,
+        }),
+      );
+      return {
+        outcome: 'credited',
+        message: 'Deposit credited',
+        reference,
+        transactionId,
+      };
+    }
+    case 'already-credited':
+      return result;
+    default: {
+      const unreachable: never = result;
+      throw new Error(
+        `Unhandled charge outcome ${JSON.stringify(unreachable)}`,
+      );
+    }
+  }
+}
+
+/**
+ * Serializes every decision about one Flutterwave charge until the transaction ends (M2).
+ *
+ * Lock order, so no cycle is possible: `flw-charge:<id>` (here, always first) -> the customer's `users` row FOR SHARE ->
+ * `fiat-wallet:<user>:<currency>` (lockFiatWallets, through postFiatEntries). Nothing else takes a `flw-charge:` lock, so
+ * a holder of any other lock never waits for one. sendMoney takes `fiat-wallet:` then `users` FOR SHARE, the reverse of
+ * this path's last two, which cannot deadlock: share locks do not conflict with each other, and no transaction that
+ * locks a `users` row exclusively (account delete, profile writes, sign-in's FOR UPDATE, KYC) ever takes a `fiat-wallet:`
+ * lock. The crypto wallet row lock (lockCryptoWallet) is never taken on this path.
+ */
+async function lockCharge(
+  tx: Prisma.TransactionClient,
+  chargeId: number,
+): Promise<void> {
+  const key = `flw-charge:${chargeId}`;
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
+}
+
+/** What one locked decision did; `credited` carries the owner for the notification sent after the commit. */
+type ChargeDecision =
+  | Exclude<ChargeCreditResult, { outcome: 'credited' }>
+  | {
+      outcome: 'credited';
+      reference: string;
+      transactionId: string;
+      userId: string;
+    };
+
+/** The whole decision for one charge, under its lock. Call only from creditVerifiedCharge's transaction. */
+async function decideCharge(
+  tx: Prisma.TransactionClient,
+  verified: FlutterWaveVerifiedTransaction,
+  metaData: Prisma.InputJsonObject | null,
+): Promise<ChargeDecision> {
+  const { flw_ref: reference, currency } = verified;
+  await lockCharge(tx, verified.id);
+
+  // Read under the lock: whatever an earlier delivery decided is committed and visible now (READ COMMITTED).
+  const existing = await findDeposit(tx, reference);
   if (existing) return existing;
-  const parked = await findParkedDeposit(prisma, verified.id);
+  const parked = await findParkedDeposit(tx, verified.id);
   if (parked) return parked;
 
-  const user = verified.customerEmail
-    ? await prisma.user.findUnique({
+  const found = verified.customerEmail
+    ? await tx.user.findUnique({
         where: { email: verified.customerEmail },
-        include: { profile: true, virtualAccounts: true },
+        select: { id: true },
       })
     : null;
-  if (!user) {
-    return parkDeposit({ prisma, logger }, verified, 'UNKNOWN_CUSTOMER', null);
+  if (!found) {
+    return parkDeposit(tx, verified, 'UNKNOWN_CUSTOMER', null);
   }
-  // The money is the customer's, but a deleted account cannot use its wallet: a person returns it.
-  if (user.deletedAt) {
-    return parkDeposit({ prisma, logger }, verified, 'ACCOUNT_CLOSED', user.id);
+  // The share lock makes a soft delete wait for this transaction (or this wait for it), so the account cannot close
+  // between this check and the credit. The customer is read after it, so the read is current.
+  const open = await tx.$queryRaw<{ id: string }[]>`
+    SELECT id FROM users WHERE id = ${found.id}::uuid AND deleted_at IS NULL FOR SHARE`;
+  if (open.length === 0) {
+    // The money is the customer's, but a deleted account cannot use its wallet: a person returns it.
+    return parkDeposit(tx, verified, 'ACCOUNT_CLOSED', found.id);
   }
+  const user = await tx.user.findUniqueOrThrow({
+    where: { id: found.id },
+    include: { profile: true, virtualAccounts: true },
+  });
 
   const currencyMatches =
     (!user.virtualAccounts.length ||
@@ -94,154 +196,109 @@ export async function creditVerifiedCharge(
     (!user.profile?.currencyCode ||
       user.profile.currencyCode.toUpperCase() === currency);
   if (!currencyMatches) {
-    return parkDeposit(
-      { prisma, logger },
-      verified,
-      'CURRENCY_MISMATCH',
-      user.id,
-    );
+    return parkDeposit(tx, verified, 'CURRENCY_MISMATCH', user.id);
   }
 
   const method = depositMethod(verified.payment_type);
   if (!method) {
-    return parkDeposit(
-      { prisma, logger },
-      verified,
-      'UNSUPPORTED_PAYMENT_TYPE',
-      user.id,
-    );
+    return parkDeposit(tx, verified, 'UNSUPPORTED_PAYMENT_TYPE', user.id);
   }
 
   // B28 (D-007): credit what reached us, amount_settled, never the amount the payer was charged.
   const amounts = depositAmounts(verified.amount, verified.amount_settled);
   if (!amounts.ok) {
-    return parkDeposit({ prisma, logger }, verified, amounts.reason, user.id);
+    return parkDeposit(tx, verified, amounts.reason, user.id);
   }
   const { credited: amount, charged, fee } = amounts;
 
   const description = `${DEPOSIT_METHODS[method].label} deposit`;
   const transactionGroupId = generateReference('TCX');
-  let transactionId: string;
 
-  try {
-    transactionId = await prisma.$transaction(async (tx) => {
-      // A soft delete committed after the read above: re-read under the row lock, so a deposit never lands on an
-      // account closed in between (the delete's UPDATE waits for this share lock, or this waits for it).
-      const open = await tx.$queryRaw<{ id: string }[]>`
-        SELECT id FROM users WHERE id = ${user.id}::uuid AND deleted_at IS NULL FOR SHARE`;
-      if (open.length === 0) throw new AccountClosedDuringDeposit();
-
-      const transaction = await tx.fiatTransaction.create({
-        data: {
-          reference,
-          userId: user.id,
-          type: PayTxType.DEPOSIT,
-          status: PayTxStatus.COMPLETED,
-          method:
-            method === 'mobile_money'
-              ? PayTxMethod.MOBILE_MONEY
-              : PayTxMethod.BANK_TRANSFER,
-          // L4: amount + fee = totalAmount, as on every fiat row. amount is what the wallet was credited (B28);
-          // totalAmount is what the payer was charged; fee is Flutterwave's share.
-          amount,
-          totalAmount: charged,
-          fee,
-          currency,
-          description,
-          transactionGroupId,
-          counterpartyLabel: '',
-          provider: FLUTTERWAVE,
-          providerTransactionId: reference,
-          providerReference: verified.tx_ref,
-          processorResponse: verified.processor_response,
-          paymentType: verified.payment_type,
-          authorizationModel: verified.auth_model,
-          narration: verified.narration,
-          ipAddress: verified.ip,
-          deviceFingerprint: verified.device_fingerprint,
-          confirmed: true,
-          confirmedAt: new Date(),
-          customer: {
-            id: user.id,
-            firstName: user.firstName,
-            lastName: user.lastName,
-            otherName: user.otherName,
-            userName: user.username,
-          },
-          // metaData (who sent the bank transfer) is only in the webhook body: shown to support, never acted on.
-          metaData: {
-            data: verified.raw,
-            ...(metaData ? { metaData } : {}),
-          },
-        },
-      });
-
-      await postFiatEntries(tx, [
-        {
-          userId: user.id,
-          currency,
-          direction: 'credit',
-          amount,
-          source: PayTxType.DEPOSIT,
-          transactionId: transaction.id,
-          transactionGroupId,
-          reference,
-          description,
-        },
-      ]);
-
-      await logUserActivity(tx, {
-        userId: user.id,
-        action: USER_ACTIVITY.FIAT_DEPOSIT_RECEIVED,
-        description: `Deposit of ${fiatString(amount)} ${currency} received`,
-        meta: { reference, transactionId: transaction.id },
-      });
-
-      return transaction.id;
-    });
-  } catch (error) {
-    if (error instanceof AccountClosedDuringDeposit) {
-      return parkDeposit(
-        { prisma, logger },
-        verified,
-        'ACCOUNT_CLOSED',
-        user.id,
-      );
-    }
-    // The unique reference stopped a duplicate delivered at the same moment.
-    if (
-      error instanceof Prisma.PrismaClientKnownRequestError &&
-      error.code === 'P2002'
-    ) {
-      const duplicate = await findDeposit(prisma, reference);
-      if (duplicate) return duplicate;
-    }
-    throw error;
-  }
-
-  await bestEffort(logger, `Deposit notification for ${reference}`, () =>
-    notifications.notify({
-      kind: 'deposit.credited',
+  const transaction = await tx.fiatTransaction.create({
+    data: {
+      reference,
       userId: user.id,
-      fiatTransactionId: transactionId,
-    }),
-  );
+      type: PayTxType.DEPOSIT,
+      status: PayTxStatus.COMPLETED,
+      method:
+        method === 'mobile_money'
+          ? PayTxMethod.MOBILE_MONEY
+          : PayTxMethod.BANK_TRANSFER,
+      // L4: amount + fee = totalAmount, as on every fiat row. amount is what the wallet was credited (B28);
+      // totalAmount is what the payer was charged; fee is Flutterwave's share.
+      amount,
+      totalAmount: charged,
+      fee,
+      currency,
+      description,
+      transactionGroupId,
+      counterpartyLabel: '',
+      provider: FLUTTERWAVE,
+      providerTransactionId: reference,
+      providerReference: verified.tx_ref,
+      processorResponse: verified.processor_response,
+      paymentType: verified.payment_type,
+      authorizationModel: verified.auth_model,
+      narration: verified.narration,
+      ipAddress: verified.ip,
+      deviceFingerprint: verified.device_fingerprint,
+      confirmed: true,
+      confirmedAt: new Date(),
+      customer: {
+        id: user.id,
+        firstName: user.firstName,
+        lastName: user.lastName,
+        otherName: user.otherName,
+        userName: user.username,
+      },
+      // metaData (who sent the bank transfer) is only in the webhook body: shown to support, never acted on.
+      metaData: {
+        data: verified.raw,
+        ...(metaData ? { metaData } : {}),
+      },
+    },
+  });
+
+  await postFiatEntries(tx, [
+    {
+      userId: user.id,
+      currency,
+      direction: 'credit',
+      amount,
+      source: PayTxType.DEPOSIT,
+      transactionId: transaction.id,
+      transactionGroupId,
+      reference,
+      description,
+    },
+  ]);
+
+  await logUserActivity(tx, {
+    userId: user.id,
+    action: USER_ACTIVITY.FIAT_DEPOSIT_RECEIVED,
+    description: `Deposit of ${fiatString(amount)} ${currency} received`,
+    meta: { reference, transactionId: transaction.id },
+  });
 
   return {
     outcome: 'credited',
-    message: 'Deposit credited',
     reference,
-    transactionId,
+    transactionId: transaction.id,
+    userId: user.id,
   };
 }
 
-class AccountClosedDuringDeposit extends Error {}
+type DepositReader = Pick<Prisma.TransactionClient, 'fiatTransaction'>;
+type ParkedReader = Pick<Prisma.TransactionClient, 'unmatchedDeposit'>;
 
 async function findDeposit(
-  prisma: PrismaService,
+  db: DepositReader,
   reference: string,
-): Promise<ChargeCreditResult | null> {
-  const existing = await prisma.fiatTransaction.findUnique({
+): Promise<Extract<
+  ChargeCreditResult,
+  { outcome: 'already-credited' }
+> | null> {
+  const existing = await db.fiatTransaction.findUnique({
     where: { reference },
     select: { id: true },
   });
@@ -263,10 +320,10 @@ function depositMethod(
 }
 
 async function findParkedDeposit(
-  prisma: PrismaService,
+  db: ParkedReader,
   chargeId: number,
-): Promise<ChargeCreditResult | null> {
-  const parked = await prisma.unmatchedDeposit.findUnique({
+): Promise<Extract<ChargeCreditResult, { outcome: 'parked' }> | null> {
+  const parked = await db.unmatchedDeposit.findUnique({
     where: {
       provider_providerTransactionId: {
         provider: FLUTTERWAVE,
@@ -289,14 +346,15 @@ async function findParkedDeposit(
 /**
  * B37: a verified, successful charge we cannot credit goes to suspense, once per Flutterwave transaction. Only verified
  * facts are stored: the provider ids and amounts exactly as sent, and the email only when no customer matched it (the
- * person resolving needs it to find the payer).
+ * person resolving needs it to find the payer). Runs under the charge lock, after findParkedDeposit found nothing, so the
+ * insert cannot collide with another delivery's.
  */
 async function parkDeposit(
-  { prisma, logger }: Pick<ChargeDepositDeps, 'prisma' | 'logger'>,
+  tx: ParkedReader,
   verified: FlutterWaveVerifiedTransaction,
   reason: UnmatchedDepositReason,
   userId: string | null,
-): Promise<ChargeCreditResult> {
+): Promise<Extract<ChargeCreditResult, { outcome: 'parked' }>> {
   const amount = parseDecimal(verified.amount);
   const amountSettled = parseDecimal(verified.amount_settled);
   if (!amount) {
@@ -305,46 +363,29 @@ async function parkDeposit(
       'FlutterWave returned an invalid charge amount',
     );
   }
-  try {
-    const row = await prisma.unmatchedDeposit.create({
-      data: {
-        provider: FLUTTERWAVE,
-        providerTransactionId: String(verified.id),
-        providerReference: verified.flw_ref,
-        txRef: verified.tx_ref,
-        amount,
-        amountSettled,
-        currency: verified.currency,
-        paymentType: verified.payment_type ?? null,
-        reason,
-        userId,
-        customerEmail:
-          reason === 'UNKNOWN_CUSTOMER'
-            ? (verified.customerEmail ?? null)
-            : null,
-      },
-      select: { id: true },
-    });
-    logger.error(
-      `[FlutterWave] charge ${verified.id} held for review: reason=${reason} unmatchedDeposit=${row.id}`,
-    );
-    return {
-      outcome: 'parked',
-      message: 'Deposit held for review',
-      unmatchedDepositId: row.id,
+  const row = await tx.unmatchedDeposit.create({
+    data: {
+      provider: FLUTTERWAVE,
+      providerTransactionId: String(verified.id),
+      providerReference: verified.flw_ref,
+      txRef: verified.tx_ref,
+      amount,
+      amountSettled,
+      currency: verified.currency,
+      paymentType: verified.payment_type ?? null,
       reason,
-    };
-  } catch (error) {
-    // The same charge delivered twice at once: the first one parked it.
-    if (
-      error instanceof Prisma.PrismaClientKnownRequestError &&
-      error.code === 'P2002'
-    ) {
-      const parked = await findParkedDeposit(prisma, verified.id);
-      if (parked) return parked;
-    }
-    throw error;
-  }
+      userId,
+      customerEmail:
+        reason === 'UNKNOWN_CUSTOMER' ? (verified.customerEmail ?? null) : null,
+    },
+    select: { id: true },
+  });
+  return {
+    outcome: 'parked',
+    message: 'Deposit held for review',
+    unmatchedDepositId: row.id,
+    reason,
+  };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

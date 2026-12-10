@@ -384,10 +384,10 @@ export class AuthenticationService {
         select: { passwordHash: true },
       });
 
-      if (
-        !updated.passwordHash ||
-        !(await verifySecret(dto.newPassword, updated.passwordHash))
-      ) {
+      // L6: no hashing in here; this transaction holds the claimed code's row. The hash was made before it began, and
+      // re-hashing the new password against the value just written could only fail if the database changed that value,
+      // which an exact comparison shows as well.
+      if (updated.passwordHash !== passwordHash) {
         this.logger.error(`password reset did not persist for user ${user.id}`);
         throw new BadRequestException(
           'Unable to update password. Please try again.',
