@@ -11,5 +11,6 @@ import { ProfileService } from './profile.service';
   imports: [PrismaModule, FlutterWaveModule, TermiiModule, OtpModule],
   controllers: [ProfileController],
   providers: [ProfileService, AuthGuard],
+  exports: [ProfileService],
 })
-export class ProfileModule { }
+export class ProfileModule {}

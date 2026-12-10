@@ -8,4 +8,10 @@ export interface AuthRequest extends Request {
   session: UserSession & { device: UserDevice | null };
   sessionId: string;
   platformSettings: PlatformStatus;
+  /**
+   * B66/B69: set by WithdrawalRateLimitInterceptor when it let a withdrawal through without claiming the 2-minute slot
+   * because its idempotency key named a withdrawal already recorded. The handler may then only replay that withdrawal;
+   * if it is gone (refused, key released, in between) the handler must refuse, never make a new one unclaimed.
+   */
+  withdrawalReplayOnly?: true;
 }

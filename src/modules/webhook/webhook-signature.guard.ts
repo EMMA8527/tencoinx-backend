@@ -37,6 +37,9 @@ const SCHEMES: Record<WebhookProvider, SignatureScheme> = {
   openxswitch: { header: 'x-webhook-signature', expected: hmacSha256Hex },
   // Not x-dojah-signature-v2: that is a fixed hash of the API key, the same for every body.
   dojah: { header: 'x-dojah-signature', expected: hmacSha256Hex },
+  // Quidax Ramp: hex HMAC-SHA256 of the exact raw body with the webhook secret (docs.quidax.io/docs/ramp-introduction).
+  // Node lower-cases header names, so this matches X-Ramp-Signature.
+  quidax: { header: 'x-ramp-signature', expected: hmacSha256Hex },
 };
 
 /** Compares in constant time; hashing first hides the length as well. */

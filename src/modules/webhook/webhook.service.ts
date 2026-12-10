@@ -1,48 +1,45 @@
 import {
   BadRequestException,
+  HttpException,
   Inject,
   Injectable,
   Logger,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { Prisma, UnmatchedDepositReason } from '@prisma/client';
+import { PendingChargeStatus, Prisma, TransactionType } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { DojahService } from '../../services/dojah/dojah.service';
 import { FlutterWaveService } from '../../services/flutterwave/flutterwave.service';
 import { NotificationService } from '../../services/notification/notification.service';
-import { bestEffort } from '../../utils/best-effort.util';
-import { fiatString, parseDecimal } from '../../utils/decimal.util';
-import { generateReference } from '../../utils/money.util';
-import { logUserActivity, USER_ACTIVITY } from '../../utils/user-activity.util';
+import { QuidaxService } from '../../services/quidax/quidax.service';
+import { redactForLog } from '../../utils/text.util';
 import { handleOpenXSwitchWebhook } from '../crypto/lib/openxswitch-webhook';
+import { syncQuidaxBuy } from '../crypto/lib/quidax-buy';
 import { CryptoBalanceRefreshProducer } from '../../queue/crypto-balance.producer';
 import type { OpenXSwitchLib } from '../crypto/lib/openxswitchlib';
-import {
-  DEPOSIT_METHODS,
-  DepositMethodKey,
-} from '../pay/constants/pay.constants';
-import {
-  PayTxMethod,
-  PayTxStatus,
-  PayTxType,
-} from '../pay/constants/pay.enums';
-import { postFiatEntries } from '../pay/ledger/fiat-ledger';
+import { PayTxType } from '../pay/constants/pay.enums';
 import { applyVerifiedTransfer } from '../pay/ledger/fiat-withdrawal';
 import { flagFiatForReview } from '../reconciliation/review';
+import {
+  closePendingCharge,
+  creditVerifiedCharge,
+  pendingChargeStatusFor,
+  recordPendingCharge,
+} from './charge-deposit';
 import { classifyChargeStatus } from './charge-status';
-import { depositAmounts } from './deposit-amounts';
 import type { FlutterWaveVerifiedTransaction } from '../../services/flutterwave/flutterwave.types';
 import type {
   DojahWebhook,
   FlutterWaveWebhook,
   OpenXSwitchWebhook,
+  QuidaxWebhook,
 } from './dto/webhook.dto';
 import {
   isOurTransferReference,
   ourTransferReference,
 } from '../../services/flutterwave/flutterwave-reference';
 
-const FLUTTERWAVE = 'flutterWave';
+const QUIDAX = 'quidax';
 
 @Injectable()
 export class WebhookService {
@@ -55,6 +52,7 @@ export class WebhookService {
     private readonly flutterWaveService: FlutterWaveService,
     @Inject('OpenXSwitchLib') private readonly openXSwitch: OpenXSwitchLib,
     private readonly balanceRefresh: CryptoBalanceRefreshProducer,
+    private readonly quidax: QuidaxService,
   ) {}
 
   /** The body only says which record to fetch. Amount, currency, status, reference and owner come from the API. */
@@ -87,12 +85,33 @@ export class WebhookService {
       : this.handleFlutterWaveCharge(dataId, metaData);
   }
 
+  /**
+   * charge.completed. Every fact comes from the verify endpoint. A final, successful charge is credited (or parked) by
+   * creditVerifiedCharge; a final failure is acknowledged and closes any open record. A charge that is not final yet, or
+   * whose verify call failed, is recorded in pending_charges and answered 200: the charge requery (B73/B78) verifies it
+   * again with backoff until it is final, so nothing rests on Flutterwave's three retries any more.
+   */
   private async handleFlutterWaveCharge(
     chargeId: string,
     metaData: Prisma.InputJsonObject | null,
   ) {
-    const verified = await this.flutterWaveService.verifyTransaction(chargeId);
-    const { flw_ref: reference, currency } = verified;
+    let verified: FlutterWaveVerifiedTransaction;
+    try {
+      verified = await this.flutterWaveService.verifyTransaction(chargeId);
+    } catch (error) {
+      // A 4xx (Flutterwave knows no such charge, or refused us) is the caller's to see; anything else may clear later.
+      if (error instanceof HttpException && error.getStatus() < 500)
+        throw error;
+      this.logger.warn(
+        `[FlutterWave Webhook] verify of charge ${chargeId} failed, recorded for the requery: ${redactForLog(error)}`,
+      );
+      await recordPendingCharge(this.prisma, chargeId, 'verify-unavailable');
+      return {
+        message: 'Charge recorded; it will be verified again',
+        chargeId,
+      };
+    }
+    const { flw_ref: reference } = verified;
 
     if (String(verified.id) !== chargeId) {
       throw new BadRequestException(
@@ -107,246 +126,45 @@ export class WebhookService {
         this.logger.warn(
           `[FlutterWave Webhook] charge ${verified.id} not credited: status=${verified.status}`,
         );
+        await closePendingCharge(
+          this.prisma,
+          chargeId,
+          PendingChargeStatus.FAILED,
+          verified.status,
+        );
         return { message: 'Charge is not successful', reference };
       case 'not-final':
-        // M5: a 200 here would end Flutterwave's retries and the charge would never be looked at again.
+        // M5/B73: never credited now, never forgotten either: the requery verifies it again until it is final.
         this.logger.warn(
-          `[FlutterWave Webhook] charge ${verified.id} not final yet: status=${verified.status}; asking Flutterwave to retry`,
+          `[FlutterWave Webhook] charge ${verified.id} not final yet: status=${verified.status}; recorded for the requery`,
         );
-        throw new ServiceUnavailableException(
-          'FlutterWave reports this charge as not final yet; please retry',
-        );
+        await recordPendingCharge(this.prisma, chargeId, verified.status);
+        return {
+          message: 'Charge is not final yet; it will be verified again',
+          reference,
+        };
     }
 
-    const existing = await this.findDeposit(reference);
-    if (existing) return existing;
-    // A parked deposit is never re-evaluated by a replay: a person decides (B37).
-    const parked = await this.findParkedDeposit(verified.id);
-    if (parked) return parked;
-
-    const user = verified.customerEmail
-      ? await this.prisma.user.findUnique({
-          where: { email: verified.customerEmail },
-          include: { profile: true, virtualAccounts: true },
-        })
-      : null;
-    if (!user) {
-      return this.parkDeposit(verified, 'UNKNOWN_CUSTOMER', null);
-    }
-
-    const currencyMatches =
-      (!user.virtualAccounts.length ||
-        user.virtualAccounts.some(
-          (account) => account.currencyCode.toUpperCase() === currency,
-        )) &&
-      (!user.profile?.currencyCode ||
-        user.profile.currencyCode.toUpperCase() === currency);
-    if (!currencyMatches) {
-      return this.parkDeposit(verified, 'CURRENCY_MISMATCH', user.id);
-    }
-
-    const method = this.depositMethod(verified.payment_type);
-    if (!method) {
-      return this.parkDeposit(verified, 'UNSUPPORTED_PAYMENT_TYPE', user.id);
-    }
-
-    // B28 (D-007): credit what reached us, amount_settled, never the amount the payer was charged.
-    const amounts = depositAmounts(verified.amount, verified.amount_settled);
-    if (!amounts.ok) {
-      return this.parkDeposit(verified, amounts.reason, user.id);
-    }
-    const { credited: amount, charged, fee } = amounts;
-
-    const description = `${DEPOSIT_METHODS[method].label} deposit`;
-    const transactionGroupId = generateReference('TCX');
-    let transactionId: string;
-
-    try {
-      transactionId = await this.prisma.$transaction(async (tx) => {
-        const transaction = await tx.fiatTransaction.create({
-          data: {
-            reference,
-            userId: user.id,
-            type: PayTxType.DEPOSIT,
-            status: PayTxStatus.COMPLETED,
-            method:
-              method === 'mobile_money'
-                ? PayTxMethod.MOBILE_MONEY
-                : PayTxMethod.BANK_TRANSFER,
-            // L4: amount + fee = totalAmount, as on every fiat row. amount is what the wallet was credited (B28);
-            // totalAmount is what the payer was charged; fee is Flutterwave's share.
-            amount,
-            totalAmount: charged,
-            fee,
-            currency,
-            description,
-            transactionGroupId,
-            counterpartyLabel: '',
-            provider: FLUTTERWAVE,
-            providerTransactionId: reference,
-            providerReference: verified.tx_ref,
-            processorResponse: verified.processor_response,
-            paymentType: verified.payment_type,
-            authorizationModel: verified.auth_model,
-            narration: verified.narration,
-            ipAddress: verified.ip,
-            deviceFingerprint: verified.device_fingerprint,
-            confirmed: true,
-            confirmedAt: new Date(),
-            customer: {
-              id: user.id,
-              firstName: user.firstName,
-              lastName: user.lastName,
-              otherName: user.otherName,
-              userName: user.username,
-            },
-            // metaData (who sent the bank transfer) is only in the webhook body: shown to support, never acted on.
-            metaData: {
-              data: verified.raw,
-              ...(metaData ? { metaData } : {}),
-            },
-          },
-        });
-
-        await postFiatEntries(tx, [
-          {
-            userId: user.id,
-            currency,
-            direction: 'credit',
-            amount,
-            source: PayTxType.DEPOSIT,
-            transactionId: transaction.id,
-            transactionGroupId,
-            reference,
-            description,
-          },
-        ]);
-
-        await logUserActivity(tx, {
-          userId: user.id,
-          action: USER_ACTIVITY.FIAT_DEPOSIT_RECEIVED,
-          description: `Deposit of ${fiatString(amount)} ${currency} received`,
-          meta: { reference, transactionId: transaction.id },
-        });
-
-        return transaction.id;
-      });
-    } catch (error) {
-      // The unique reference stopped a duplicate delivered at the same moment.
-      if (
-        error instanceof Prisma.PrismaClientKnownRequestError &&
-        error.code === 'P2002'
-      ) {
-        const duplicate = await this.findDeposit(reference);
-        if (duplicate) return duplicate;
-      }
-      throw error;
-    }
-
-    await bestEffort(this.logger, `Deposit notification for ${reference}`, () =>
-      this.notifications.notify({
-        kind: 'deposit.credited',
-        userId: user.id,
-        fiatTransactionId: transactionId,
-      }),
+    const result = await creditVerifiedCharge(
+      this.chargeDeps(),
+      verified,
+      metaData,
     );
-
-    return { message: 'Deposit credited', reference, transactionId };
-  }
-
-  private async findDeposit(reference: string) {
-    const existing = await this.prisma.fiatTransaction.findUnique({
-      where: { reference },
-      select: { id: true },
-    });
-    return existing && { transactionId: existing.id, alreadyProcessed: true };
-  }
-
-  private depositMethod(
-    paymentType: string | undefined,
-  ): DepositMethodKey | null {
-    return paymentType === 'bank_transfer' || paymentType === 'mobile_money'
-      ? paymentType
-      : null;
-  }
-
-  private async findParkedDeposit(chargeId: number) {
-    const parked = await this.prisma.unmatchedDeposit.findUnique({
-      where: {
-        provider_providerTransactionId: {
-          provider: FLUTTERWAVE,
-          providerTransactionId: String(chargeId),
-        },
-      },
-      select: { id: true, reason: true },
-    });
-    return (
-      parked && {
-        message: 'Deposit held for review',
-        unmatchedDepositId: parked.id,
-        reason: parked.reason,
-        alreadyProcessed: true,
-      }
+    await closePendingCharge(
+      this.prisma,
+      chargeId,
+      pendingChargeStatusFor(result),
+      verified.status,
     );
+    return result;
   }
 
-  /**
-   * B37: a verified, successful charge we cannot credit goes to suspense, once per Flutterwave transaction, and the
-   * webhook is answered 200 so Flutterwave stops retrying. Only verified facts are stored: the provider ids and amounts
-   * exactly as sent, and the email only when no customer matched it (the person resolving needs it to find the payer).
-   */
-  private async parkDeposit(
-    verified: FlutterWaveVerifiedTransaction,
-    reason: UnmatchedDepositReason,
-    userId: string | null,
-  ) {
-    const amount = parseDecimal(verified.amount);
-    const amountSettled = parseDecimal(verified.amount_settled);
-    if (!amount) {
-      // verifyTransaction already refuses this; never store a guess.
-      throw new BadRequestException(
-        'FlutterWave returned an invalid charge amount',
-      );
-    }
-    try {
-      const row = await this.prisma.unmatchedDeposit.create({
-        data: {
-          provider: FLUTTERWAVE,
-          providerTransactionId: String(verified.id),
-          providerReference: verified.flw_ref,
-          txRef: verified.tx_ref,
-          amount,
-          amountSettled,
-          currency: verified.currency,
-          paymentType: verified.payment_type ?? null,
-          reason,
-          userId,
-          customerEmail:
-            reason === 'UNKNOWN_CUSTOMER'
-              ? (verified.customerEmail ?? null)
-              : null,
-        },
-        select: { id: true },
-      });
-      this.logger.error(
-        `[FlutterWave Webhook] charge ${verified.id} held for review: reason=${reason} unmatchedDeposit=${row.id}`,
-      );
-      return {
-        message: 'Deposit held for review',
-        unmatchedDepositId: row.id,
-        reason,
-      };
-    } catch (error) {
-      // The same charge delivered twice at once: the first one parked it.
-      if (
-        error instanceof Prisma.PrismaClientKnownRequestError &&
-        error.code === 'P2002'
-      ) {
-        const parked = await this.findParkedDeposit(verified.id);
-        if (parked) return parked;
-      }
-      throw error;
-    }
+  private chargeDeps() {
+    return {
+      prisma: this.prisma,
+      notifications: this.notifications,
+      logger: this.logger,
+    };
   }
 
   private async handleFlutterWaveTransfer(transferId: string) {
@@ -447,5 +265,86 @@ export class WebhookService {
 
   handleDojahWebhook(event: DojahWebhook) {
     return this.dojahService.handleWebhook(event);
+  }
+
+  /**
+   * Quidax Ramp (B70). The signed body names the order and nothing else is taken from it: the order is re-fetched from
+   * Quidax by the merchant reference WE stored, and applied by syncQuidaxBuy, the requery's own path.
+   *
+   * Answers: 200 once handled, already handled (event + public_id seen, per Quidax's guidance), not ours, or flagged for a
+   * person; 503 when the re-fetch is unclear, so Quidax retries (5 attempts over about 15 minutes) and the requery keeps
+   * looking after that. Sell events are acknowledged and logged: the sell flow is not built (B26).
+   */
+  async handleQuidaxWebhook(event: QuidaxWebhook) {
+    if (!event.event.startsWith('buy_transaction.')) {
+      this.logger.log(`[Quidax Webhook] ignored event=${event.event}`);
+      return { message: 'Event ignored', event: event.event };
+    }
+
+    const subjectId =
+      event.publicId ?? event.refundReference ?? event.merchantReference;
+    if (!subjectId) {
+      throw new BadRequestException(
+        'Invalid webhook payload: data must include public_id or merchant_reference',
+      );
+    }
+    const receipt = {
+      provider: QUIDAX,
+      event: event.event,
+      subjectId,
+    };
+    const seen = await this.prisma.webhookReceipt.findUnique({
+      where: { provider_event_subjectId: receipt },
+      select: { id: true },
+    });
+    if (seen) return { message: 'Webhook already processed' };
+
+    // The body may name any order; it only decides which of OUR buys to re-fetch. Ours by merchant reference first.
+    const or: Prisma.CryptoTradeTransactionWhereInput[] = [];
+    if (event.merchantReference)
+      or.push({ sequenceId: event.merchantReference });
+    if (event.publicId) or.push({ transactionId: event.publicId });
+    const trade = await this.prisma.cryptoTradeTransaction.findFirst({
+      where: { OR: or, type: TransactionType.BUY_CRYPTO, provider: 'QUIDAX' },
+    });
+
+    if (!trade) {
+      // L1: an order placed with Quidax but refused by our limit recheck has no trade; if the customer paid it anyway,
+      // a person must match the money. Logged at error with the reference, then acknowledged. No receipt is written:
+      // the trade row is committed after Quidax confirms the order, so an early event's retry must be handled in full.
+      this.logger.error(
+        `[Quidax Webhook] ${event.event} for merchant_reference=${event.merchantReference ?? 'none'} public_id=${event.publicId ?? 'none'}: no buy of ours`,
+      );
+      return { message: 'Event ignored: no matching order' };
+    }
+
+    const synced = await syncQuidaxBuy(
+      {
+        prisma: this.prisma,
+        notifications: this.notifications,
+        logger: this.logger,
+        quidax: this.quidax,
+      },
+      trade,
+    );
+    if (synced.kind === 'unclear') {
+      this.logger.warn(
+        `[Quidax Webhook] ${event.event} for buy ${trade.reference}: re-fetch unclear (${synced.reason}); asking Quidax to retry`,
+      );
+      throw new ServiceUnavailableException(
+        'Could not confirm this order with Quidax yet; please retry',
+      );
+    }
+    // Only now: a delivery that failed above was never recorded, so its retry is handled in full.
+    await this.prisma.webhookReceipt.createMany({
+      data: [receipt],
+      skipDuplicates: true,
+    });
+    return {
+      message: synced.result.review
+        ? 'Order flagged for review'
+        : 'Webhook processed successfully',
+      status: synced.result.status,
+    };
   }
 }

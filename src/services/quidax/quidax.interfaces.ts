@@ -91,3 +91,32 @@ export interface QuidaxResourceResponse<T> {
   message: string;
   data: T;
 }
+
+/**
+ * An on-ramp (buy) order as Quidax's API reports it (GET /api/v1/merchants/on_ramp_transaction/{merchant_reference}),
+ * with every field we act on checked. Built only from that response, never from a webhook body (B70).
+ */
+export interface QuidaxOnRampRecord {
+  publicId: string;
+  merchantReference: string;
+  /** Lower-case, as Quidax sends it: pending, processing, completed, needs_attention, failed, ... (quidax-buy.ts). */
+  status: string;
+  mode: string;
+  fromCurrency: string;
+  toCurrency: string;
+  fromAmount: string;
+  toAmount: string;
+  errorMessage: string | null;
+  cryptoPayout: {
+    status: string | null;
+    transactionHash: string | null;
+    amount: string | null;
+  } | null;
+  fiatDeposit: { status: string | null; amount: string | null } | null;
+}
+
+/** What the requery learnt: the order, a definite "Quidax has no such order", or nothing usable. */
+export type QuidaxOnRampLookup =
+  | { kind: 'found'; record: QuidaxOnRampRecord }
+  | { kind: 'not-found' }
+  | { kind: 'unclear'; reason: string };

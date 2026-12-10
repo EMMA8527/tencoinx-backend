@@ -48,6 +48,7 @@ import {
 } from 'src/services/flutterwave/flutterwave.types';
 import { formatUserName } from '../../utils/user-name.util';
 import { ProviderRejectedException } from '../../common/errors/provider-rejected.exception';
+import { withdrawalReplayGone } from '../../common/errors/withdrawal-replay-gone';
 import { bestEffort } from '../../utils/best-effort.util';
 import {
   fiatPercentage,
@@ -281,6 +282,8 @@ export class PayService {
       const replay = await this.replayWithdrawal(userId, dto);
       if (replay) return replay;
     }
+    // B69: let through without the 2-minute slot as a replay, but the first withdrawal was released in between.
+    if (req.withdrawalReplayOnly) throw withdrawalReplayGone();
 
     const payoutAccount = await this.prisma.payoutAccount.findFirst({
       where: {
@@ -459,8 +462,9 @@ export class PayService {
     const totalDebit = amount.plus(platformFee);
     const currency = ctx.currencyCode;
 
+    // A deleted (soft-deleted) account keeps its row but can no longer use its wallet: never a recipient.
     const recipient = await this.prisma.user.findUnique({
-      where: { id: dto.receiverId },
+      where: { id: dto.receiverId, deletedAt: null },
       select: {
         ...SEND_RECIPIENT_FIELDS,
         accountStatus: true,
@@ -492,6 +496,15 @@ export class PayService {
           { userId, currency },
           { userId: recipient.id, currency },
         ]);
+        // The recipient was deleted or suspended after the read above: re-read under a share lock, which the delete's
+        // UPDATE waits for (or this waits for it), so money never lands in an account closed in between.
+        const open = await tx.$queryRaw<{ id: string }[]>`
+          SELECT id FROM users
+          WHERE id = ${recipient.id}::uuid AND deleted_at IS NULL AND account_status = 'ACTIVE'
+          FOR SHARE`;
+        if (open.length === 0) {
+          throw new NotFoundException('Recipient not found');
+        }
         await assertNoTwin(tx, userId, dto.idempotencyKey);
         await assertWithinKycLimits(tx, {
           userId,

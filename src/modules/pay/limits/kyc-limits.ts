@@ -6,7 +6,6 @@ import {
   TransactionType,
   UserProfile,
 } from '@prisma/client';
-import { limitsConfig } from '../../../config/env.config';
 import { fiatString } from '../../../utils/decimal.util';
 
 /**
@@ -16,13 +15,14 @@ import { fiatString } from '../../../utils/decimal.util';
  * - fiat SEND and WITHDRAW rows of that currency;
  * - BUY_CRYPTO trades priced in that currency (a buy is paid by bank transfer to Quidax, so no wallet is debited, but it
  *   is money the customer moves through us).
- * Only rows still in flight or done count: PENDING, PROCESSING, COMPLETED. FAILED and CANCELLED (refunded or never paid
- * out) do not. Deposits and receipts never count.
+ * Only rows still in flight or done count: PENDING, PROCESSING, COMPLETED. FAILED and CANCELLED (refunded, expired or
+ * never paid out) do not. Deposits and receipts never count.
  *
- * One exception (M2): a PENDING buy counts only while its payment window is open (BUY_PENDING_COUNTS_MINUTES after it
- * was placed, limitsConfig). Nothing moves a buy out of PENDING yet, so without the window an order the customer never
- * paid would hold their headroom for the rest of the day and month. A buy Quidax reports as PROCESSING or COMPLETED (once
- * something writes those) counts whatever its age.
+ * Buys count the same way, for the whole period (N1/B77). The Quidax webhook and requery (B70, quidax-buy.ts) move an
+ * unpaid buy to CANCELLED when its payment account expires, so an abandoned order stops counting then, and a paid one
+ * keeps counting whatever its age. The old 60-minute window for PENDING buys (M2) is gone, not kept as a safety valve:
+ * any window lets a buy paid after it closes go past the limit, which is the bug B77 was. A buy flagged for review keeps
+ * its status and so keeps counting until a person settles it: the safe direction for a limit.
  *
  * Race-free only under the wallet lock: the caller holds lockFiatWallets for (userId, currency) in the same transaction,
  * the lock every send, withdrawal and buy of that wallet takes. Two requests can then never both see the same headroom.
@@ -99,17 +99,13 @@ async function resolveTier(
   });
 }
 
-/** Sum of counted outflows since `since`. Four indexed aggregates at most per check; O(rows in the month) in Postgres. */
+/** Sum of counted outflows since `since`. Two indexed aggregates per call; O(rows in the period) in Postgres. */
 async function outflowSince(
   db: LimitDb,
   userId: string,
   currency: string,
   since: Date,
-  now: Date,
 ): Promise<Prisma.Decimal> {
-  const pendingBuysSince = new Date(
-    now.getTime() - limitsConfig().buyPendingCountsMs,
-  );
   const [fiat, buys] = await Promise.all([
     db.fiatTransaction.aggregate({
       _sum: { amount: true },
@@ -127,18 +123,8 @@ async function outflowSince(
         userId,
         fiatCurrency: { equals: currency, mode: 'insensitive' },
         type: TransactionType.BUY_CRYPTO,
+        status: { in: [...LIMIT_COUNTED_STATUSES] },
         createdAt: { gte: since },
-        OR: [
-          {
-            status: {
-              in: [TransactionStatus.PROCESSING, TransactionStatus.COMPLETED],
-            },
-          },
-          {
-            status: TransactionStatus.PENDING,
-            createdAt: { gte: pendingBuysSince },
-          },
-        ],
       },
     }),
   ]);
@@ -173,13 +159,7 @@ export async function assertWithinKycLimits(
 
   for (const { label, limit, since } of periods) {
     if (!limit) continue;
-    const used = await outflowSince(
-      db,
-      input.userId,
-      input.currency,
-      since,
-      now,
-    );
+    const used = await outflowSince(db, input.userId, input.currency, since);
     if (used.plus(input.amount).greaterThan(limit)) {
       const left = Prisma.Decimal.max(limit.minus(used), 0);
       throw new BadRequestException(

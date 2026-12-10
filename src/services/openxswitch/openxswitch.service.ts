@@ -37,26 +37,11 @@ export class OpenXSwitchService {
     return this.lib.getUserWallets(payload);
   }
 
-  async createWallet(payload: {
-    refId: string;
-    blockchain: string;
-  }): Promise<CryptoWalletEntity> {
-    return this.lib.createWallet(payload);
-  }
-
-  async getUserWalletBalances(payload: {
-    userId: string;
-  }): Promise<{
+  async getUserWalletBalances(payload: { userId: string }): Promise<{
     totalBalanceInUsd: string;
     data: CryptoWalletBalanceEntity[];
   }> {
     return this.lib.getUserWalletBalances(payload);
-  }
-
-  async getSupportTokensWithBlockchain(payload: {
-    chain?: string;
-  }): Promise<{ data: any }> {
-    return this.lib.getSupportTokensWithBlockchain(payload);
   }
 
   async withdrawCrypto(
@@ -99,11 +84,11 @@ export class OpenXSwitchService {
         this.pricesCache.set(cacheKey, { data: res.data, timestamp: now });
       }
       return res;
-    } catch (error: any) {
+    } catch (error: unknown) {
       const cached = this.pricesCache.get(cacheKey);
       if (cached) {
         this.logger.warn(
-          `Failed to fetch fiat prices from OpenXSwitch, serving cached: ${error.message}`,
+          `Failed to fetch fiat prices from OpenXSwitch, serving cached: ${error instanceof Error ? error.message : 'unknown error'}`,
         );
         return { success: true, baseCurrency: base, data: cached.data };
       }

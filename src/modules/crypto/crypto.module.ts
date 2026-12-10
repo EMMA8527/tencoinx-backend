@@ -2,18 +2,14 @@ import { Module } from '@nestjs/common';
 import { CryptoService } from './crypto.service';
 import { CryptoController } from './crypto.controller';
 import { QuidaxModule } from 'src/services/quidax/quidax.module';
-import { WithdrawalRateLimitInterceptor } from '../../common/interceptor/withdrawal-rate-limit.interceptor';
 import { PrismaModule } from '../../prisma/prisma.module';
-import { WithdrawalRateLimitService } from '../../common/interceptor/withdrawal-rate-limit.service';
+import { WithdrawalRateLimitModule } from '../../common/interceptor/withdrawal-rate-limit.module';
 
 @Module({
-  imports: [PrismaModule, QuidaxModule],
+  // B51: the withdrawal limiter from its module, not a second copy declared here.
+  imports: [PrismaModule, QuidaxModule, WithdrawalRateLimitModule],
   controllers: [CryptoController],
-  providers: [
-    CryptoService,
-    WithdrawalRateLimitInterceptor,
-    WithdrawalRateLimitService,
-  ],
+  providers: [CryptoService],
   exports: [CryptoService],
 })
 export class CryptoModule {}

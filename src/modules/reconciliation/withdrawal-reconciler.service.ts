@@ -1,8 +1,11 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import {
+  type CryptoTradeTransaction,
   type CryptoTransaction,
   type CryptoWallet,
   type FiatTransaction,
+  type PendingCharge,
+  PendingChargeStatus,
   Prisma,
   TransactionStatus,
   TransactionType,
@@ -19,6 +22,7 @@ import type {
   FlutterWaveVerifiedTransfer,
 } from '../../services/flutterwave/flutterwave.types';
 import { NotificationService } from '../../services/notification/notification.service';
+import { QuidaxService } from '../../services/quidax/quidax.service';
 import { bestEffort } from '../../utils/best-effort.util';
 import { redactForLog } from '../../utils/text.util';
 import {
@@ -31,6 +35,14 @@ import {
   type KnownApiTransaction,
 } from '../crypto/lib/openxswitch-verified';
 import type { OpenXSwitchLib } from '../crypto/lib/openxswitchlib';
+import { isFinalTradeStatus, syncQuidaxBuy } from '../crypto/lib/quidax-buy';
+import {
+  closePendingCharge,
+  creditVerifiedCharge,
+  FLUTTERWAVE,
+  pendingChargeStatusFor,
+} from '../webhook/charge-deposit';
+import { classifyChargeStatus } from '../webhook/charge-status';
 import { PayTxMethod } from '../pay/constants/pay.enums';
 import {
   applyVerifiedTransfer,
@@ -43,6 +55,7 @@ import {
 import {
   flagCryptoForReview,
   flagFiatForReview,
+  flagTradeForReview,
   type ReviewReason,
 } from './review';
 
@@ -71,7 +84,14 @@ type ProviderView<T> =
 type Verdict =
   | {
       kind: 'closed';
-      action: 'completed' | 'refunded' | 'failed' | 'already-closed';
+      action:
+        | 'completed'
+        | 'refunded'
+        | 'failed'
+        | 'cancelled'
+        | 'credited'
+        | 'parked'
+        | 'already-closed';
       detail?: string;
     }
   | {
@@ -80,6 +100,8 @@ type Verdict =
       detail: string;
       /** The next look is due no later than this (a young "no record" matures then). */
       dueBy?: Date;
+      /** B79: this look found the withdrawal final with no balance line to settle it with. */
+      noBalance?: true;
     }
   | { kind: 'review'; reason: ReviewReason; detail?: string };
 
@@ -87,6 +109,9 @@ export type ReconcileAction =
   | 'completed'
   | 'refunded'
   | 'failed'
+  | 'cancelled'
+  | 'credited'
+  | 'parked'
   | 'left-open'
   | 'left-unclear'
   | 'left-young'
@@ -102,6 +127,10 @@ export type ReconcileSummary =
       ran: true;
       fiat: Counts;
       crypto: Counts;
+      /** Quidax buys (B70). */
+      buy: Counts;
+      /** Flutterwave charges seen but not final (B73/B78). */
+      charge: Counts;
       /** Set when the run stopped early because it could no longer hold the run lock. */
       stopped: 'lease-lost' | null;
     };
@@ -110,9 +139,16 @@ export type ReconcileSummary =
 type KeepAlive = () => Promise<boolean>;
 
 type CryptoRow = CryptoTransaction & { cryptoWallet: CryptoWallet };
-type ScanRow = { id: string; nextReconcileAt: Date; reconcileAttempts: number };
+type ScanRow = {
+  id: string;
+  nextReconcileAt: Date;
+  reconcileAttempts: number;
+  reconcileNoBalanceLooks?: number;
+};
 type Cursor = { nextReconcileAt: Date; id: string } | null;
-type Kind = 'fiat' | 'crypto';
+type Kind = 'fiat' | 'crypto' | 'buy' | 'charge';
+type ScanResult = { counts: Counts; stopped: 'lease-lost' | null };
+const NOT_RUN: ScanResult = { counts: {}, stopped: null };
 type ReconcileSettings = ReturnType<typeof reconcileConfig>;
 
 /**
@@ -149,6 +185,14 @@ export function reconcileBackoffMs(
  *    proves nothing. Failing it only releases our hold: OpenXSwitch holds the coins and reports the balance, and a later
  *    success event still completes the row.
  *
+ *
+ * The same run also settles two things that are not withdrawals, with the same scan, backoff and review machinery:
+ *  - Quidax buys (B70) still PENDING or PROCESSING are re-fetched from Quidax and moved by syncQuidaxBuy, the webhook's
+ *    own path. A buy still open after RECONCILE_MAX_ATTEMPTS looks goes to a person (it keeps counting toward limits).
+ *  - Flutterwave charges recorded as not final (B73/B78, pending_charges) are verified again; a successful one is credited
+ *    through creditVerifiedCharge, the webhook's own claim-once path; a final failure closes the record; one still open
+ *    after RECONCILE_MAX_ATTEMPTS looks goes to a person.
+ *
  * Every write is claim-once, so overlapping runs, a webhook arriving mid-run, or a retried job settle a row once.
  * Work per run is bounded: pages of RECONCILE_BATCH_SIZE rows that are due, at most RECONCILE_MAX_ROWS_PER_RUN rows, in
  * due order, so a row that keeps failing waits its backoff and cannot starve the others.
@@ -163,6 +207,7 @@ export class WithdrawalReconcilerService {
     private readonly notifications: NotificationService,
     @Inject('OpenXSwitchLib') private readonly openXSwitch: OpenXSwitchLib,
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
+    private readonly quidax: QuidaxService,
   ) {}
 
   async runOnce(now = new Date()): Promise<ReconcileSummary> {
@@ -235,11 +280,65 @@ export class WithdrawalReconcilerService {
             (row) => this.reconcileCryptoRow(row, now, config),
           )
         : { counts: {}, stopped: fiat.stopped };
-    const stopped = crypto.stopped;
+    const buy =
+      crypto.stopped === null
+        ? await this.scan<CryptoTradeTransaction>(
+            'buy',
+            now,
+            config,
+            keepAlive,
+            (cursor, take) =>
+              this.prisma.cryptoTradeTransaction.findMany({
+                where: {
+                  type: TransactionType.BUY_CRYPTO,
+                  provider: 'QUIDAX',
+                  status: {
+                    in: [
+                      TransactionStatus.PENDING,
+                      TransactionStatus.PROCESSING,
+                    ],
+                  },
+                  ...this.dueWhere(now, config, cursor),
+                },
+                orderBy: [{ nextReconcileAt: 'asc' }, { id: 'asc' }],
+                take,
+              }),
+            (row) => this.reconcileBuyRow(row, now),
+          )
+        : NOT_RUN;
+    const charge =
+      buy.stopped === null && crypto.stopped === null
+        ? await this.scan<PendingCharge>(
+            'charge',
+            now,
+            config,
+            keepAlive,
+            (cursor, take) =>
+              this.prisma.pendingCharge.findMany({
+                where: {
+                  provider: FLUTTERWAVE,
+                  status: PendingChargeStatus.OPEN,
+                  nextReconcileAt: { lte: now },
+                  ...this.afterCursor(cursor),
+                },
+                orderBy: [{ nextReconcileAt: 'asc' }, { id: 'asc' }],
+                take,
+              }),
+            (row) => this.reconcileChargeRow(row),
+          )
+        : NOT_RUN;
+    const stopped =
+      fiat.stopped ?? crypto.stopped ?? buy.stopped ?? charge.stopped;
     this.logger.log(
-      `reconcile done fiat=${JSON.stringify(fiat.counts)} crypto=${JSON.stringify(crypto.counts)}${stopped ? ` stopped=${stopped}` : ''}`,
+      `reconcile done fiat=${JSON.stringify(fiat.counts)} crypto=${JSON.stringify(crypto.counts)} buy=${JSON.stringify(buy.counts)} charge=${JSON.stringify(charge.counts)}${stopped ? ` stopped=${stopped}` : ''}`,
     );
-    return { fiat: fiat.counts, crypto: crypto.counts, stopped };
+    return {
+      fiat: fiat.counts,
+      crypto: crypto.counts,
+      buy: buy.counts,
+      charge: charge.counts,
+      stopped,
+    };
   }
 
   /**
@@ -250,18 +349,27 @@ export class WithdrawalReconcilerService {
     now: Date,
     config: ReconcileSettings,
     cursor: Cursor,
-  ): Prisma.FiatTransactionWhereInput & Prisma.CryptoTransactionWhereInput {
+  ): Prisma.FiatTransactionWhereInput &
+    Prisma.CryptoTransactionWhereInput &
+    Prisma.CryptoTradeTransactionWhereInput {
     return {
       needsReview: false,
       nextReconcileAt: { lte: now },
       createdAt: { lt: new Date(now.getTime() - config.staleAfterMs) },
-      ...(cursor && {
-        OR: [
-          { nextReconcileAt: { gt: cursor.nextReconcileAt } },
-          { nextReconcileAt: cursor.nextReconcileAt, id: { gt: cursor.id } },
-        ],
-      }),
+      ...this.afterCursor(cursor),
     };
+  }
+
+  /** Strictly after the cursor in (nextReconcileAt, id) order. */
+  private afterCursor(cursor: Cursor) {
+    return cursor
+      ? {
+          OR: [
+            { nextReconcileAt: { gt: cursor.nextReconcileAt } },
+            { nextReconcileAt: cursor.nextReconcileAt, id: { gt: cursor.id } },
+          ],
+        }
+      : {};
   }
 
   /** Pages through due rows, applies each verdict, renews the lease after every row. O(rows) provider calls, bounded. */
@@ -272,7 +380,7 @@ export class WithdrawalReconcilerService {
     keepAlive: KeepAlive,
     fetchPage: (cursor: Cursor, take: number) => Promise<Row[]>,
     look: (row: Row) => Promise<Verdict>,
-  ): Promise<{ counts: Counts; stopped: 'lease-lost' | null }> {
+  ): Promise<ScanResult> {
     const counts: Counts = {};
     let cursor: Cursor = null;
     let seen = 0;
@@ -320,6 +428,20 @@ export class WithdrawalReconcilerService {
 
       case 'retry': {
         const attempt = row.reconcileAttempts + 1;
+        const capped = this.capReached(kind, row, verdict, attempt, config);
+        if (capped) {
+          return this.applyVerdict(
+            kind,
+            row,
+            {
+              kind: 'review',
+              reason: capped,
+              detail: `${verdict.detail} attempt=${attempt}`,
+            },
+            now,
+            config,
+          );
+        }
         const backoffDue = new Date(
           now.getTime() +
             reconcileBackoffMs(
@@ -332,7 +454,7 @@ export class WithdrawalReconcilerService {
           verdict.dueBy && verdict.dueBy < backoffDue
             ? verdict.dueBy
             : backoffDue;
-        await this.scheduleNextLook(kind, row.id, nextAt);
+        await this.scheduleNextLook(kind, row.id, nextAt, verdict.noBalance);
         const detail = `${verdict.detail} attempt=${attempt} next=${nextAt.toISOString()}`;
         if (verdict.action === 'error')
           this.logger.error(line('error', detail));
@@ -361,27 +483,103 @@ export class WithdrawalReconcilerService {
     }
   }
 
+  /**
+   * The review reason when this inconclusive look is one too many, else null. Buys and charges stop after
+   * RECONCILE_MAX_ATTEMPTS looks; a crypto withdrawal after RECONCILE_NO_BALANCE_MAX_LOOKS looks that found it final with
+   * no balance line (B79). Fiat and other crypto looks keep their backoff, as before. O(1).
+   */
+  private capReached(
+    kind: Kind,
+    row: ScanRow,
+    verdict: Extract<Verdict, { kind: 'retry' }>,
+    attempt: number,
+    config: ReconcileSettings,
+  ): ReviewReason | null {
+    switch (kind) {
+      case 'buy':
+      case 'charge':
+        return attempt >= config.maxAttempts
+          ? 'still-open-after-max-attempts'
+          : null;
+      case 'crypto':
+        return verdict.noBalance &&
+          (row.reconcileNoBalanceLooks ?? 0) + 1 >= config.noBalanceMaxLooks
+          ? 'no-balance-after-max-looks'
+          : null;
+      case 'fiat':
+        return null;
+      default: {
+        const unreachable: never = kind;
+        throw new Error(`Unhandled reconcile kind ${String(unreachable)}`);
+      }
+    }
+  }
+
   private async scheduleNextLook(
     kind: Kind,
     id: string,
     nextReconcileAt: Date,
+    noBalance = false,
   ): Promise<void> {
     const where = { id, needsReview: false };
     const data = { reconcileAttempts: { increment: 1 }, nextReconcileAt };
-    if (kind === 'fiat')
-      await this.prisma.fiatTransaction.updateMany({ where, data });
-    else await this.prisma.cryptoTransaction.updateMany({ where, data });
+    switch (kind) {
+      case 'fiat':
+        await this.prisma.fiatTransaction.updateMany({ where, data });
+        return;
+      case 'crypto':
+        await this.prisma.cryptoTransaction.updateMany({
+          where,
+          data: noBalance
+            ? { ...data, reconcileNoBalanceLooks: { increment: 1 } }
+            : data,
+        });
+        return;
+      case 'buy':
+        await this.prisma.cryptoTradeTransaction.updateMany({ where, data });
+        return;
+      case 'charge':
+        await this.prisma.pendingCharge.updateMany({
+          where: { id, status: PendingChargeStatus.OPEN },
+          data,
+        });
+        return;
+      default: {
+        const unreachable: never = kind;
+        throw new Error(`Unhandled reconcile kind ${String(unreachable)}`);
+      }
+    }
   }
 
   /** True when this call set the flag (it was not set before). */
-  private flagForReview(
+  private async flagForReview(
     kind: Kind,
     id: string,
     reviewReason: ReviewReason,
   ): Promise<boolean> {
-    return kind === 'fiat'
-      ? flagFiatForReview(this.prisma, id, reviewReason)
-      : flagCryptoForReview(this.prisma, id, reviewReason);
+    switch (kind) {
+      case 'fiat':
+        return flagFiatForReview(this.prisma, id, reviewReason);
+      case 'crypto':
+        return flagCryptoForReview(this.prisma, id, reviewReason);
+      case 'buy':
+        return flagTradeForReview(this.prisma, id, reviewReason);
+      case 'charge': {
+        const { count } = await this.prisma.pendingCharge.updateMany({
+          where: { id, status: PendingChargeStatus.OPEN },
+          data: {
+            status: PendingChargeStatus.NEEDS_REVIEW,
+            reviewReason,
+            closedAt: new Date(),
+          },
+        });
+        return count === 1;
+      }
+      default: {
+        const unreachable: never = kind;
+        throw new Error(`Unhandled reconcile kind ${String(unreachable)}`);
+      }
+    }
   }
 
   // -------------------------------------------------------------------------------------------------------------------
@@ -663,6 +861,7 @@ export class WithdrawalReconcilerService {
         kind: 'retry',
         action: 'left-unclear',
         detail: 'reason=no-balance-for-token',
+        noBalance: true,
       };
     }
     const moved = await applyWalletEvent(
@@ -769,5 +968,152 @@ export class WithdrawalReconcilerService {
       );
     }
     return claimed;
+  }
+
+  // -------------------------------------------------------------------------------------------------------------------
+  // Quidax buys (B70)
+  // -------------------------------------------------------------------------------------------------------------------
+
+  /** Re-fetches the order and applies it through syncQuidaxBuy, the webhook's own path. */
+  private async reconcileBuyRow(
+    row: CryptoTradeTransaction,
+    now: Date,
+  ): Promise<Verdict> {
+    const synced = await syncQuidaxBuy(
+      {
+        prisma: this.prisma,
+        notifications: this.notifications,
+        logger: this.logger,
+        quidax: this.quidax,
+      },
+      row,
+      now,
+    );
+    if (synced.kind === 'unclear') {
+      return {
+        kind: 'retry',
+        action: 'left-unclear',
+        detail: `reason=${synced.reason}`,
+      };
+    }
+    const { status, moved, review } = synced.result;
+    // Already flagged by the apply (needs_attention, a mismatch, a conflicting final status): the row leaves the scan.
+    if (review) return { kind: 'review', reason: review };
+    if (isFinalTradeStatus(status)) {
+      return {
+        kind: 'closed',
+        action: !moved ? 'already-closed' : finalBuyAction(status),
+        detail: `status=${status}`,
+      };
+    }
+    return { kind: 'retry', action: 'left-open', detail: `status=${status}` };
+  }
+
+  // -------------------------------------------------------------------------------------------------------------------
+  // Flutterwave charges seen but not final (B73 / B78)
+  // -------------------------------------------------------------------------------------------------------------------
+
+  /**
+   * Verifies the charge again. Successful: credited (or parked) through creditVerifiedCharge, the webhook's own
+   * claim-once path, then the record is closed. Final failure: closed. Anything else: looked at again later.
+   */
+  private async reconcileChargeRow(row: PendingCharge): Promise<Verdict> {
+    const chargeId = row.providerTransactionId;
+    let verified: Awaited<ReturnType<FlutterWaveService['verifyTransaction']>>;
+    try {
+      verified = await this.flutterWave.verifyTransaction(chargeId);
+    } catch (error) {
+      return {
+        kind: 'retry',
+        action: 'left-unclear',
+        detail: `charge=${chargeId} reason=verify-failed:${redactForLog(error).replace(/\s+/g, '-')}`,
+      };
+    }
+    if (String(verified.id) !== chargeId) {
+      return {
+        kind: 'retry',
+        action: 'left-unclear',
+        detail: `charge=${chargeId} reason=a-different-charge-came-back`,
+      };
+    }
+
+    const outcome = classifyChargeStatus(verified.status);
+    switch (outcome) {
+      case 'not-final':
+        await this.prisma.pendingCharge.updateMany({
+          where: { id: row.id, status: PendingChargeStatus.OPEN },
+          data: { lastProviderStatus: verified.status },
+        });
+        return {
+          kind: 'retry',
+          action: 'left-open',
+          detail: `charge=${chargeId} status=${verified.status}`,
+        };
+      case 'final-no-credit': {
+        const closed = await closePendingCharge(
+          this.prisma,
+          chargeId,
+          PendingChargeStatus.FAILED,
+          verified.status,
+        );
+        return {
+          kind: 'closed',
+          action: closed ? 'failed' : 'already-closed',
+          detail: `charge=${chargeId} status=${verified.status}`,
+        };
+      }
+      case 'credit': {
+        const result = await creditVerifiedCharge(
+          {
+            prisma: this.prisma,
+            notifications: this.notifications,
+            logger: this.logger,
+          },
+          verified,
+          null,
+        );
+        const closed = await closePendingCharge(
+          this.prisma,
+          chargeId,
+          pendingChargeStatusFor(result),
+          verified.status,
+        );
+        const action =
+          result.outcome === 'credited'
+            ? 'credited'
+            : result.outcome === 'parked'
+              ? 'parked'
+              : 'already-closed';
+        return {
+          kind: 'closed',
+          action: closed ? action : 'already-closed',
+          detail: `charge=${chargeId} outcome=${result.outcome}`,
+        };
+      }
+      default: {
+        const unreachable: never = outcome;
+        throw new Error(`Unhandled charge outcome ${String(unreachable)}`);
+      }
+    }
+  }
+}
+
+function finalBuyAction(
+  status: TransactionStatus,
+): 'completed' | 'failed' | 'cancelled' {
+  switch (status) {
+    case TransactionStatus.COMPLETED:
+      return 'completed';
+    case TransactionStatus.CANCELLED:
+      return 'cancelled';
+    case TransactionStatus.FAILED:
+      return 'failed';
+    case TransactionStatus.PENDING:
+    case TransactionStatus.PROCESSING:
+      throw new Error(`Buy status ${status} is not final`);
+    default: {
+      const unreachable: never = status;
+      throw new Error(`Unhandled buy status ${String(unreachable)}`);
+    }
   }
 }

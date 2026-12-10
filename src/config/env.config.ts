@@ -119,18 +119,23 @@ export function reconcileConfig() {
       positiveIntFromEnv('RECONCILE_BACKOFF_BASE_MINUTES', 5) * MINUTE_MS,
     backoffMaxMs:
       positiveIntFromEnv('RECONCILE_BACKOFF_MAX_HOURS', 6) * HOUR_MS,
+    /**
+     * Buys (B70) and charges (B73) still open after this many inconclusive looks go to a person. With the default backoff
+     * (5 min doubling, capped at 6 h) 12 looks span about 40 hours. Withdrawals are not capped: they keep their backoff.
+     */
+    maxAttempts: positiveIntFromEnv('RECONCILE_MAX_ATTEMPTS', 12),
+    /**
+     * B79: a crypto withdrawal OpenXSwitch reports final, but with no balance line to settle it against, goes to a person
+     * after this many such looks.
+     */
+    noBalanceMaxLooks: positiveIntFromEnv('RECONCILE_NO_BALANCE_MAX_LOOKS', 6),
   };
 }
 
 /**
- * KYC tier limits (B38). A Quidax buy is paid by the customer's own bank transfer to a single-use account. Quidax
- * documents no expiry for that account (only a `buy_transaction.account_expired` webhook, which we do not receive yet),
- * and nothing moves our buy rows out of PENDING, so an unpaid buy would otherwise hold limit headroom for the rest of the
- * day and month (M2). A PENDING buy counts only this long after it was placed.
+ * B44: how long the country payment config (fiat_currency_configs) is served from memory before it is read again. The
+ * admin edits the table directly, so a change reaches every instance within this time.
  */
-export function limitsConfig() {
-  return {
-    buyPendingCountsMs:
-      positiveIntFromEnv('BUY_PENDING_COUNTS_MINUTES', 60) * MINUTE_MS,
-  };
+export function countryConfigCacheMs(): number {
+  return positiveIntFromEnv('COUNTRY_CONFIG_CACHE_SECONDS', 30) * 1000;
 }

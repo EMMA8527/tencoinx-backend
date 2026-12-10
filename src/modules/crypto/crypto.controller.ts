@@ -1,10 +1,30 @@
-import { Body, Controller, Get, HttpCode, HttpStatus, Param, Post, Query, Req, UseGuards } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  HttpCode,
+  HttpStatus,
+  Param,
+  Post,
+  Query,
+  Req,
+  UseGuards,
+} from '@nestjs/common';
 import { CryptoService } from './crypto.service';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { GetWalletsDto, GetTokensDto, GetAssetsDto } from './dto/wallets.dto';
 import { AuthGuard } from 'src/common/guards/auth.guard';
-import { EstimateWithdrawFeeDto, GetWithdrawAssetsDto } from './dto/withdraw.dto';
-import { BuyCryptoDto, SellCryptoDto, GetTradeQuoteDto, GetTradeRatesDto, GetTradeAssetsDto } from './dto/crypto-trade.dto';
+import {
+  EstimateWithdrawFeeDto,
+  GetWithdrawAssetsDto,
+} from './dto/withdraw.dto';
+import {
+  BuyCryptoDto,
+  SellCryptoDto,
+  GetTradeQuoteDto,
+  GetTradeRatesDto,
+  GetTradeAssetsDto,
+} from './dto/crypto-trade.dto';
 import { CryptoTransactionHistoryQueryDto } from './dto/crypto-transaction.dto';
 import { type AuthRequest } from 'src/common/types/guards.types';
 import { UserPinGuard } from 'src/common/guards/pin.guard';
@@ -19,11 +39,10 @@ import { TradeableAssetService } from 'src/services/tradeable-asset/tradeable-as
 @ApiBearerAuth('session-token')
 @UseGuards(AuthGuard)
 export class CryptoController {
-
   constructor(
     private readonly cryptoService: CryptoService,
     private readonly tradeableAssetService: TradeableAssetService,
-  ) { }
+  ) {}
 
   @Get('trade-assets')
   @HttpCode(HttpStatus.OK)
@@ -47,7 +66,14 @@ export class CryptoController {
   @ApiOperation({ summary: 'Get crypto trade transaction history (buy/sell)' })
   getTradeTransactions(
     @Req() req: AuthRequest,
-    @Query() query: { type?: string; status?: string; period?: string; search?: string; limit?: number },
+    @Query()
+    query: {
+      type?: string;
+      status?: string;
+      period?: string;
+      search?: string;
+      limit?: number;
+    },
   ) {
     return this.cryptoService.getTradeTransactions(req, query);
   }
@@ -65,10 +91,7 @@ export class CryptoController {
   @Get('assets')
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({ summary: 'Get user assets' })
-  getAssets(
-    @Req() req: AuthRequest,
-    @Body() dto: GetAssetsDto,
-  ) {
+  getAssets(@Req() req: AuthRequest, @Query() dto: GetAssetsDto) {
     return this.cryptoService.getAssets(req, dto);
   }
 
@@ -76,19 +99,14 @@ export class CryptoController {
   @HttpCode(HttpStatus.CREATED)
   @RequirePlatformFeature('cryptoDepositsEnabled')
   @ApiOperation({ summary: 'Get user wallets' })
-  getWallets(
-    @Req() req: AuthRequest,
-    @Query() dto: GetWalletsDto,
-  ) {
+  getWallets(@Req() req: AuthRequest, @Query() dto: GetWalletsDto) {
     return this.cryptoService.getWallets(req, dto);
   }
 
   @Get('withdraw/assets')
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({ summary: 'Get user withdrawable assets' })
-  getWithdrawableAssets(
-    @Req() req: AuthRequest,
-  ) {
+  getWithdrawableAssets(@Req() req: AuthRequest) {
     return this.cryptoService.getWithdrawableAssets(req);
   }
 
@@ -108,39 +126,30 @@ export class CryptoController {
   @RequirePlatformFeature('cryptoWithdrawalsEnabled')
   @WithdrawalRateLimit('crypto')
   @ApiOperation({ summary: 'Withdraw user assets' })
-  withdrawAssets(
-    @Req() req: AuthRequest,
-    @Body() dto: GetWithdrawAssetsDto,
-  ) {
+  withdrawAssets(@Req() req: AuthRequest, @Body() dto: GetWithdrawAssetsDto) {
     return this.cryptoService.withdrawAssets(req, dto);
   }
 
   @Get('tokens-with-chains')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Get Supported tokens' })
-  getSupportedTokens(
-    @Query() dto: GetTokensDto,
-  ) {
+  getSupportedTokens(@Query() dto: GetTokensDto) {
     return this.cryptoService.getSupportedTokens(dto);
   }
 
   @Get('trade-quote')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Calculate trade quote for buy or sell using live prices' })
-  getTradeQuote(
-    @Req() req: AuthRequest,
-    @Query() dto: GetTradeQuoteDto,
-  ) {
+  @ApiOperation({
+    summary: 'Calculate trade quote for buy or sell using live prices',
+  })
+  getTradeQuote(@Req() req: AuthRequest, @Query() dto: GetTradeQuoteDto) {
     return this.cryptoService.getTradeQuote(req, dto);
   }
 
   @Get('trade-rates')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Get trade rates for currency' })
-  getTradeRates(
-    @Req() req: AuthRequest,
-    @Query() dto: GetTradeRatesDto,
-  ) {
+  getTradeRates(@Req() req: AuthRequest, @Query() dto: GetTradeRatesDto) {
     return this.cryptoService.getTradeRates(req, dto);
   }
 
@@ -149,10 +158,7 @@ export class CryptoController {
   @UseGuards(UserPhoneVerificationGuard, UserPinGuard)
   @RequirePlatformFeature('tradingEnabled')
   @ApiOperation({ summary: 'Buy Crypto' })
-  buyCrypto(
-    @Req() req: AuthRequest,
-    @Body() dto: BuyCryptoDto,
-  ) {
+  buyCrypto(@Req() req: AuthRequest, @Body() dto: BuyCryptoDto) {
     return this.cryptoService.buyCrypto(req, dto);
   }
 
@@ -161,11 +167,7 @@ export class CryptoController {
   @UseGuards(UserPhoneVerificationGuard, UserPinGuard)
   @RequirePlatformFeature('tradingEnabled')
   @ApiOperation({ summary: 'Sell Crypto' })
-  sellCrypto(
-    @Req() req: AuthRequest,
-    @Body() dto: SellCryptoDto,
-  ) {
+  sellCrypto(@Req() req: AuthRequest, @Body() dto: SellCryptoDto) {
     return this.cryptoService.sellCrypto(req, dto);
   }
 }
-

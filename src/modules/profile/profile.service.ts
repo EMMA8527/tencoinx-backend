@@ -861,6 +861,12 @@ export class ProfileService {
           where: { userId },
           data: { pushNotificationToken: token, updatedAt: now },
         });
+        // Registering a token is the app asking for push, so push is turned on: but only while the customer has never
+        // chosen for themselves. Once they switch it off (or on) in settings, a later registration leaves it alone.
+        await tx.userProfile.updateMany({
+          where: { userId, pushPreferenceSetAt: null },
+          data: { pushNotificationEnable: true },
+        });
       });
 
     try {
@@ -904,6 +910,8 @@ export class ProfileService {
       data: {
         ...(dto.pushNotificationEnable !== undefined && {
           pushNotificationEnable: dto.pushNotificationEnable,
+          // The customer's own choice: token registration no longer turns push on for them.
+          pushPreferenceSetAt: new Date(),
         }),
         ...(dto.emailNotificationEnable !== undefined && {
           emailNotificationEnable: dto.emailNotificationEnable,

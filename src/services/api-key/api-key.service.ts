@@ -19,13 +19,19 @@ export interface ApiKeyConfig {
   yellowcardApiKey: string;
   yellowcardSecretKey: string;
   quidaxPrivateKey: string;
+  quidaxWebhookSecret: string;
+  coinmarketcapApiKey: string;
   termiiBaseUrl: string;
   termiiApiKey: string;
   termiiSenderId: string;
 }
 
 /** Providers that send us webhooks. */
-export type WebhookProvider = 'flutterWave' | 'openxswitch' | 'dojah';
+export type WebhookProvider =
+  | 'flutterWave'
+  | 'openxswitch'
+  | 'dojah'
+  | 'quidax';
 
 export interface PublicSettings {
   dojah_widget_id: string | null;
@@ -54,6 +60,8 @@ type ProviderSettings = Pick<
   | 'yellowcardApiKey'
   | 'yellowcardSecretKey'
   | 'quidaxPrivateKey'
+  | 'quidaxWebhookSecret'
+  | 'coinmarketcapApiKey'
   | 'termiiBaseUrl'
   | 'termiiApiKey'
   | 'termiiSenderId'
@@ -116,6 +124,9 @@ export class ApiKeyService {
         doc?.quidaxPrivateKey,
         process.env.QUIDAX_PRIVATE_KEY,
       ),
+      // No environment fallback: a webhook secret or paid API key lives in the settings record only.
+      quidaxWebhookSecret: firstSet(doc?.quidaxWebhookSecret),
+      coinmarketcapApiKey: firstSet(doc?.coinmarketcapApiKey),
       termiiBaseUrl: firstSet(
         doc?.termiiBaseUrl,
         process.env.TERMII_BASE_URL,
@@ -179,6 +190,12 @@ export class ApiKeyService {
   async getQuidaxConfig(): Promise<{ privateKey: string }> {
     const keys = await this.getApiKeys();
     return { privateKey: keys.quidaxPrivateKey };
+  }
+
+  /** The CoinMarketCap pro API key (B21); '' when none is set, and market data then uses the keyless endpoint. */
+  async getCoinMarketCapApiKey(): Promise<string> {
+    const keys = await this.getApiKeys();
+    return keys.coinmarketcapApiKey;
   }
 
   async getTermiiConfig(): Promise<{

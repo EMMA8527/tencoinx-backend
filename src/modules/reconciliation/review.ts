@@ -1,8 +1,9 @@
 import type { Prisma } from '@prisma/client';
 
 /**
- * Why a withdrawal was taken out of the automatic paths for a person (FiatTransaction/CryptoTransaction.reviewReason).
- * Shared by the reconciler, the transfer webhook (paid-after-refund, B42) and the crypto webhook (unknown status, B41).
+ * Why a row was taken out of the automatic paths for a person (FiatTransaction / CryptoTransaction /
+ * CryptoTradeTransaction.reviewReason, PendingCharge.reviewReason). Shared by the reconciler, the transfer webhook
+ * (paid-after-refund, B42), the crypto webhook (unknown status, B41) and the Quidax webhook (B70).
  */
 export type ReviewReason =
   | 'no-record-not-a-bank-transfer'
@@ -13,11 +14,23 @@ export type ReviewReason =
   | 'transfer-id-points-at-another-reference'
   | 'paid-after-refund'
   | 'transaction-not-ours'
-  | 'unknown-provider-status';
+  | 'unknown-provider-status'
+  /** B79: OpenXSwitch says final, but RECONCILE_NO_BALANCE_MAX_LOOKS looks found no balance line to settle it with. */
+  | 'no-balance-after-max-looks'
+  /** B70/B73: still not final after RECONCILE_MAX_ATTEMPTS looks. */
+  | 'still-open-after-max-attempts'
+  /** B70: Quidax says needs_attention (paid, but the payout or the deposit failed on its side). */
+  | 'provider-needs-attention'
+  /** B70: a status we have no mapping for (or one whose meaning for a buy is undocumented, swap_reversed). */
+  | 'provider-status-unrecognised'
+  /** B70: the fetched order does not match ours (reference, id, side, currencies or amount). */
+  | 'provider-record-mismatch'
+  /** B70: Quidax reports a final status other than the final status we already recorded. */
+  | 'conflicting-final-status';
 
 type ReviewDb = Pick<
   Prisma.TransactionClient,
-  'fiatTransaction' | 'cryptoTransaction'
+  'fiatTransaction' | 'cryptoTransaction' | 'cryptoTradeTransaction'
 >;
 
 /**
@@ -64,6 +77,19 @@ export async function flagCryptoForReview(
   reviewReason: ReviewReason,
 ): Promise<boolean> {
   const { count } = await db.cryptoTransaction.updateMany({
+    where: { id, ...flaggableWhere(reviewReason) },
+    data: { needsReview: true, reviewReason },
+  });
+  return count === 1;
+}
+
+/** As flagFiatForReview, for crypto buy and sell trades (B70). The status is left as it is, so the trade still counts. */
+export async function flagTradeForReview(
+  db: Pick<Prisma.TransactionClient, 'cryptoTradeTransaction'>,
+  id: string,
+  reviewReason: ReviewReason,
+): Promise<boolean> {
+  const { count } = await db.cryptoTradeTransaction.updateMany({
     where: { id, ...flaggableWhere(reviewReason) },
     data: { needsReview: true, reviewReason },
   });

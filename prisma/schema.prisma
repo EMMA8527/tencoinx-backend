@@ -223,14 +223,17 @@ model UserProfile {
   notificationToken          String?   @map("notification_token")
   pushNotificationToken      String?   @map("push_notification_token")
 
-  pushNotificationEnable        Boolean @default(false) @map("push_notification_enable")
-  emailNotificationEnable       Boolean @default(true) @map("email_notification_enable")
-  transactionNotificationEnable Boolean @default(true) @map("transaction_notification_enable")
-  loginNotificationEnable       Boolean @default(true) @map("login_notification_enable")
-  isUnderReview                 Boolean @default(false) @map("is_under_review")
-  reviewMessage                 String? @map("review_message")
-  payTermsAccepted              Boolean @default(false) @map("pay_terms_accepted")
-  cardTermsAccepted             Boolean @default(false) @map("card_terms_accepted")
+  pushNotificationEnable        Boolean   @default(false) @map("push_notification_enable")
+  // When the customer last chose push on or off themselves (PATCH settings). Registering a push token turns push on only
+  // while this is null: the phone's own permission prompt asked them, and their explicit choice always wins over it.
+  pushPreferenceSetAt           DateTime? @map("push_preference_set_at") @db.Timestamptz
+  emailNotificationEnable       Boolean   @default(true) @map("email_notification_enable")
+  transactionNotificationEnable Boolean   @default(true) @map("transaction_notification_enable")
+  loginNotificationEnable       Boolean   @default(true) @map("login_notification_enable")
+  isUnderReview                 Boolean   @default(false) @map("is_under_review")
+  reviewMessage                 String?   @map("review_message")
+  payTermsAccepted              Boolean   @default(false) @map("pay_terms_accepted")
+  cardTermsAccepted             Boolean   @default(false) @map("card_terms_accepted")
 
   hasVirtualAccount     Boolean @default(false) @map("has_virtual_account")
   hasMobileMoneyAccount Boolean @default(false) @map("has_mobile_money_account")
@@ -392,7 +395,9 @@ model CryptoWallet {
   cryptoWalletAssets CryptoWalletAsset[]
   cryptoTransactions CryptoTransaction[]
 
-  @@index([userId])
+  // B74: one wallet per customer and chain. `chain` is stored lower-case (crypto/lib/chains.ts), so the plain unique
+  // index also stops "TRON" next to "tron". It leads with userId, so it also serves lookups by customer.
+  @@unique([userId, chain])
   @@index([walletId])
   @@map("crypto_wallets")
 }
@@ -675,10 +680,13 @@ model CryptoTransaction {
 
   // Withdrawal reconciliation (B35). Rows are scanned when due; every inconclusive look pushes the next one out
   // (exponential, capped). needsReview takes a row out of the scan for good: a person must settle it.
-  reconcileAttempts Int      @default(0) @map("reconcile_attempts")
-  nextReconcileAt   DateTime @default(now()) @map("next_reconcile_at") @db.Timestamptz
-  needsReview       Boolean  @default(false) @map("needs_review")
-  reviewReason      String?  @map("review_reason")
+  reconcileAttempts       Int      @default(0) @map("reconcile_attempts")
+  nextReconcileAt         DateTime @default(now()) @map("next_reconcile_at") @db.Timestamptz
+  needsReview             Boolean  @default(false) @map("needs_review")
+  reviewReason            String?  @map("review_reason")
+  // B79: reconciler looks that found the withdrawal final at OpenXSwitch but no balance line to settle it with. After
+  // RECONCILE_NO_BALANCE_MAX_LOOKS of them the row goes to a person.
+  reconcileNoBalanceLooks Int      @default(0) @map("reconcile_no_balance_looks")
 
   createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz
   updatedAt DateTime? @updatedAt @map("updated_at") @db.Timestamptz
@@ -850,6 +858,8 @@ enum UnmatchedDepositReason {
   SETTLED_AMOUNT_INVALID
   /// The amount charged has more than 2 decimals (B42): never rounded into a different amount.
   AMOUNT_PRECISION
+  /// The customer deleted their account: the money is theirs, but nobody can use the wallet, so a person returns it.
+  ACCOUNT_CLOSED
 }
 
 enum UnmatchedDepositStatus {
@@ -888,6 +898,57 @@ model UnmatchedDeposit {
   @@index([status, createdAt])
   @@index([userId])
   @@map("unmatched_deposits")
+}
+
+enum PendingChargeStatus {
+  /// Seen, not final yet: the requery looks again when due.
+  OPEN
+  /// Final and successful: credited through the deposit path (or found already credited).
+  CREDITED
+  /// Final and successful, but parked in unmatched_deposits for a person (B37).
+  PARKED
+  /// Final failure (failed, cancelled, error): nothing arrived.
+  FAILED
+  /// Still not final after RECONCILE_MAX_ATTEMPTS looks: a person decides.
+  NEEDS_REVIEW
+}
+
+/// B73 / B78: a Flutterwave charge we were told about (charge.completed) but could not settle yet, because the verified
+/// charge was not final, or the verify call itself failed. Without it, a charge still pending after Flutterwave's last
+/// retry was never looked at again. Only the provider id is kept: every fact is fetched again from the verify endpoint,
+/// and a successful charge is credited through the same claim-once path as the webhook (charge-deposit.ts).
+model PendingCharge {
+  id                    String              @id @default(uuid(7)) @db.Uuid
+  provider              String
+  providerTransactionId String              @map("provider_transaction_id")
+  status                PendingChargeStatus @default(OPEN)
+  // The last status the verify endpoint reported ("pending", ...), or "verify-unavailable"; for the person reviewing.
+  lastProviderStatus    String              @map("last_provider_status")
+  reconcileAttempts     Int                 @default(0) @map("reconcile_attempts")
+  nextReconcileAt       DateTime            @default(now()) @map("next_reconcile_at") @db.Timestamptz
+  reviewReason          String?             @map("review_reason")
+  closedAt              DateTime?           @map("closed_at") @db.Timestamptz
+  createdAt             DateTime            @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt             DateTime?           @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@unique([provider, providerTransactionId])
+  // The requery's scan of open records that are due.
+  @@index([status, nextReconcileAt, id])
+  @@map("pending_charges")
+}
+
+/// Webhook deliveries already handled, so a replay is answered without calling the provider again (B70: Quidax asks
+/// for event + data.public_id). Written only after the event was handled, so a delivery that failed is never skipped.
+/// Correctness never rests on this table: every state change is claim-once on its own row.
+model WebhookReceipt {
+  id         String   @id @default(uuid(7)) @db.Uuid
+  provider   String
+  event      String
+  subjectId  String   @map("subject_id")
+  receivedAt DateTime @default(now()) @map("received_at") @db.Timestamptz
+
+  @@unique([provider, event, subjectId])
+  @@map("webhook_receipts")
 }
 
 model Notification {
@@ -991,7 +1052,12 @@ model PlatformSetting {
   yellowcardSecretKey String? @map("yellowcard_secret_key")
 
   // Quidax Ramp
-  quidaxPrivateKey String? @map("quidax_private_key")
+  quidaxPrivateKey    String? @map("quidax_private_key")
+  // Signs Ramp webhooks: HMAC-SHA256 of the raw body, in X-Ramp-Signature (B70)
+  quidaxWebhookSecret String? @map("quidax_webhook_secret")
+
+  // CoinMarketCap pro API key (B21, D-007). Without it market data uses the keyless endpoint, then the Markets table.
+  coinmarketcapApiKey String? @map("coinmarketcap_api_key")
 
   // Termii
   termiiBaseUrl  String? @map("termii_base_url")
@@ -1196,16 +1262,32 @@ model CryptoTradeTransaction {
   completed   Boolean   @default(false)
   completedAt DateTime? @map("completed_at") @db.Timestamptz
 
+  // B70: Quidax's own status, exactly as last fetched from its API (never from a webhook body), and when that was.
+  providerStatus   String?   @map("provider_status")
+  providerSyncedAt DateTime? @map("provider_synced_at") @db.Timestamptz
+
+  // B70 requery (the withdrawal reconciler's machinery): open buys are re-fetched when due; every inconclusive look pushes
+  // the next one out, and after RECONCILE_MAX_ATTEMPTS, or anything that cannot fix itself, needsReview sends it to a
+  // person. A flagged buy keeps its status, so it still counts toward limits.
+  reconcileAttempts Int      @default(0) @map("reconcile_attempts")
+  nextReconcileAt   DateTime @default(now()) @map("next_reconcile_at") @db.Timestamptz
+  needsReview       Boolean  @default(false) @map("needs_review")
+  reviewReason      String?  @map("review_reason")
+
   createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz
   updatedAt DateTime? @updatedAt @map("updated_at") @db.Timestamptz
 
   userId String @map("user_id") @db.Uuid
   user   User   @relation(fields: [userId], references: [id], onDelete: Restrict)
 
+  // Quidax's merchant_reference for the order. One order per reference: the webhook and the requery find the trade by it.
+  @@unique([sequenceId])
   @@index([userId, createdAt])
   @@index([type, createdAt])
   @@index([status, createdAt])
   @@index([createdAt])
+  // The requery's scan of open buys that are due (B70).
+  @@index([type, status, needsReview, nextReconcileAt, id])
   @@map("crypto_trade_transactions")
 }
 

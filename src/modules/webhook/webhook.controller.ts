@@ -5,6 +5,7 @@ import {
   parseDojahWebhook,
   parseFlutterWaveWebhook,
   parseOpenXSwitchWebhook,
+  parseQuidaxWebhook,
 } from './dto/webhook.dto';
 import { SignedWebhook } from './webhook-signature.guard';
 
@@ -43,5 +44,13 @@ export class WebhookController {
   @ApiOperation({ summary: 'Dojah identity / KYC widget webhook' })
   handleDojahWebhook(@Body() body: unknown) {
     return this.webhookService.handleDojahWebhook(parseDojahWebhook(body));
+  }
+
+  @Post('quidax')
+  @HttpCode(HttpStatus.OK)
+  @SignedWebhook('quidax')
+  @ApiOperation({ summary: 'Quidax Ramp buy webhook (B70)' })
+  handleQuidaxWebhook(@Body() body: unknown) {
+    return this.webhookService.handleQuidaxWebhook(parseQuidaxWebhook(body));
   }
 }

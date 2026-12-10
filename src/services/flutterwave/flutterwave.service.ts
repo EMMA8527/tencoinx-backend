@@ -20,7 +20,6 @@ import {
 import {
   FlutterWaveJson,
   FlutterWavePaymentMethodType,
-  FlutterWaveVirtualAccountResponseData,
   FlutterWaveVerifiedTransaction,
   FlutterWaveVerifiedTransfer,
   type FlutterWaveBank,
@@ -263,9 +262,9 @@ export class FlutterWaveService {
     return data
       .map((item) => this.asRecord(item))
       .map((bank) => ({
-        id: Number(bank.id ?? 0),
-        code: String(bank.code ?? ''),
-        name: String(bank.name ?? ''),
+        id: Number(this.scalarText(bank.id) ?? 0),
+        code: this.scalarText(bank.code) ?? '',
+        name: this.scalarText(bank.name) ?? '',
       }))
       .filter((bank) => bank.code && bank.name);
   }
@@ -398,9 +397,7 @@ export class FlutterWaveService {
       body.nin = input.nin;
     }
 
-    const payload: { data: FlutterWaveVirtualAccountResponseData } =
-      await this.post('/virtual-account-numbers', body);
-
+    const payload = await this.post('/virtual-account-numbers', body);
     const data = this.asRecord(payload.data);
 
     const accountNumber = this.pickString(data.account_number);
@@ -415,11 +412,11 @@ export class FlutterWaveService {
         this.pickString(data.order_ref, data.flw_ref) ?? input.txRef,
       accountNumber,
       accountName:
-        payload?.data?.note?.split('to')[1] ||
+        this.pickString(data.note)?.split('to')[1] ||
         `${input.firstName} ${input.lastName}`.trim(),
       bankName: this.pickString(data.bank_name) ?? 'FlutterWave',
       flwRef: this.pickString(data.flw_ref),
-      metaData: payload.data,
+      metaData: jsonObject(data),
     };
   }
 
@@ -430,7 +427,7 @@ export class FlutterWaveService {
       const countryCode = normalizeCountryCode(input.countryCode);
       const currency = input.currency.trim().toUpperCase();
       const accountBank =
-        input.type === 'bank_transfer'
+        input.type === FlutterWavePaymentMethodType.BANK_TRANSFER
           ? this.normalizeBankCode(input.bankCode ?? '')
           : this.resolveMobileMoneyBankCode(
               countryCode,
@@ -453,7 +450,10 @@ export class FlutterWaveService {
         body.callback_url = callbackUrl;
       }
 
-      if (input.type === 'mobile_money' && countryCode === 'KE') {
+      if (
+        input.type === FlutterWavePaymentMethodType.MOBILE_MONEY &&
+        countryCode === 'KE'
+      ) {
         body.meta = {
           sender: input.senderName ?? input.beneficiaryName,
           sender_country: input.senderCountry ?? countryCode,
@@ -615,7 +615,10 @@ export class FlutterWaveService {
     if (!amount.isPositive() || amount.isZero() || amount.decimalPlaces() > 2) {
       throw new BadRequestException('Invalid payout amount');
     }
-    if (type === 'mobile_money' && !amount.isInteger()) {
+    if (
+      type === FlutterWavePaymentMethodType.MOBILE_MONEY &&
+      !amount.isInteger()
+    ) {
       throw new BadRequestException(
         'Mobile money payouts must be a whole amount',
       );
@@ -642,7 +645,10 @@ export class FlutterWaveService {
     return this.send('GET', path, config);
   }
 
-  private async post(path: string, body: FlutterWaveJson): Promise<any> {
+  private async post(
+    path: string,
+    body: FlutterWaveJson,
+  ): Promise<FlutterWaveJson> {
     const config = await this.getResolvedConfig();
     this.assertConfigured(config.secretKey);
     return this.send('POST', path, config, body);
@@ -680,10 +686,11 @@ export class FlutterWaveService {
     response: Response,
     path: string,
   ): Promise<FlutterWaveJson> {
+    // A body that is not a JSON object (empty, an HTML error page, null) reads as {}: nothing in it is trusted.
     const payload = cleanJson(
-      (await response.json().catch(() => ({}))) as FlutterWaveJson,
+      this.asRecord(await response.json().catch(() => null)),
     );
-    const status = String(payload.status ?? '').toLowerCase();
+    const status = (this.pickString(payload.status) ?? '').toLowerCase();
 
     if (!response.ok || status === 'error') {
       this.logger.warn(
@@ -724,6 +731,13 @@ export class FlutterWaveService {
       : undefined;
   }
 
+  /** A string or a finite number as text; anything else (an object would print "[object Object]") is undefined. */
+  private scalarText(value: unknown): string | undefined {
+    if (typeof value === 'number' && Number.isFinite(value))
+      return String(value);
+    return this.pickString(value);
+  }
+
   private pickString(...values: unknown[]): string | undefined {
     for (const value of values) {
       if (typeof value === 'string' && value.trim()) {
@@ -732,4 +746,12 @@ export class FlutterWaveService {
     }
     return undefined;
   }
+}
+
+/**
+ * A record parsed from a Flutterwave JSON body, typed for a Prisma JSON column. Sound by construction: everything in it
+ * came out of JSON.parse, so every value is a JSON value. The one cast here stands for that fact.
+ */
+function jsonObject(record: FlutterWaveJson): Prisma.InputJsonObject {
+  return record as Prisma.InputJsonObject;
 }

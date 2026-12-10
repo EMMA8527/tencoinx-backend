@@ -54,6 +54,11 @@ import {
   QuidaxRampTransaction,
 } from 'src/services/quidax/quidax.interfaces';
 import { createHash, randomUUID } from 'node:crypto';
+import type Redis from 'ioredis';
+import { REDIS_CLIENT } from 'src/redis/redis.constants';
+import { acquireLease } from 'src/redis/redis-lock';
+import { canonicalChain } from './lib/chains';
+import { withdrawalReplayGone } from 'src/common/errors/withdrawal-replay-gone';
 import { decimalString, parseDecimal } from 'src/utils/decimal.util';
 import { containsIgnoreCase, equalsIgnoreCase } from 'src/utils/query.util';
 import { bestEffort } from 'src/utils/best-effort.util';
@@ -69,7 +74,49 @@ export interface CryptoPortfolioAsset {
   tokenName: string;
   tokenSymbol: string;
   balance: string;
+  /** Plain decimal, never an exponent (B24): "0.00000001", not "1e-8". */
   balanceInUsd: string;
+}
+
+export interface CryptoPortfolio {
+  assets: CryptoPortfolioAsset[];
+  /** Kept a number for the app (B31): the exact total rounded to cents once, at the boundary. */
+  totalInUsd: number;
+  /** The exact total as a plain decimal string (additive). */
+  totalInUsdExact: string;
+}
+
+/** USD values are shown to 8 places: enough for a satoshi's worth, and never an exponent. */
+const USD_DISPLAY_PLACES = 8;
+
+function usdString(value: Prisma.Decimal): string {
+  return decimalString(
+    value.toDecimalPlaces(USD_DISPLAY_PLACES, Prisma.Decimal.ROUND_HALF_UP),
+  );
+}
+
+/** Stablecoins priced at 1 USD when the price feed has no entry for them. */
+const USD_PEGGED: ReadonlySet<string> = new Set(['USDT', 'USDC', 'USD']);
+
+/** How long the supported token list from OpenXSwitch is reused (it changes when OpenXSwitch adds a chain). */
+const SUPPORTED_TOKENS_TTL_MS = 5 * 60 * 1000;
+
+/** B74: how long one request may hold the right to create a customer's wallet on a chain, and how long others wait. */
+const WALLET_CREATE_LEASE_MS = 45_000;
+const WALLET_CREATE_WAIT_MS = 40_000;
+const WALLET_CREATE_POLL_MS = 150;
+
+/**
+ * The idempotency key sent to OpenXSwitch for a customer's wallet on a chain (B74): the same for every request, so a
+ * retry or a race on another instance gets the wallet OpenXSwitch already made, never a second one. UUID-shaped
+ * (version nibble 5, RFC 4122 variant) from SHA-256, since OpenXSwitch's examples use UUIDs. Pure.
+ */
+export function walletIdempotencyKey(userId: string, chain: string): string {
+  const hex = createHash('sha256')
+    .update(`tcx:crypto-wallet:${userId}:${canonicalChain(chain)}`)
+    .digest('hex');
+  const variant = ((parseInt(hex[16], 16) & 0x3) | 0x8).toString(16);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 
 const isTransactionType = (value: string): value is TransactionType =>
@@ -95,107 +142,200 @@ export class CryptoService {
     private readonly tradeableAssetService: TradeableAssetService,
     private readonly exchangeRateService: ExchangeRateService,
     private readonly notifications: NotificationService,
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
   ) {}
 
-  async getAssets(req: AuthRequest, payload: GetAssetsDto) {
+  private supportedTokens: { tokens: unknown[]; loadedAt: number } | null =
+    null;
+
+  async getAssets(req: AuthRequest, query: GetAssetsDto) {
     return {
-      data: await this.getPortfolio(req.user.id),
+      data: await this.getPortfolio(req.user.id, query),
     };
   }
 
-  /** Crypto holdings grouped by token, valued at live USD prices. */
+  /**
+   * Crypto holdings grouped by token, valued at live USD prices, in exact Decimal (B24, B31): a balance and a price are
+   * multiplied once, summed exactly, and rounded only for display. Optional token and chain filters (the app's API client
+   * sends them as query parameters). One grouped query plus one price call; O(tokens).
+   */
   async getPortfolio(
     userId: string,
-  ): Promise<{ assets: CryptoPortfolioAsset[]; totalInUsd: number }> {
+    filter: GetAssetsDto = {},
+  ): Promise<CryptoPortfolio> {
     const holdings = await this.prisma.cryptoWalletAsset.groupBy({
       by: ['tokenSymbol'],
-      where: { userId },
+      where: {
+        userId,
+        ...(filter.token
+          ? { tokenSymbol: equalsIgnoreCase(filter.token) }
+          : {}),
+        ...(filter.chain ? { chain: equalsIgnoreCase(filter.chain) } : {}),
+      },
       _sum: { balance: true },
       _min: { tokenName: true },
       orderBy: { tokenSymbol: 'asc' },
     });
 
-    // Fetch live fiat prices from OpenXSwitch
-    const fiatPricesRes = await this.openXSwitchService
-      .getFiatPrices({ baseCurrency: 'USD' })
-      .catch(() => null);
-    const livePrices = fiatPricesRes?.data || {};
-
-    const assetsWithUsdBalance: CryptoPortfolioAsset[] = holdings.map(
-      (holding) => {
-        const sym = holding.tokenSymbol.toUpperCase();
-        let unitPrice = 0;
-        if (livePrices[sym]) {
-          unitPrice = Number(livePrices[sym]) || 0;
-        } else if (['USDT', 'USDC', 'USD'].includes(sym)) {
-          unitPrice = 1;
-        }
-        const balance = holding._sum.balance ?? new Prisma.Decimal(0);
-        return {
-          tokenName: holding._min.tokenName ?? holding.tokenSymbol,
-          tokenSymbol: holding.tokenSymbol,
-          balance: decimalString(balance),
-          balanceInUsd: String(balance.toNumber() * unitPrice),
-        };
-      },
-    );
+    const prices = await this.usdPrices();
+    let total = new Prisma.Decimal(0);
+    const assets: CryptoPortfolioAsset[] = holdings.map((holding) => {
+      const balance = holding._sum.balance ?? new Prisma.Decimal(0);
+      // No price (feed down, or a token it does not list): valued at 0, never guessed.
+      const value = balance.times(
+        prices.get(holding.tokenSymbol.toUpperCase()) ?? 0,
+      );
+      total = total.plus(value);
+      return {
+        tokenName: holding._min.tokenName ?? holding.tokenSymbol,
+        tokenSymbol: holding.tokenSymbol,
+        balance: decimalString(balance),
+        balanceInUsd: usdString(value),
+      };
+    });
 
     return {
-      assets: assetsWithUsdBalance,
-      totalInUsd: assetsWithUsdBalance.reduce(
-        (acc, asset) => acc + Number(asset.balanceInUsd),
-        0,
-      ),
+      assets,
+      totalInUsd: total
+        .toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP)
+        .toNumber(),
+      totalInUsdExact: usdString(total),
     };
+  }
+
+  /**
+   * USD price per token from OpenXSwitch, as exact Decimals; stablecoins fall back to 1. A price that is not a positive
+   * plain number is dropped. Empty (stablecoins only) when the feed is down. O(tokens).
+   */
+  private async usdPrices(
+    coins?: string,
+  ): Promise<Map<string, Prisma.Decimal>> {
+    const response = await this.openXSwitchService
+      .getFiatPrices({ baseCurrency: 'USD', ...(coins ? { coins } : {}) })
+      .catch((error: unknown) => {
+        this.logger.warn(`USD price feed unavailable: ${redactForLog(error)}`);
+        return null;
+      });
+    const prices = new Map<string, Prisma.Decimal>();
+    for (const symbol of USD_PEGGED) prices.set(symbol, new Prisma.Decimal(1));
+    const data: unknown = response?.data;
+    if (data && typeof data === 'object' && !Array.isArray(data)) {
+      for (const [symbol, raw] of Object.entries(data)) {
+        const price = parseDecimal(raw);
+        if (price?.greaterThan(0)) prices.set(symbol.toUpperCase(), price);
+      }
+    }
+    return prices;
   }
 
   async getWallets(req: AuthRequest, payload: GetWalletsDto) {
-    const user = req.user;
-
-    const userId = user.id;
-
-    let wallet = await this.prisma.cryptoWallet.findFirst({
-      where: {
-        userId,
-        chain: equalsIgnoreCase(payload.chain),
-      },
-    });
-
-    if (!wallet) {
-      wallet = await this.createWallet(user, payload);
-    }
-
     return {
-      data: wallet,
+      data: await this.ensureWallet(req.user, payload.chain),
     };
   }
 
-  async createWallet(user: User, payload: GetWalletsDto) {
-    const userId = user?.id;
-    const refId = user?.walletRefId;
+  /**
+   * The customer's wallet on a chain, created on first use (B74). Many requests at once (two screens, two instances, a
+   * double tap) end with one row and one OpenXSwitch wallet:
+   * 1. One request takes a short Redis lease for (customer, chain) and creates; the others wait for its row. Waiting does
+   *    not hold a database connection.
+   * 2. The OpenXSwitch call carries a key derived from (customer, chain), so even a second call (a lease that expired
+   *    mid-call, Redis flushed) gets the wallet OpenXSwitch already made.
+   * 3. The unique (user_id, chain) index is the last word: a losing insert reads the winner's row.
+   * Redis being down refuses (503) rather than skipping step 1; steps 2 and 3 would still hold.
+   */
+  async ensureWallet(user: User, rawChain: string): Promise<CryptoWallet> {
+    const chain = canonicalChain(rawChain);
+    const find = () =>
+      this.prisma.cryptoWallet.findUnique({
+        where: { userId_chain: { userId: user.id, chain } },
+      });
 
-    const _wallet = await this.openXSwitchLib.createWallet({
-      refId: refId,
-      blockchain: payload.chain,
+    const existing = await find();
+    if (existing) return existing;
+
+    const lease = await acquireLease(
+      this.redis,
+      `crypto-wallet-create:${user.id}:${chain}`,
+      WALLET_CREATE_LEASE_MS,
+    );
+    if (!lease) {
+      const deadline = Date.now() + WALLET_CREATE_WAIT_MS;
+      while (Date.now() < deadline) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, WALLET_CREATE_POLL_MS),
+        );
+        const made = await find();
+        if (made) return made;
+      }
+      throw new ServiceUnavailableException(
+        'Your wallet is still being set up. Please try again in a moment.',
+      );
+    }
+    try {
+      return (
+        (await find()) ??
+        (await this.createWallet(user, chain, rawChain.trim()))
+      );
+    } finally {
+      await lease.release().catch((error: unknown) => {
+        this.logger.warn(
+          `Wallet creation lease release failed (it expires on its own): ${redactForLog(error)}`,
+        );
+      });
+    }
+  }
+
+  /**
+   * Creates the wallet at OpenXSwitch and stores it. Call through ensureWallet only. OpenXSwitch takes a chain's `name`
+   * ("Ethereum") or `slug` ("ethereum-sepolia") and documents neither as case-insensitive, so it gets the chain exactly as
+   * the client named it (`requested`); only our own row and key use the lower-case form (`chain`).
+   */
+  private async createWallet(
+    user: User,
+    chain: string,
+    requested: string,
+  ): Promise<CryptoWallet> {
+    const userId = user.id;
+    const refId = user.walletRefId;
+
+    const created = await this.openXSwitchLib.createWallet({
+      refId,
+      blockchain: requested,
+      idempotencyKey: walletIdempotencyKey(userId, chain),
     });
 
-    const wallet = await this.prisma.cryptoWallet.create({
-      data: {
-        refId: refId,
-        walletId: _wallet.id,
-        chain: payload.chain,
-        name: _wallet.name,
-        isEvmCompatible: _wallet.isEvmCompatible,
-        protocol: _wallet.protocol,
-        address: _wallet.address,
-        userId,
-      },
-    });
+    let wallet: CryptoWallet;
+    try {
+      wallet = await this.prisma.cryptoWallet.create({
+        data: {
+          refId,
+          walletId: created.id,
+          chain,
+          name: created.name,
+          isEvmCompatible: created.isEvmCompatible,
+          protocol: created.protocol,
+          address: created.address,
+          userId,
+        },
+      });
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        const winner = await this.prisma.cryptoWallet.findUnique({
+          where: { userId_chain: { userId, chain } },
+        });
+        if (winner) return winner;
+      }
+      throw error;
+    }
 
     await logUserActivity(this.prisma, {
       userId,
       action: USER_ACTIVITY.CRYPTO_WALLET_CREATED,
-      description: `${payload.chain} wallet created (${wallet.address})`,
+      description: `${chain} wallet created (${wallet.address})`,
     });
 
     return wallet;
@@ -261,6 +401,13 @@ export class CryptoService {
       );
     }
 
+    // B66: the same key again replays the first answer, as fiat withdrawals do, instead of refusing it as a duplicate.
+    if (await this.replayCryptoWithdrawal(user.id, payload, amount)) {
+      return CRYPTO_WITHDRAWAL_ACCEPTED;
+    }
+    // B69: let through without the 2-minute slot as a replay, but the first withdrawal was released in between.
+    if (req.withdrawalReplayOnly) throw withdrawalReplayGone();
+
     const wallet = await this.prisma.cryptoWallet.findFirst({
       where: {
         userId: user.id,
@@ -272,12 +419,28 @@ export class CryptoService {
 
     // B62: before the hold. With no key configured this refuses (503) and nothing is held.
     const providerAccount = await this.openXSwitchAccount();
-    const withdrawal = await this.recordWithdrawal(
-      wallet,
-      payload,
-      amount,
-      providerAccount,
-    );
+    let withdrawal: CryptoTransaction;
+    try {
+      withdrawal = await this.recordWithdrawal(
+        wallet,
+        payload,
+        amount,
+        providerAccount,
+      );
+    } catch (error) {
+      // Another request with this key recorded it first (seen under the lock, or by the unique index): only that one
+      // sends; this one answers as it did.
+      if (
+        error instanceof IdempotencyTwinRecorded ||
+        (error instanceof Prisma.PrismaClientKnownRequestError &&
+          error.code === 'P2002')
+      ) {
+        if (await this.replayCryptoWithdrawal(user.id, payload, amount)) {
+          return CRYPTO_WITHDRAWAL_ACCEPTED;
+        }
+      }
+      throw error;
+    }
     const { reference } = withdrawal;
 
     try {
@@ -353,15 +516,49 @@ export class CryptoService {
         }),
     );
 
-    return {
-      data: {},
-    };
+    return CRYPTO_WITHDRAWAL_ACCEPTED;
   }
 
   /**
-   * Checks the balance and saves the pending withdrawal before anything is sent. The wallet lock makes simultaneous
-   * requests wait for each other, and withdrawals still pending count as spent.
+   * True when a withdrawal with this key is already recorded and matches this request (B66), so the caller answers as
+   * the first request did. The same key for a different withdrawal is a 409. A refused withdrawal released its key, so
+   * it is not found here and the retry is a new withdrawal. O(1): one unique lookup.
    */
+  private async replayCryptoWithdrawal(
+    userId: string,
+    payload: GetWithdrawAssetsDto,
+    amount: Prisma.Decimal,
+  ): Promise<boolean> {
+    const prior = await this.prisma.cryptoTransaction.findUnique({
+      where: {
+        userId_idempotencyKey: {
+          userId,
+          idempotencyKey: payload.idempotencyKey,
+        },
+      },
+      select: {
+        type: true,
+        amount: true,
+        tokenSymbol: true,
+        blockchain: true,
+        toAddress: true,
+      },
+    });
+    if (!prior) return false;
+    if (
+      prior.type !== TransactionType.WITHDRAW ||
+      !prior.amount.equals(amount) ||
+      prior.tokenSymbol.toUpperCase() !== payload.token.toUpperCase() ||
+      prior.blockchain.toUpperCase() !== payload.chain.toUpperCase() ||
+      prior.toAddress !== payload.address
+    ) {
+      throw new ConflictException(
+        'This request key was already used for a different transaction',
+      );
+    }
+    return true;
+  }
+
   /** The OpenXSwitch account the current keys point at; 503 when none is configured. */
   private async openXSwitchAccount(): Promise<string> {
     try {
@@ -376,6 +573,10 @@ export class CryptoService {
     }
   }
 
+  /**
+   * Checks the balance and saves the pending withdrawal before anything is sent. The wallet lock makes simultaneous
+   * requests wait for each other, and withdrawals still pending count as spent.
+   */
   private async recordWithdrawal(
     wallet: CryptoWallet,
     payload: GetWithdrawAssetsDto,
@@ -395,7 +596,7 @@ export class CryptoService {
           where: { userId_idempotencyKey: { userId, idempotencyKey } },
           select: { id: true },
         });
-        if (duplicate) throw new BadRequestException('Duplicate transaction');
+        if (duplicate) throw new IdempotencyTwinRecorded();
 
         const asset = await tx.cryptoWalletAsset.findFirst({
           where: {
@@ -461,12 +662,13 @@ export class CryptoService {
         return withdrawal;
       });
     } catch (error) {
-      // Same key at the same moment from another of the customer's wallets, which the wallet lock does not cover.
+      // Same key at the same moment from another of the customer's wallets, which the wallet lock does not cover: the
+      // caller replays the winner.
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
         error.code === 'P2002'
       ) {
-        throw new BadRequestException('Duplicate transaction');
+        throw new IdempotencyTwinRecorded();
       }
       throw error;
     }
@@ -522,10 +724,14 @@ export class CryptoService {
     );
   }
 
+  /**
+   * The network fee for a withdrawal, in exact Decimal (B31). The numbers in the response are kept for the app; the
+   * *Exact strings carry the same values without float rounding.
+   */
   async estimateWithdrawFee(req: AuthRequest, payload: EstimateWithdrawFeeDto) {
     const tokenSymbol = payload.token.toUpperCase();
-    const amount = Number(payload.amount);
-    if (!(amount > 0))
+    const amount = parseDecimal(payload.amount);
+    if (!amount?.greaterThan(0))
       throw new BadRequestException('Amount must be greater than zero');
 
     const wallet = await this.prisma.cryptoWallet.findFirst({
@@ -551,45 +757,91 @@ export class CryptoService {
       );
     }
 
-    const fee = Number(estimate?.fee) || 0;
+    // A fee we cannot read is shown as 0, as before; the withdrawal itself is priced by OpenXSwitch when it is sent.
+    const fee = parseDecimal(estimate?.fee) ?? new Prisma.Decimal(0);
+    const feeInUsd = parseDecimal(estimate?.feeInUSD) ?? new Prisma.Decimal(0);
     const feeToken = (estimate?.token || tokenSymbol).toUpperCase();
     // The fee is taken out of the amount sent, so the recipient gets less only when it is charged in the same token
-    const receiveAmount =
-      feeToken === tokenSymbol ? Math.max(0, amount - fee) : amount;
+    const receive =
+      feeToken === tokenSymbol
+        ? Prisma.Decimal.max(0, amount.minus(fee))
+        : amount;
 
     return {
       data: {
         token: tokenSymbol,
         chain: payload.chain,
-        amount,
-        fee,
+        amount: amount.toNumber(),
+        fee: fee.toNumber(),
         feeToken,
-        feeInUsd: Number(estimate?.feeInUSD) || 0,
-        receiveAmount,
-        totalDeduction: amount,
+        feeInUsd: feeInUsd.toNumber(),
+        receiveAmount: receive.toNumber(),
+        totalDeduction: amount.toNumber(),
+        amountExact: decimalString(amount),
+        feeExact: decimalString(fee),
+        feeInUsdExact: decimalString(feeInUsd),
+        receiveAmountExact: decimalString(receive),
       },
     };
   }
 
-  async getSupportedTokens(payload: GetTokensDto) {
-    const result = await this.openXSwitchLib.getSupportTokensWithBlockchain({});
+  /**
+   * The tokens OpenXSwitch supports and their chains. With `chain`, only tokens on that chain, each listing that chain
+   * only; the chain must be one OpenXSwitch lists (by slug or name, any case), else 400. The list is cached for
+   * SUPPORTED_TOKENS_TTL_MS and a stale copy is served when OpenXSwitch is down. O(tokens x chains) per call.
+   */
+  async getSupportedTokens(query: GetTokensDto) {
+    const tokens = await this.supportedTokenList();
+    if (!query.chain) return { data: tokens };
 
-    return {
-      data: result,
+    const wanted = canonicalChain(query.chain);
+    const onChain = (chain: unknown) => {
+      if (!isPlainObject(chain)) return false;
+      return [chain.slug, chain.name].some(
+        (name) => typeof name === 'string' && canonicalChain(name) === wanted,
+      );
     };
+    const data: Record<string, unknown>[] = [];
+    for (const token of tokens) {
+      if (!isPlainObject(token) || !Array.isArray(token.blockchains)) continue;
+      const chains = token.blockchains.filter(onChain);
+      if (chains.length) data.push({ ...token, blockchains: chains });
+    }
+    if (!data.length) {
+      throw new BadRequestException(`Unsupported chain: ${query.chain}`);
+    }
+    return { data };
   }
 
+  private async supportedTokenList(): Promise<unknown[]> {
+    const cached = this.supportedTokens;
+    if (cached && Date.now() - cached.loadedAt < SUPPORTED_TOKENS_TTL_MS) {
+      return cached.tokens;
+    }
+    try {
+      const tokens = await this.openXSwitchLib.getSupportTokensWithBlockchain();
+      this.supportedTokens = { tokens, loadedAt: Date.now() };
+      return tokens;
+    } catch (error) {
+      if (cached) {
+        this.logger.warn(
+          `Supported tokens served from a stale copy: ${redactForLog(error)}`,
+        );
+        return cached.tokens;
+      }
+      throw new ServiceUnavailableException(
+        'Supported tokens are unavailable right now. Please try again shortly.',
+      );
+    }
+  }
+
+  /**
+   * A Quidax quote. Priced in the wallet currency (B75), as the buy and the sell are, so a quote can always be claimed by
+   * the trade it was made for. The amounts are exact Decimals; the numbers in the response are kept for the app.
+   */
   async getTradeQuote(req: AuthRequest, query: GetTradeQuoteDto) {
     const user = req.user;
-    const userProfile = await this.prisma.userProfile.findUnique({
-      where: { userId: user.id },
-    });
-
-    const currency = (
-      query.currency ||
-      userProfile?.defaultCurrency ||
-      'NGN'
-    ).toUpperCase();
+    const currency = await this.walletCurrency(user.id, query.currency);
     const amountType =
       query.amountType || (query.action === 'buy' ? 'fiat' : 'crypto');
     if (
@@ -608,10 +860,12 @@ export class CryptoService {
       query.network,
       query.action,
     );
-    const amount = Number(query.amount);
-    if (!Number.isFinite(amount) || amount <= 0) {
-      throw new BadRequestException('Quote amount must be greater than zero');
-    }
+    const amount = this.tradeAmount(
+      query.amount,
+      amountType === 'fiat',
+      'Quote amount',
+    );
+    const amountKey = decimalString(amount);
 
     const token = asset.symbol;
     const network = chain.blockchain;
@@ -628,14 +882,7 @@ export class CryptoService {
     let walletAddress: string | null = null;
 
     if (query.action === 'buy') {
-      const wallet =
-        (await this.prisma.cryptoWallet.findFirst({
-          where: {
-            userId: user.id,
-            chain: equalsIgnoreCase(network),
-          },
-        })) ?? (await this.createWallet(user, { chain: network }));
-      walletAddress = wallet.address;
+      walletAddress = (await this.ensureWallet(user, network)).address;
     }
 
     let quote = await this.prisma.quidaxRampQuote.findFirst({
@@ -645,7 +892,7 @@ export class CryptoService {
         token,
         network,
         currency,
-        amount: String(amount),
+        amount: amountKey,
         walletAddress,
         usedAt: null,
         createdAt: { gte: quoteCutoff },
@@ -669,7 +916,7 @@ export class CryptoService {
         }
         quidaxResponse = await this.quidaxService.initiateBuy(
           {
-            amount,
+            amount: amount.toNumber(),
             currency,
             token,
             network,
@@ -681,7 +928,7 @@ export class CryptoService {
       } else {
         quidaxResponse = await this.quidaxService.initiateSell(
           {
-            amount,
+            amount: amount.toNumber(),
             currency,
             token,
             network,
@@ -697,15 +944,17 @@ export class CryptoService {
         token,
         network,
         currency,
-        amount: String(amount),
+        amount: amountKey,
         walletAddress,
         response: quidaxResponse,
       });
     }
 
     const isBuy = query.action === 'buy';
-    const fiatAmount = Number(isBuy ? quote.fromAmount : quote.toAmount);
-    const cryptoAmount = Number(isBuy ? quote.toAmount : quote.fromAmount);
+    const fiat = isBuy ? quote.fromAmount : quote.toAmount;
+    const crypto = isBuy ? quote.toAmount : quote.fromAmount;
+    const fiatAmount = fiat.toNumber();
+    const cryptoAmount = crypto.toNumber();
     return {
       data: {
         action: query.action,
@@ -721,8 +970,53 @@ export class CryptoService {
         total: fiatAmount,
         netReceived: isBuy ? cryptoAmount : fiatAmount,
         merchantReference: quote.merchantReference,
+        fiatAmountExact: decimalString(fiat),
+        cryptoAmountExact: decimalString(crypto),
       },
     };
+  }
+
+  /**
+   * The wallet currency (UserProfile.currencyCode) every trade is priced and limited in (B75, L5). A client that names a
+   * different currency is refused rather than silently repriced: its quote could never be claimed by its trade.
+   */
+  private async walletCurrency(
+    userId: string,
+    requested: string | undefined,
+  ): Promise<string> {
+    const profile = await this.prisma.userProfile.findUnique({
+      where: { userId },
+      select: { currencyCode: true },
+    });
+    if (!profile) throw new BadRequestException('User not found');
+    const currency = profile.currencyCode.toUpperCase();
+    if (requested && requested.trim().toUpperCase() !== currency) {
+      throw new BadRequestException(
+        `Trades are priced in your wallet currency (${currency})`,
+      );
+    }
+    return currency;
+  }
+
+  /**
+   * A trade amount from the request as an exact Decimal (B68, B75). The JSON number is read through its shortest decimal
+   * form, so 0.1 is 0.1. A fiat amount may have at most 2 decimals: it is money we would otherwise round. O(1).
+   */
+  private tradeAmount(
+    value: number,
+    isFiat: boolean,
+    label: string,
+  ): Prisma.Decimal {
+    const amount = parseDecimal(value);
+    if (!amount?.greaterThan(0)) {
+      throw new BadRequestException(`${label} must be greater than zero`);
+    }
+    if (isFiat && amount.decimalPlaces() > 2) {
+      throw new BadRequestException(
+        `${label} can have at most 2 decimal places`,
+      );
+    }
+    return amount;
   }
 
   async getTradeRates(req: AuthRequest, query: GetTradeRatesDto) {
@@ -731,9 +1025,10 @@ export class CryptoService {
       where: { userId: user.id },
     });
 
+    // Display rates may be asked for any currency; the default is the wallet's (B75), as for quotes and trades.
     const currency = (
       query.currency ||
-      userProfile?.defaultCurrency ||
+      userProfile?.currencyCode ||
       'NGN'
     ).toUpperCase();
     const rate = await this.exchangeRateService.getRate(currency);
@@ -771,20 +1066,10 @@ export class CryptoService {
 
     const { cryptoBuyMin, cryptoBuyMax } = req.platformSettings;
 
-    this.assertWithinLimit(
-      payload.amount,
-      cryptoBuyMin,
-      cryptoBuyMax,
-      currency,
-    );
+    const requested = this.tradeAmount(payload.amount, true, 'Amount');
+    this.assertWithinLimit(requested, cryptoBuyMin, cryptoBuyMax, currency);
 
-    const wallet =
-      (await this.prisma.cryptoWallet.findFirst({
-        where: {
-          userId,
-          chain: equalsIgnoreCase(network),
-        },
-      })) ?? (await this.createWallet(user, { chain: network }));
+    const wallet = await this.ensureWallet(user, network);
     const walletAddress = payload.walletAddress || wallet.address;
 
     const idempotencyReference = this.getMerchantReference(
@@ -807,10 +1092,6 @@ export class CryptoService {
     }
 
     // B38, early: refuse before placing a Quidax order that could not be kept. Rechecked under the lock below.
-    const requested = parseDecimal(payload.amount);
-    if (!requested?.greaterThan(0)) {
-      throw new BadRequestException('Amount must be greater than zero');
-    }
     await assertWithinKycLimits(this.prisma, {
       userId,
       profile: userProfile,
@@ -825,7 +1106,7 @@ export class CryptoService {
         token,
         network,
         currency,
-        String(payload.amount),
+        decimalString(requested),
         walletAddress,
       ),
     );
@@ -835,7 +1116,7 @@ export class CryptoService {
     } else {
       quidaxResponse = await this.quidaxService.initiateBuy(
         {
-          amount: payload.amount,
+          amount: requested.toNumber(),
           currency,
           token,
           network,
@@ -850,7 +1131,7 @@ export class CryptoService {
         token,
         network,
         currency,
-        amount: String(payload.amount),
+        amount: decimalString(requested),
         walletAddress,
         response: quidaxResponse,
         used: true,
@@ -997,17 +1278,24 @@ export class CryptoService {
     const token = asset.symbol;
 
     const network = chain.blockchain;
-    const currency = (userProfile.defaultCurrency || 'NGN').toUpperCase();
+    // B75 / L5: the wallet currency, as for buys; defaultCurrency is a display preference.
+    const currency = userProfile.currencyCode.toUpperCase();
 
     const { cryptoSellMin, cryptoSellMax } = req.platformSettings;
 
-    const fiatPricesRes = await this.openXSwitchService
-      .getFiatPrices({ baseCurrency: 'USD', coins: token })
-      .catch(() => null);
-    const tokenUsdPrice = Number(fiatPricesRes?.data?.[token] || 1);
-
+    const sellAmount = this.tradeAmount(payload.amount, false, 'Amount');
+    // The sell limits are in USD. No price means no check, so no sell: never priced at a guess (the old `|| 1` let any
+    // amount of an unpriced token through). Stablecoins fall back to 1 inside usdPrices.
+    const tokenUsdPrice = (await this.usdPrices(token)).get(
+      token.toUpperCase(),
+    );
+    if (!tokenUsdPrice) {
+      throw new ServiceUnavailableException(
+        `We cannot price ${token} right now. Please try again shortly.`,
+      );
+    }
     this.assertWithinLimit(
-      payload.amount * tokenUsdPrice,
+      sellAmount.times(tokenUsdPrice),
       cryptoSellMin,
       cryptoSellMax,
       'USD',
@@ -1035,10 +1323,6 @@ export class CryptoService {
 
     // A pre-check only: placing the order moves no crypto. Whatever later sends it to Quidax must go through the
     // locked withdrawal path, which checks the balance again.
-    const sellAmount = parseDecimal(payload.amount);
-    if (!sellAmount?.greaterThan(0)) {
-      throw new BadRequestException('Amount must be greater than zero');
-    }
     const available = heldAsset
       ? await this.availableBalance(
           this.prisma,
@@ -1102,7 +1386,7 @@ export class CryptoService {
         token,
         network,
         currency,
-        String(payload.amount),
+        decimalString(sellAmount),
         null,
       ),
     );
@@ -1112,7 +1396,7 @@ export class CryptoService {
     } else {
       quidaxResponse = await this.quidaxService.initiateSell(
         {
-          amount: payload.amount,
+          amount: sellAmount.toNumber(),
           currency,
           token,
           network,
@@ -1126,7 +1410,7 @@ export class CryptoService {
         token,
         network,
         currency,
-        amount: String(payload.amount),
+        amount: decimalString(sellAmount),
         walletAddress: null,
         response: quidaxResponse,
         used: true,
@@ -1449,14 +1733,21 @@ export class CryptoService {
     };
   }
 
+  /**
+   * B68: compares the exact amount, never a rounded one (Math.round let 100.4 pass a 100 maximum and 0.5 pass a 1
+   * minimum). The bounds are platform settings, read as the decimals they were entered as. O(1).
+   */
   private assertWithinLimit(
-    value: number,
+    value: Prisma.Decimal,
     min: number,
     max: number,
     unit: string,
   ) {
-    const _value = Math.round(value);
-    if (_value >= min && _value <= max) return;
+    if (
+      value.greaterThanOrEqualTo(new Prisma.Decimal(min)) &&
+      value.lessThanOrEqualTo(new Prisma.Decimal(max))
+    )
+      return;
 
     throw new BadRequestException(
       `Amount must be between ${min.toLocaleString()} ${unit} and ${max.toLocaleString()} ${unit}.`,
@@ -1563,7 +1854,9 @@ export class CryptoService {
     const page = Math.max(1, Number(query.page) || 1);
     const skip = (page - 1) * limit;
 
-    const [transactions, total, allPeriodTxs] = await Promise.all([
+    // The period's totals are summed by the database, per direction and token, exactly (B31): no longer every row of the
+    // period loaded into memory and added as floats. O(tokens) rows back.
+    const [transactions, total, flows] = await Promise.all([
       this.prisma.cryptoTransaction.findMany({
         where,
         orderBy: { createdAt: 'desc' },
@@ -1571,32 +1864,25 @@ export class CryptoService {
         skip,
       }),
       this.prisma.cryptoTransaction.count({ where }),
-      this.prisma.cryptoTransaction.findMany({
-        where: {
-          userId,
-          ...(periodStart ? { createdAt: { gte: periodStart } } : {}),
-        },
-        select: {
-          amount: true,
-          type: true,
-          status: true,
-        },
-      }),
+      this.prisma.$queryRaw<FlowRow[]>`
+        SELECT COALESCE("type" IN ('WITHDRAW', 'SEND', 'SELL_CRYPTO'), false) AS "outgoing",
+               UPPER("token_symbol") AS "key",
+               SUM(ABS("amount")) AS "total",
+               COUNT(*) AS "count"
+        FROM "crypto_transactions"
+        WHERE "user_id" = ${userId}::uuid
+        ${periodStart ? Prisma.sql`AND "created_at" >= ${periodStart}` : Prisma.empty}
+        GROUP BY 1, 2`,
     ]);
-
-    let totalSent = 0;
-    let totalReceived = 0;
-    for (const tx of allPeriodTxs) {
-      const amt = tx.amount.abs().toNumber();
-      const isOutgoing =
-        tx.type === TransactionType.WITHDRAW ||
-        tx.type === TransactionType.SEND ||
-        tx.type === TransactionType.SELL_CRYPTO;
-      if (isOutgoing) {
-        totalSent += amt;
-      } else {
-        totalReceived += amt;
-      }
+    const byToken = flowTotals(flows);
+    // Kept for the app: these add amounts of different tokens together, so they mean little; byToken is exact.
+    let totalSent = new Prisma.Decimal(0);
+    let totalReceived = new Prisma.Decimal(0);
+    let txCount = 0;
+    for (const flow of flows) {
+      if (flow.outgoing) totalSent = totalSent.plus(flow.total);
+      else totalReceived = totalReceived.plus(flow.total);
+      txCount += Number(flow.count);
     }
 
     const items = transactions.map((tx) =>
@@ -1611,10 +1897,11 @@ export class CryptoService {
         limit,
         totalPages: Math.ceil(total / limit),
         analytics: {
-          totalSent,
-          totalReceived,
-          netFlow: totalReceived - totalSent,
-          txCount: allPeriodTxs.length,
+          totalSent: totalSent.toNumber(),
+          totalReceived: totalReceived.toNumber(),
+          netFlow: totalReceived.minus(totalSent).toNumber(),
+          txCount,
+          byToken,
         },
       },
     };
@@ -1690,7 +1977,11 @@ export class CryptoService {
     const page = Math.max(1, Number(query.page) || 1);
     const skip = (page - 1) * limit;
 
-    const [trades, total, periodTrades] = await Promise.all([
+    // B31: summed by the database per side and fiat currency, exactly. The legacy numbers are the wallet currency's
+    // only: adding NGN to GHS gave a number in no currency. byCurrency carries every currency as exact strings. Failed
+    // and cancelled trades are left out (as fiat totals do, D-002): since B70 an unpaid buy ends CANCELLED, and money
+    // that never moved is not "sent".
+    const [trades, total, flows] = await Promise.all([
       this.prisma.cryptoTradeTransaction.findMany({
         where,
         orderBy: { createdAt: 'desc' },
@@ -1698,28 +1989,28 @@ export class CryptoService {
         skip,
       }),
       this.prisma.cryptoTradeTransaction.count({ where }),
-      this.prisma.cryptoTradeTransaction.findMany({
-        where: {
-          userId,
-          ...(periodStart ? { createdAt: { gte: periodStart } } : {}),
-        },
-        select: {
-          type: true,
-          fiatAmount: true,
-        },
-      }),
+      this.prisma.$queryRaw<FlowRow[]>`
+        SELECT ("type" = 'BUY_CRYPTO') AS "outgoing",
+               UPPER("fiat_currency") AS "key",
+               SUM(ABS("fiat_amount")) AS "total",
+               COUNT(*) AS "count"
+        FROM "crypto_trade_transactions"
+        WHERE "user_id" = ${userId}::uuid
+          AND "type" IN ('BUY_CRYPTO', 'SELL_CRYPTO')
+          AND "status" NOT IN ('FAILED', 'CANCELLED')
+        ${periodStart ? Prisma.sql`AND "created_at" >= ${periodStart}` : Prisma.empty}
+        GROUP BY 1, 2`,
     ]);
-
-    let totalSent = 0;
-    let totalReceived = 0;
-    for (const trade of periodTrades) {
-      const amount = trade.fiatAmount.abs().toNumber();
-      if (trade.type === TransactionType.BUY_CRYPTO) {
-        totalSent += amount;
-      } else if (trade.type === TransactionType.SELL_CRYPTO) {
-        totalReceived += amount;
-      }
-    }
+    const byCurrency = flowTotals(flows);
+    const walletCurrency = req.user.profile?.currencyCode.toUpperCase();
+    const own = (walletCurrency && byCurrency[walletCurrency]) || null;
+    const totalSent = own
+      ? new Prisma.Decimal(own.sent)
+      : new Prisma.Decimal(0);
+    const totalReceived = own
+      ? new Prisma.Decimal(own.received)
+      : new Prisma.Decimal(0);
+    const txCount = flows.reduce((sum, flow) => sum + Number(flow.count), 0);
 
     const items = trades.map((trade) => {
       const cryptoAmount = decimalString(trade.cryptoAmount);
@@ -1785,10 +2076,12 @@ export class CryptoService {
         limit,
         totalPages: Math.ceil(total / limit),
         analytics: {
-          totalSent,
-          totalReceived,
-          netFlow: totalReceived - totalSent,
-          txCount: periodTrades.length,
+          totalSent: totalSent.toNumber(),
+          totalReceived: totalReceived.toNumber(),
+          netFlow: totalReceived.minus(totalSent).toNumber(),
+          txCount,
+          currency: walletCurrency ?? null,
+          byCurrency,
         },
       },
     };
@@ -1823,3 +2116,53 @@ function feeEstimateErrorMessage(error: unknown): string | null {
   }
   return null;
 }
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** One (direction, token or currency) sum from the history aggregates. NUMERIC arrives as Decimal, COUNT as bigint. */
+type FlowRow = {
+  outgoing: boolean;
+  key: string;
+  total: Prisma.Decimal;
+  count: bigint;
+};
+
+type FlowTotal = { sent: string; received: string; net: string; count: number };
+
+/** Per key: sent, received and net as exact strings. O(rows). Never adds two keys together. */
+function flowTotals(rows: FlowRow[]): Record<string, FlowTotal> {
+  const sums = new Map<
+    string,
+    { sent: Prisma.Decimal; received: Prisma.Decimal; count: number }
+  >();
+  for (const row of rows) {
+    const entry = sums.get(row.key) ?? {
+      sent: new Prisma.Decimal(0),
+      received: new Prisma.Decimal(0),
+      count: 0,
+    };
+    const total = new Prisma.Decimal(row.total);
+    if (row.outgoing) entry.sent = entry.sent.plus(total);
+    else entry.received = entry.received.plus(total);
+    entry.count += Number(row.count);
+    sums.set(row.key, entry);
+  }
+  const out: Record<string, FlowTotal> = {};
+  for (const [key, { sent, received, count }] of sums) {
+    out[key] = {
+      sent: decimalString(sent),
+      received: decimalString(received),
+      net: decimalString(received.minus(sent)),
+      count,
+    };
+  }
+  return out;
+}
+
+/** The answer to an accepted crypto withdrawal, first time or replayed (the app reads nothing from it). */
+const CRYPTO_WITHDRAWAL_ACCEPTED = { data: {} } as const;
+
+/** Another request with the same idempotency key recorded its withdrawal first. */
+class IdempotencyTwinRecorded extends Error {}

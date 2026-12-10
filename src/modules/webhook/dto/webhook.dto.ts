@@ -82,3 +82,39 @@ export function parseDojahWebhook(body: unknown): DojahWebhook {
     verificationUrl: text(root.verification_url),
   };
 }
+
+export type QuidaxWebhook = {
+  /** e.g. buy_transaction.successful. */
+  event: string;
+  /** Which order the event is about. Used only to find our buy and to dedupe; the order itself is re-fetched. */
+  publicId: string | null;
+  merchantReference: string | null;
+  /** Refund events carry no public_id, only these. */
+  refundReference: string | null;
+};
+
+/** Ramp payload is { event, data }. Identifiers are bounded and plain, so a body cannot smuggle text into a query or log. */
+export function parseQuidaxWebhook(body: unknown): QuidaxWebhook {
+  const root = asRecord(body);
+  const data = asRecord(root?.data);
+  const event =
+    typeof root?.event === 'string' &&
+    /^[a-z_.]{1,100}$/.test(root.event.trim())
+      ? root.event.trim()
+      : null;
+  if (!root || !event || !data) {
+    throw new BadRequestException(
+      'Invalid webhook payload: body must include event and data',
+    );
+  }
+  const id = (value: unknown) =>
+    typeof value === 'string' && /^[\w.:-]{1,128}$/.test(value.trim())
+      ? value.trim()
+      : null;
+  return {
+    event,
+    publicId: id(data.public_id),
+    merchantReference: id(data.merchant_reference),
+    refundReference: id(data.refund_reference),
+  };
+}

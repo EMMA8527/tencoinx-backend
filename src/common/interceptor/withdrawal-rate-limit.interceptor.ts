@@ -53,9 +53,11 @@ export class WithdrawalRateLimitInterceptor implements NestInterceptor {
 
     if (!kind || !userId) return next.handle();
 
-    // B32: a fiat retry carrying the key of a withdrawal already recorded moves no money; the handler replays the first
-    // answer. It must not be refused as a second withdrawal inside the window. A new key always claims the slot.
-    if (kind === 'fiat' && (await this.isFiatReplay(userId, request.body))) {
+    // B32/B66: a retry carrying the key of a withdrawal already recorded moves no money; the handler replays the first
+    // answer. It must not be refused as a second withdrawal inside the window. A new key always claims the slot. B69:
+    // the handler is told it may only replay, so a withdrawal released in between is refused, not made unclaimed.
+    if (await this.isReplay(kind, userId, request.body)) {
+      request.withdrawalReplayOnly = true;
       return next.handle();
     }
 
@@ -96,17 +98,36 @@ export class WithdrawalRateLimitInterceptor implements NestInterceptor {
     );
   }
 
-  private async isFiatReplay(userId: string, body: unknown): Promise<boolean> {
+  private async isReplay(
+    kind: WithdrawalKind,
+    userId: string,
+    body: unknown,
+  ): Promise<boolean> {
     const idempotencyKey =
       typeof body === 'object' && body !== null && 'idempotencyKey' in body
         ? body.idempotencyKey
         : undefined;
     if (typeof idempotencyKey !== 'string' || !idempotencyKey) return false;
-    const prior = await this.prisma.fiatTransaction.findUnique({
-      where: { userId_idempotencyKey: { userId, idempotencyKey } },
-      select: { id: true },
-    });
-    return prior !== null;
+    const where = { userId_idempotencyKey: { userId, idempotencyKey } };
+    const select = { id: true };
+    switch (kind) {
+      case 'fiat':
+        return (
+          (await this.prisma.fiatTransaction.findUnique({ where, select })) !==
+          null
+        );
+      case 'crypto':
+        return (
+          (await this.prisma.cryptoTransaction.findUnique({
+            where,
+            select,
+          })) !== null
+        );
+      default: {
+        const unreachable: never = kind;
+        throw new Error(`Unhandled withdrawal kind ${String(unreachable)}`);
+      }
+    }
   }
 
   private formatRemaining(resetAt: number): string {

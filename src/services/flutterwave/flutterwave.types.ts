@@ -1,6 +1,6 @@
 import type { Prisma } from '@prisma/client';
 
-export type FlutterWaveJson = Record<string, any>;
+export type FlutterWaveJson = Record<string, unknown>;
 
 export type FlutterWaveBank = {
   id: number;
@@ -25,7 +25,8 @@ export type FlutterWaveVirtualAccount = {
   accountName: string;
   bankName: string;
   flwRef?: string;
-  metaData?: any;
+  /** Flutterwave's `data` object as sent; stored for support, never read back as a fact. */
+  metaData: Prisma.InputJsonObject;
 };
 
 export type FlutterWaveTransferResult = {

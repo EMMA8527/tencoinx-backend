@@ -5,9 +5,16 @@ import { WebhookService } from './webhook.service';
 import { WebhookController } from './webhook.controller';
 import { DojahModule } from 'src/services/dojah/dojah.module';
 import { FlutterWaveModule } from '../../services/flutterwave/flutterwave.module';
+import { QuidaxModule } from '../../services/quidax/quidax.module';
 
 @Module({
-  imports: [PrismaModule, NotificationModule, DojahModule, FlutterWaveModule],
+  imports: [
+    PrismaModule,
+    NotificationModule,
+    DojahModule,
+    FlutterWaveModule,
+    QuidaxModule,
+  ],
   controllers: [WebhookController],
   providers: [WebhookService],
 })

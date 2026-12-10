@@ -44,10 +44,13 @@ CREATE TYPE "TransactionMethod" AS ENUM ('BANK_TRANSFER', 'MOBILE_MONEY', 'TCX_U
 CREATE TYPE "NotificationType" AS ENUM ('WITHDRAW', 'DEPOSIT_BANK_TRANSFER', 'MOBILE_MONEY_WITHDRAW', 'GENERAL', 'SYSTEM');
 
 -- CreateEnum
-CREATE TYPE "UnmatchedDepositReason" AS ENUM ('UNKNOWN_CUSTOMER', 'CURRENCY_MISMATCH', 'UNSUPPORTED_PAYMENT_TYPE', 'SETTLED_AMOUNT_MISSING', 'SETTLED_AMOUNT_INVALID', 'AMOUNT_PRECISION');
+CREATE TYPE "UnmatchedDepositReason" AS ENUM ('UNKNOWN_CUSTOMER', 'CURRENCY_MISMATCH', 'UNSUPPORTED_PAYMENT_TYPE', 'SETTLED_AMOUNT_MISSING', 'SETTLED_AMOUNT_INVALID', 'AMOUNT_PRECISION', 'ACCOUNT_CLOSED');
 
 -- CreateEnum
 CREATE TYPE "UnmatchedDepositStatus" AS ENUM ('NEEDS_REVIEW', 'RESOLVED');
+
+-- CreateEnum
+CREATE TYPE "PendingChargeStatus" AS ENUM ('OPEN', 'CREDITED', 'PARKED', 'FAILED', 'NEEDS_REVIEW');
 
 -- CreateEnum
 CREATE TYPE "AdminStatus" AS ENUM ('INVITED', 'ACTIVE', 'DISABLED');
@@ -136,6 +139,7 @@ CREATE TABLE "user_profiles" (
     "notification_token" TEXT,
     "push_notification_token" TEXT,
     "push_notification_enable" BOOLEAN NOT NULL DEFAULT false,
+    "push_preference_set_at" TIMESTAMPTZ,
     "email_notification_enable" BOOLEAN NOT NULL DEFAULT true,
     "transaction_notification_enable" BOOLEAN NOT NULL DEFAULT true,
     "login_notification_enable" BOOLEAN NOT NULL DEFAULT true,
@@ -475,6 +479,7 @@ CREATE TABLE "crypto_transactions" (
     "next_reconcile_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "needs_review" BOOLEAN NOT NULL DEFAULT false,
     "review_reason" TEXT,
+    "reconcile_no_balance_looks" INTEGER NOT NULL DEFAULT 0,
     "created_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updated_at" TIMESTAMPTZ,
     "user_id" UUID NOT NULL,
@@ -579,6 +584,34 @@ CREATE TABLE "unmatched_deposits" (
 );
 
 -- CreateTable
+CREATE TABLE "pending_charges" (
+    "id" UUID NOT NULL,
+    "provider" TEXT NOT NULL,
+    "provider_transaction_id" TEXT NOT NULL,
+    "status" "PendingChargeStatus" NOT NULL DEFAULT 'OPEN',
+    "last_provider_status" TEXT NOT NULL,
+    "reconcile_attempts" INTEGER NOT NULL DEFAULT 0,
+    "next_reconcile_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "review_reason" TEXT,
+    "closed_at" TIMESTAMPTZ,
+    "created_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updated_at" TIMESTAMPTZ,
+
+    CONSTRAINT "pending_charges_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
+CREATE TABLE "webhook_receipts" (
+    "id" UUID NOT NULL,
+    "provider" TEXT NOT NULL,
+    "event" TEXT NOT NULL,
+    "subject_id" TEXT NOT NULL,
+    "received_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT "webhook_receipts_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
 CREATE TABLE "notifications" (
     "id" UUID NOT NULL,
     "type" "NotificationType" NOT NULL,
@@ -654,6 +687,8 @@ CREATE TABLE "platform_settings" (
     "yellowcard_api_key" TEXT,
     "yellowcard_secret_key" TEXT,
     "quidax_private_key" TEXT,
+    "quidax_webhook_secret" TEXT,
+    "coinmarketcap_api_key" TEXT,
     "termii_base_url" TEXT,
     "termii_api_key" TEXT,
     "termii_sender_id" TEXT,
@@ -800,6 +835,12 @@ CREATE TABLE "crypto_trade_transactions" (
     "meta_data" JSONB,
     "completed" BOOLEAN NOT NULL DEFAULT false,
     "completed_at" TIMESTAMPTZ,
+    "provider_status" TEXT,
+    "provider_synced_at" TIMESTAMPTZ,
+    "reconcile_attempts" INTEGER NOT NULL DEFAULT 0,
+    "next_reconcile_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "needs_review" BOOLEAN NOT NULL DEFAULT false,
+    "review_reason" TEXT,
     "created_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updated_at" TIMESTAMPTZ,
     "user_id" UUID NOT NULL,
@@ -905,10 +946,10 @@ CREATE INDEX "user_audit_logs_device_id_idx" ON "user_audit_logs"("device_id");
 CREATE INDEX "otps_user_id_purpose_idx" ON "otps"("user_id", "purpose");
 
 -- CreateIndex
-CREATE INDEX "crypto_wallets_user_id_idx" ON "crypto_wallets"("user_id");
+CREATE INDEX "crypto_wallets_wallet_id_idx" ON "crypto_wallets"("wallet_id");
 
 -- CreateIndex
-CREATE INDEX "crypto_wallets_wallet_id_idx" ON "crypto_wallets"("wallet_id");
+CREATE UNIQUE INDEX "crypto_wallets_user_id_chain_key" ON "crypto_wallets"("user_id", "chain");
 
 -- CreateIndex
 CREATE INDEX "crypto_wallet_balances_user_id_idx" ON "crypto_wallet_balances"("user_id");
@@ -1031,6 +1072,15 @@ CREATE INDEX "unmatched_deposits_user_id_idx" ON "unmatched_deposits"("user_id")
 CREATE UNIQUE INDEX "unmatched_deposits_provider_provider_transaction_id_key" ON "unmatched_deposits"("provider", "provider_transaction_id");
 
 -- CreateIndex
+CREATE INDEX "pending_charges_status_next_reconcile_at_id_idx" ON "pending_charges"("status", "next_reconcile_at", "id");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "pending_charges_provider_provider_transaction_id_key" ON "pending_charges"("provider", "provider_transaction_id");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "webhook_receipts_provider_event_subject_id_key" ON "webhook_receipts"("provider", "event", "subject_id");
+
+-- CreateIndex
 CREATE UNIQUE INDEX "notifications_dedupe_key_key" ON "notifications"("dedupe_key");
 
 -- CreateIndex
@@ -1092,6 +1142,12 @@ CREATE INDEX "crypto_trade_transactions_status_created_at_idx" ON "crypto_trade_
 
 -- CreateIndex
 CREATE INDEX "crypto_trade_transactions_created_at_idx" ON "crypto_trade_transactions"("created_at");
+
+-- CreateIndex
+CREATE INDEX "crypto_trade_transactions_type_status_needs_review_next_rec_idx" ON "crypto_trade_transactions"("type", "status", "needs_review", "next_reconcile_at", "id");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "crypto_trade_transactions_sequence_id_key" ON "crypto_trade_transactions"("sequence_id");
 
 -- CreateIndex
 CREATE UNIQUE INDEX "quidax_ramp_quotes_merchant_reference_key" ON "quidax_ramp_quotes"("merchant_reference");

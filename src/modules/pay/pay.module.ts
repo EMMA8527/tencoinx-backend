@@ -1,24 +1,21 @@
 import { Module } from '@nestjs/common';
 import { PrismaModule } from '../../prisma/prisma.module';
 import { FlutterWaveModule } from '../../services/flutterwave/flutterwave.module';
+import { WithdrawalRateLimitModule } from '../../common/interceptor/withdrawal-rate-limit.module';
+import { ProfileModule } from '../profile/profile.module';
 import { PayController } from './pay.controller';
 import { PayService } from './pay.service';
-import { ProfileService } from '../profile/profile.service';
-import { TermiiModule } from 'src/services/termii/termii.module';
-import { OtpService } from 'src/services/otp/otp.service';
-import { WithdrawalRateLimitInterceptor } from '../../common/interceptor/withdrawal-rate-limit.interceptor';
-import { WithdrawalRateLimitService } from '../../common/interceptor/withdrawal-rate-limit.service';
 
 @Module({
-  imports: [PrismaModule, FlutterWaveModule, TermiiModule],
-  controllers: [PayController],
-  providers: [
-    PayService,
-    ProfileService,
-    OtpService,
-    WithdrawalRateLimitInterceptor,
-    WithdrawalRateLimitService,
+  // B51: ProfileService and the withdrawal limiter come from their modules, not as second copies declared here.
+  imports: [
+    PrismaModule,
+    FlutterWaveModule,
+    ProfileModule,
+    WithdrawalRateLimitModule,
   ],
+  controllers: [PayController],
+  providers: [PayService],
   exports: [PayService],
 })
 export class PayModule {}

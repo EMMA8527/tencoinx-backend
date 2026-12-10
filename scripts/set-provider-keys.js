@@ -35,7 +35,11 @@ const PROVIDERS = {
     ['openxswitch_api_key', 'API key', true],
     ['openxswitch_webhook_secret', 'Webhook secret', true],
   ],
-  quidax: [['quidax_private_key', 'Private key', true]],
+  quidax: [
+    ['quidax_private_key', 'Private key', true],
+    ['quidax_webhook_secret', 'Ramp webhook secret (signs X-Ramp-Signature)', true],
+  ],
+  coinmarketcap: [['coinmarketcap_api_key', 'Pro API key (X-CMC_PRO_API_KEY)', true]],
   yellowcard: [
     ['yellowcard_base_url', 'Base URL', false],
     ['yellowcard_api_key', 'API key', true],

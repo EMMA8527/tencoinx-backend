@@ -233,9 +233,59 @@ export function tradeNotificationContent(
         push: sameForPush(title, body),
       };
     }
+    case 'crypto.buy.processing':
+      return tradeUpdate(
+        kind,
+        trade,
+        'Payment received',
+        `We received your payment of ${decimalString(trade.fiatAmount, 2)} ${trade.fiatCurrency}. Your ${trade.cryptoCurrency} is on its way.`,
+      );
+    case 'crypto.buy.completed':
+      return tradeUpdate(
+        kind,
+        trade,
+        'Crypto purchase completed',
+        `${decimalString(trade.cryptoAmount)} ${trade.cryptoCurrency} has been sent to your wallet.`,
+      );
+    case 'crypto.buy.cancelled':
+      return tradeUpdate(
+        kind,
+        trade,
+        'Crypto purchase expired',
+        `Your order for ${decimalString(trade.cryptoAmount)} ${trade.cryptoCurrency} expired before we received payment. Nothing was charged.`,
+      );
+    case 'crypto.buy.failed':
+      return tradeUpdate(
+        kind,
+        trade,
+        'Crypto purchase failed',
+        `Your order for ${decimalString(trade.cryptoAmount)} ${trade.cryptoCurrency} could not be completed. If you paid, the payment will be returned.`,
+      );
     default: {
       const unreachable: never = kind;
       throw new Error(`Unhandled trade notification ${String(unreachable)}`);
     }
   }
+}
+
+/** A buy status update (B70). The amounts are the order's own, never a balance, so the push text can carry them. */
+function tradeUpdate(
+  kind: TradeNotificationKind,
+  trade: CryptoTradeTransaction,
+  title: string,
+  body: string,
+): NotificationContent {
+  return {
+    type: PayNotificationType.GENERAL,
+    title,
+    body,
+    metaData: {
+      event: kind,
+      reference: trade.reference,
+      status: trade.status,
+      cryptoCurrency: trade.cryptoCurrency,
+      cryptoNetwork: trade.cryptoNetwork,
+    },
+    push: sameForPush(title, body),
+  };
 }

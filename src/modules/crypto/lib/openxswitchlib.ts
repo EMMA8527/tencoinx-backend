@@ -6,7 +6,6 @@ import {
   OpenXSwitchFeeEstimate,
   OpenXSwitchTransactionObject,
 } from './types';
-import { randomUUID } from 'crypto';
 import { ProviderRejectedException } from 'src/common/errors/provider-rejected.exception';
 import { openXSwitchAccountFingerprint } from './openxswitch-account';
 
@@ -87,13 +86,15 @@ export class OpenXSwitchLib {
     return res.data;
   }
 
+  /** B74: pass a key derived from (customer, chain) so a retried or raced call returns the wallet already made. */
   async createWallet(payload: {
     refId: string;
     blockchain: string;
+    idempotencyKey: string;
   }): Promise<CryptoWalletEntity> {
     const config = await this.resolveConfig();
     const body = {
-      idempotencyKey: randomUUID(),
+      idempotencyKey: payload.idempotencyKey,
       accountId: config.ACCOUNT_ID,
       refId: payload.refId,
       blockchain: payload.blockchain,
@@ -125,18 +126,22 @@ export class OpenXSwitchLib {
    * Tokens and chains OpenXSwitch supports (GET /v2/chains/tokens-with-chains). The body's `data` is passed through to the
    * app unread, so it stays `unknown` here: nothing on our side may act on it without parsing it first.
    */
-  async getSupportTokensWithBlockchain(payload: {
-    chain?: string;
-  }): Promise<{ data: unknown }> {
+  /**
+   * Every token OpenXSwitch supports, with the chains it is on. The body is { success, data: Token[], totalPage, ... };
+   * the list is returned unfiltered (CryptoService filters and caches it) and unparsed beyond being an array.
+   * Pagination is not followed: OpenXSwitch returns the whole list on the first page today (see the report).
+   */
+  async getSupportTokensWithBlockchain(): Promise<unknown[]> {
     const config = await this.resolveConfig();
-    const res = await this.http.get<{ data: { data: unknown } }>(
+    const res = await this.http.get<{ data?: unknown }>(
       '/v2/chains/tokens-with-chains',
-      {
-        ...this.auth(config),
-        params: payload.chain ? { blockchain: payload.chain } : undefined,
-      },
+      this.auth(config),
     );
-    return res.data;
+    const tokens: unknown = res?.data;
+    if (!isUnknownArray(tokens)) {
+      throw new Error('OpenXSwitch returned no token list');
+    }
+    return tokens;
   }
 
   /**
@@ -326,4 +331,9 @@ function asStringRecord(value: unknown): Record<string, string> | null {
     } else return null;
   }
   return out;
+}
+
+/** Array.isArray narrows unknown to any[]; this keeps the elements unknown. */
+function isUnknownArray(value: unknown): value is unknown[] {
+  return Array.isArray(value);
 }

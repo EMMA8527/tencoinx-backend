@@ -30,7 +30,14 @@ export const CRYPTO_NOTIFICATION_KINDS = [
 ] as const;
 
 /** Built from a CryptoTradeTransaction. */
-export const TRADE_NOTIFICATION_KINDS = ['crypto.buy.initiated'] as const;
+export const TRADE_NOTIFICATION_KINDS = [
+  'crypto.buy.initiated',
+  // B70: written when Quidax's verified status moves the buy (quidax-buy.ts), once per kind and trade (dedupeKey).
+  'crypto.buy.processing',
+  'crypto.buy.completed',
+  'crypto.buy.cancelled',
+  'crypto.buy.failed',
+] as const;
 
 export type FiatNotificationKind = (typeof FIAT_NOTIFICATION_KINDS)[number];
 export type CryptoNotificationKind = (typeof CRYPTO_NOTIFICATION_KINDS)[number];
