@@ -270,6 +270,7 @@ const { OpenXSwitchService } = dist('services/openxswitch/openxswitch.service');
 const { FlutterWaveService } = dist('services/flutterwave/flutterwave.service');
 const { NotificationService } = dist('services/notification/notification.service');
 const { CountryPaymentConfigService } = dist('services/country-payment/country-payment-config.service');
+const { PlatformSettingsService } = dist('services/platform-settings/platform-settings.service');
 const { UserPinGuard } = dist('common/guards/pin.guard');
 const { WithdrawalRateLimitService } = dist('common/interceptor/withdrawal-rate-limit.service');
 const { PushService } = dist('services/notification/push.service');
@@ -284,7 +285,7 @@ let baseUrl;
 
 const signInCodes = new Map(); // email -> code
 const smsCodes = new Map(); // phone -> code
-const oxs = { withdrawCalls: [], withdrawMode: 'accept', withdrawDelayMs: 0, ledger: [], balances: [], listCalls: [], listMode: 'normal' };
+const oxs = { withdrawCalls: [], withdrawMode: 'accept', withdrawDelayMs: 0, ledger: [], balances: [], listCalls: [], listMode: 'normal', apiKey: null, getFails: new Map(), getAnswers: new Map() };
 const quidax = { initiateCalls: 0, confirmedRefs: [] };
 const notifyEvents = []; // every NotificationService.notify event, in order
 const fcm = { sent: [], deadTokens: new Set(), failAll: false }; // the FCM stub (PushService.messaging)
@@ -411,32 +412,31 @@ async function boot() {
   });
   lib.getFiatPrices = openx.getFiatPrices;
   lib.estimateWithdrawFee = async () => ({ fee: '1', token: 'USDT', feeInUSD: '1' });
-  // The real method runs (config check included); only the HTTP call is replaced.
-  const realWithdraw = lib.withdrawCrypto.bind(lib);
-  lib.withdrawCrypto = async (payload) => {
-    lib.ensureConfig = async () => {
-      if (oxs.withdrawMode === 'config-fails') throw new Error('settings table unreachable');
-      lib.API_KEY = SECRETS.openxswitchApiKey;
-    };
-    lib.http = {
-      post: async (urlPath, body) => {
-        oxs.withdrawCalls.push(body);
-        if (oxs.withdrawDelayMs) await sleep(oxs.withdrawDelayMs);
-        if (oxs.withdrawMode === 'reject') throw { status: 400, message: { message: 'Insufficient balance on wallet', success: false } };
-        if (oxs.withdrawMode === 'timeout') throw { status: undefined, message: 'timeout of 30000ms exceeded' };
-        return {
-          data: {
-            id: `oxs-tx-${randomUUID()}`, txHash: null, environment: 'test', network: 'testnet',
-            totalFee: { formatted: '0.000001', raw: '1' }, idempotencyKey: body.idempotencyKey,
-          },
-        };
+  // The real methods run (config check and account fingerprint included); only the credentials and HTTP are replaced.
+  // Credentials are read per call (L7), so changing oxs.apiKey between two calls is a key rotation.
+  oxs.apiKey = SECRETS.openxswitchApiKey;
+  lib.resolveConfig = async () => {
+    if (oxs.withdrawMode === 'config-fails') throw new Error('settings table unreachable');
+    return { API_KEY: oxs.apiKey, ACCOUNT_ID: 'e2e-account' };
+  };
+  lib.http.post = async (urlPath, body, config) => {
+    oxs.withdrawCalls.push({ ...body, authorization: config?.headers?.Authorization });
+    if (oxs.withdrawDelayMs) await sleep(oxs.withdrawDelayMs);
+    if (oxs.withdrawMode === 'reject') throw { status: 400, message: { message: 'Insufficient balance on wallet', success: false } };
+    if (oxs.withdrawMode === 'timeout') throw { status: undefined, message: 'timeout of 30000ms exceeded' };
+    return {
+      data: {
+        id: `oxs-tx-${randomUUID()}`, txHash: null, environment: 'test', network: 'testnet',
+        totalFee: { formatted: '0.000001', raw: '1' }, idempotencyKey: body.idempotencyKey,
       },
     };
-    return realWithdraw(payload);
   };
 
-  // The reconciler's lookups. They return the response's `data` unchecked, as the real ones do; the parsing is the app's.
+  // GET /v2/transactions, for the webhook (B36) and the reconciler. Returns the response's `data` unchecked, as the real
+  // one does; the parsing is the app's. getFails: id -> the error to throw; getAnswers: id -> what to answer instead.
   lib.getTransaction = async (transactionId) => {
+    if (oxs.getFails.has(transactionId)) throw oxs.getFails.get(transactionId);
+    if (oxs.getAnswers.has(transactionId)) return oxs.getAnswers.get(transactionId);
     const found = oxs.ledger.find((t) => t.id === transactionId);
     if (!found) throw { status: 404, message: { message: 'Transaction not found', success: false } };
     return found;
@@ -597,6 +597,16 @@ async function dropSlowInsertTrigger() {
   await prisma.$executeRawUnsafe('DROP FUNCTION IF EXISTS e2e_slow_insert()');
 }
 
+/** The same seam for fiat_transactions: requests that read a limit sum before any of them commits overlap for certain. */
+async function createSlowFiatInsertTrigger(seconds) {
+  await prisma.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION e2e_slow_fiat_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(${Number(seconds)}); RETURN NEW; END $$`);
+  await prisma.$executeRawUnsafe('CREATE TRIGGER e2e_slow_fiat_insert BEFORE INSERT ON fiat_transactions FOR EACH ROW EXECUTE FUNCTION e2e_slow_fiat_insert()');
+}
+async function dropSlowFiatInsertTrigger() {
+  await prisma.$executeRawUnsafe('DROP TRIGGER IF EXISTS e2e_slow_fiat_insert ON fiat_transactions');
+  await prisma.$executeRawUnsafe('DROP FUNCTION IF EXISTS e2e_slow_fiat_insert()');
+}
+
 async function balanceOf(userId, currency = 'NGN') {
   const latest = await prisma.fiatBalanceHistory.findFirst({ where: { userId, currency }, orderBy: { sequence: 'desc' } });
   return latest ? latest.afterBalance : new Prisma.Decimal(0);
@@ -643,11 +653,13 @@ async function addPayoutAccount(userId, currency = 'NGN') {
 }
 
 let chargeCounter = 900_000;
-async function deposit(email, amount, { status = 'successful', currency = 'NGN' } = {}) {
+/** `settled`: Flutterwave's amount_settled (default: the whole amount, no fee); 'omit' leaves it out. */
+async function deposit(email, amount, { status = 'successful', currency = 'NGN', settled = amount, paymentType = 'bank_transfer' } = {}) {
   const id = chargeCounter++;
   flw.charges.set(String(id), {
-    id, tx_ref: `va-${id}`, flw_ref: `FLW-MOCK-${id}`, amount, currency, status, payment_type: 'bank_transfer',
+    id, tx_ref: `va-${id}`, flw_ref: `FLW-MOCK-${id}`, amount, currency, status, payment_type: paymentType,
     customer: { email }, processor_response: 'Approved', narration: 'Deposit\u0000 with NUL',
+    ...(settled === 'omit' ? {} : { amount_settled: settled }),
   });
   const response = await flutterwaveWebhook({ event: 'charge.completed', 'event.type': 'BANK_TRANSFER_TRANSACTION', data: { id, amount: 99_999_999, customer: { email: 'attacker@evil.test' } }, meta_data: { originatorname: 'Payer\u0000 Name' } });
   return { id, reference: `FLW-MOCK-${id}`, response };
@@ -660,6 +672,7 @@ async function main() {
   await redis.flushdb();
   await boot();
   await dropSlowInsertTrigger(); // in case an earlier run died inside the wallet-lock check
+  await dropSlowFiatInsertTrigger();
   await dropFailingLedgerTrigger();
   await dropFailingCommitTrigger();
   await resetDatabase();
@@ -732,7 +745,8 @@ async function main() {
     const pending = await deposit(bob.email, 7_000, { status: 'pending' });
     check('a pending charge is not credited', pending.response.status === 200 && (await balanceOf(bob.userId)).isZero(), pending.response);
     const wrongCurrency = await deposit(bob.email, 7_000, { currency: 'GHS' });
-    check('a charge in another currency than the wallet is refused', wrongCurrency.response.status === 400 && (await balanceOf(bob.userId)).isZero(), wrongCurrency.response);
+    const parkedCurrency = await prisma.unmatchedDeposit.findFirst({ where: { providerTransactionId: String(wrongCurrency.id) } });
+    check('B37: a charge in another currency than the wallet is not credited: parked for review, answered 200', wrongCurrency.response.status === 200 && (await balanceOf(bob.userId)).isZero() && parkedCurrency?.reason === 'CURRENCY_MISMATCH' && parkedCurrency.userId === bob.userId && parkedCurrency.customerEmail === null && parkedCurrency.status === 'NEEDS_REVIEW', { response: wrongCurrency.response, parkedCurrency });
   });
 
   await section('Send money', async () => {
@@ -893,12 +907,12 @@ async function main() {
   });
 
   await section('Mobile money withdrawals pay whole units only', async () => {
-    // FlutterWaveService.toTransferAmount rounds mobile money to whole units (Math.round), so 100.50 would be paid as 101
-    // while 100.50 plus fee is debited. The pay service must refuse a fractional amount before anything is debited or sent.
+    // B46: the payout amount is the Decimal debited, sent exactly or refused (unsent, refunded); never rounded or floated.
     const flwService = app.get(FlutterWaveService);
-    const sent = flwService.toTransferAmount(100.5, 'mobile_money');
-    check('toTransferAmount rounds a fractional mobile money amount to a whole unit (100.5 -> 101)', sent === 101, sent);
-    check('toTransferAmount keeps two decimals for a bank transfer', flwService.toTransferAmount(100.5, 'bank_transfer') === 100.5);
+    const refusedWith = (amount, type) => { try { flwService.toTransferAmount(new Prisma.Decimal(amount), type); return null; } catch (error) { return error.message; } };
+    check('B46: toTransferAmount refuses a fractional mobile money amount instead of rounding it (100.5)', /whole amount/.test(refusedWith('100.5', 'mobile_money') ?? ''), refusedWith('100.5', 'mobile_money'));
+    check('B46: toTransferAmount refuses more than 2 decimals instead of rounding (100.555)', /Invalid payout amount/.test(refusedWith('100.555', 'bank_transfer') ?? ''));
+    check('B46: toTransferAmount sends a bank amount exactly (100.5, 0.1, 12345678901.23)', flwService.toTransferAmount(new Prisma.Decimal('100.5'), 'bank_transfer') === 100.5 && flwService.toTransferAmount(new Prisma.Decimal('0.1'), 'bank_transfer') === 0.1 && flwService.toTransferAmount(new Prisma.Decimal('12345678901.23'), 'bank_transfer') === 12345678901.23);
 
     const ghsDeposit = await deposit(carol.email, 1_000, { currency: 'GHS' });
     check('carol has a 1,000 GHS balance', ghsDeposit.response.status === 200 && (await balanceOf(carol.userId, 'GHS')).equals(1000), ghsDeposit.response);
@@ -1013,10 +1027,33 @@ async function main() {
 
     await resetLimits();
     oxs.withdrawMode = 'config-fails';
+    const rowsBeforeConfig = await prisma.cryptoTransaction.count({ where: { userId: alice.userId } });
     const notSent = await withdraw('5');
-    const notSentRow = await prisma.cryptoTransaction.findFirst({ where: { userId: alice.userId }, orderBy: { createdAt: 'desc' } });
-    check('when nothing could be sent, the withdrawal fails and releases the hold', notSent.status === 400 && notSentRow.status === 'failed', { notSent, status: notSentRow.status });
+    check('B62: when the OpenXSwitch keys cannot be read, the withdrawal is refused (503) before anything is held or sent', notSent.status === 503 && (await prisma.cryptoTransaction.count({ where: { userId: alice.userId } })) === rowsBeforeConfig, { notSent });
     oxs.withdrawMode = 'accept';
+
+    // B62: the account is recorded before sending, and a key changed in between stops the send.
+    await resetLimits();
+    const accountRow = await withdraw('5');
+    const recorded = await prisma.cryptoTransaction.findFirst({ where: { userId: alice.userId }, orderBy: { createdAt: 'desc' } });
+    check('B62: a crypto withdrawal records the OpenXSwitch account fingerprint (unknown:<16 hex>) and sends with that key', (accountRow.status === 201 || accountRow.status === 200) && /^unknown:[0-9a-f]{16}$/.test(recorded.providerAccount ?? '') && oxs.withdrawCalls.at(-1)?.authorization === `Bearer ${SECRETS.openxswitchApiKey}`, { provider: recorded.providerAccount });
+    await resetLimits();
+    const callsBeforeRotation = oxs.withdrawCalls.length;
+    const heldBeforeRotation = await pendingHeld();
+    const oxsLib = app.get(OpenXSwitchService).client;
+    const realLibWithdraw = oxsLib.withdrawCrypto;
+    const rotated = await withPatched(oxsLib, 'withdrawCrypto', async (payload) => { oxs.apiKey = 'e2e-rotated-openxswitch-key'; return realLibWithdraw.call(oxsLib, payload); }, () => withdraw('5'));
+    oxs.apiKey = SECRETS.openxswitchApiKey;
+    const rotatedRow = await prisma.cryptoTransaction.findFirst({ where: { userId: alice.userId }, orderBy: { createdAt: 'desc' } });
+    check('B62: keys changed between recording and sending: nothing is sent, the row fails, the hold is released, the key freed', rotated.status === 400 && oxs.withdrawCalls.length === callsBeforeRotation && rotatedRow.status === 'failed' && rotatedRow.idempotencyKey === null && (await pendingHeld()).equals(heldBeforeRotation), { rotated, calls: oxs.withdrawCalls.length - callsBeforeRotation, status: rotatedRow.status });
+
+    // B42: the amount is a plain decimal; Decimal would read 0x10 as 16 and 0b101 as 5.
+    await resetLimits();
+    const rowsBeforeOdd = await prisma.cryptoTransaction.count({ where: { userId: alice.userId } });
+    const odd = await withPatched(WithdrawalRateLimitService.prototype, 'claim', allowEveryWithdrawal, () => Promise.all(['0x10', '0b101', '0o7', '1e1', '-5', ' 5', '5.', '.5', 'Infinity'].map((amount) => withdraw(amount))));
+    check('B42: hex, binary, octal, exponent, signed, padded and partial amounts are refused at the boundary (422), nothing recorded', odd.every((r) => r.status === 422) && (await prisma.cryptoTransaction.count({ where: { userId: alice.userId } })) === rowsBeforeOdd, odd.map((r) => r.status));
+    const { parsePlainCryptoAmount } = dist('modules/crypto/crypto.service');
+    check('B42: the service refuses them too, should the DTO check ever be bypassed', ['0x10', '0b101', '1e1', '-5', 'Infinity', '5.'].every((v) => parsePlainCryptoAmount(v) === null) && parsePlainCryptoAmount('12.5').equals('12.5'));
 
     // A sign-in from a second device (another user agent) may not move money for 12 hours; the first device still can.
     const secondDevice = await signIn(alice.email, 'TencoinX/2.1 (Android 15; Pixel 9) e2e-second-device');
@@ -1032,81 +1069,120 @@ async function main() {
     check('the first device can still withdraw', firstDevice.status === 201 || firstDevice.status === 200, firstDevice);
   });
 
-  await section('OpenXSwitch webhook: signature, deposits once, out of order, withdrawals', async () => {
-    const event = (overrides = {}, tokenOverrides = {}) => ({
-      requestId: '',
-      method: 'wallets:deposit.success',
+  await section('OpenXSwitch webhook: signature, facts from the API only (B36), statuses (B41), deposits once, withdrawals', async () => {
+    // The signed body only names the transaction. Every fact comes from the stubbed API (oxs.ledger, oxs.balances); the
+    // body below deliberately carries other numbers, so a fact taken from it would show up.
+    const event = (id, method = 'wallets:deposit.success', extra = {}) => ({
+      requestId: '', method,
       params: {
-        id: 'oxs-dep-1', refId: randomUUID(), idempotencyKey: randomUUID(), txType: 'incoming', status: 'success',
-        amount: { value: '25.5', rawValue: '25500000' }, txHash: '0xdeposit1', confirmation: 1, confirmed: true,
-        confirmedAt: '2026-06-21T18:24:28.849Z', updatedAt: '2026-06-21T18:24:29.478Z',
-        wallet: { id: 'oxs-wallet-alice', token: { symbol: 'USDT', name: 'Tether', blockchain: 'tron', decimals: 6, isNative: false, balance: { value: '1025.5', rawValue: '1025500000' }, ...tokenOverrides } },
-        extraFieldFromProvider: { nested: true },
-        ...overrides,
+        id, refId: randomUUID(), txType: 'incoming', status: 'success', amount: { value: '25.5', rawValue: '25500000' },
+        wallet: { id: 'oxs-wallet-alice', token: { symbol: 'USDT', blockchain: 'tron', decimals: 6, balance: { value: '999999', rawValue: '1' } } },
+        extraFieldFromProvider: { nested: true }, ...extra,
       },
     });
-    const unsigned = await openxswitchWebhook(event(), { secret: null });
+    const apiTx = (overrides = {}) => ({
+      id: 'oxs-dep-1', refId: `dep-${randomUUID()}`, idempotencyKey: null, walletId: 'oxs-wallet-alice', txType: 'incoming', status: 'success',
+      tokenSymbol: 'USDT', tokenName: 'Tether', isNative: false, decimals: 6, blockchain: 'tron',
+      amount: { formatted: '25.5', raw: '25500000' }, totalAmount: null, totalFee: null, txHash: '0xdeposit1',
+      confirmation: '1', confirmed: true, confirmedAt: '2026-06-21T18:24:28.849Z', ...overrides,
+    });
+    const putTx = (tx) => { const at = oxs.ledger.findIndex((t) => t.id === tx.id); if (at >= 0) oxs.ledger.splice(at, 1); oxs.ledger.push(tx); return tx; };
+    const putBalance = (walletId, formatted, updatedAt) => {
+      for (let i = oxs.balances.length - 1; i >= 0; i--) if (oxs.balances[i].walletId === walletId) oxs.balances.splice(i, 1);
+      oxs.balances.push({ walletId, token: { symbol: 'USDT', blockchain: 'tron', decimals: 6 }, amount: { formatted, raw: '1' }, environment: 'test', createdAt: updatedAt, updatedAt });
+    };
+
+    const unsigned = await openxswitchWebhook(event('oxs-dep-1'), { secret: null });
     check('unsigned crypto webhook is rejected (401)', unsigned.status === 401, unsigned);
-    const wrong = await openxswitchWebhook(event(), { secret: 'wrong-secret' });
+    const wrong = await openxswitchWebhook(event('oxs-dep-1'), { secret: 'wrong-secret' });
     check('wrongly signed crypto webhook is rejected (401)', wrong.status === 401, wrong);
-    const tampered = await openxswitchWebhook(event(), { tamper: (raw) => raw.replace('"25.5"', '"2550"') });
+    const tampered = await openxswitchWebhook(event('oxs-dep-1'), { tamper: (raw) => raw.replace('"25.5"', '"2550"') });
     check('a tampered body is rejected (401)', tampered.status === 401, tampered);
     await prisma.platformSetting.update({ where: { key: 'default' }, data: { openxswitchWebhookSecret: null } });
-    const noSecret = await openxswitchWebhook(event());
+    const noSecret = await openxswitchWebhook(event('oxs-dep-1'));
     check('no configured secret fails closed (503)', noSecret.status === 503, noSecret);
     await prisma.platformSetting.update({ where: { key: 'default' }, data: { openxswitchWebhookSecret: SECRETS.openxswitchWebhookSecret } });
 
-    const pendingEvent = event({ status: 'pending', confirmedAt: null, updatedAt: '2026-06-21T18:21:08.349Z', txHash: undefined }, { balance: { value: '1000', rawValue: '1000000000' } });
-    pendingEvent.method = 'wallets:deposit.pending';
-    const first = await openxswitchWebhook(pendingEvent);
-    check('a pending deposit without txHash is recorded', first.status === 200, first);
-    const success = await openxswitchWebhook(event());
+    // B36: an unclear re-fetch is never acted on, and is answered non-2xx so OpenXSwitch delivers it again.
+    oxs.getFails.set('oxs-dep-timeout', { status: undefined, message: 'timeout of 30000ms exceeded' });
+    oxs.getFails.set('oxs-dep-5xx', { status: 503, message: 'upstream unavailable' });
+    oxs.getAnswers.set('oxs-dep-garbled', { id: 'oxs-dep-garbled', status: 'success', txType: 'incoming' });
+    oxs.getAnswers.set('oxs-dep-swapped', apiTx({ id: 'oxs-dep-someone-else' }));
+    const unclear = await Promise.all(['oxs-dep-timeout', 'oxs-dep-5xx', 'oxs-dep-garbled', 'oxs-dep-swapped', 'oxs-dep-unknown-to-api'].map((id) => openxswitchWebhook(event(id))));
+    const unclearRows = await prisma.cryptoTransaction.count({ where: { providerTransactionId: { in: ['oxs-dep-timeout', 'oxs-dep-5xx', 'oxs-dep-garbled', 'oxs-dep-swapped', 'oxs-dep-someone-else', 'oxs-dep-unknown-to-api'] } } });
+    check('B36: re-fetch timeout, 5xx, unreadable answer, another transaction, or 404: answered 502, nothing recorded', unclear.every((r) => r.status === 502) && unclearRows === 0, unclear.map((r) => r.status));
+    const noId = await openxswitchWebhook({ requestId: '', method: 'wallets:deposit.success', params: { amount: { value: '1' } } });
+    check('B36: a body without a transaction id is refused (400)', noId.status === 400, noId);
+
+    const T0 = '2026-06-20T10:00:00.000Z'; const T1 = '2026-06-21T18:24:29.478Z'; const T2 = '2026-06-23T09:00:00.000Z';
+    putTx(apiTx({ status: 'pending', txHash: null, confirmedAt: null }));
+    const first = await openxswitchWebhook(event('oxs-dep-1', 'wallets:deposit.pending'));
+    const pendingRow = await prisma.cryptoTransaction.findFirst({ where: { providerTransactionId: 'oxs-dep-1' } });
+    check('a pending deposit without txHash is recorded as pending', first.status === 200 && pendingRow?.status === 'pending', first);
+
+    // A success with no balance line yet is unclear: retried, not recorded.
+    putTx(apiTx());
+    const noBalance = await openxswitchWebhook(event('oxs-dep-1'));
+    check('B36: a success whose balance cannot be fetched yet is answered 502 and leaves the row pending', noBalance.status === 502 && (await prisma.cryptoTransaction.findFirst({ where: { providerTransactionId: 'oxs-dep-1' } })).status === 'pending', noBalance);
+
+    putBalance('oxs-wallet-alice', '1025.5', T1);
+    const success = await openxswitchWebhook(event('oxs-dep-1', 'wallets:deposit.success', { amount: { value: '99999', rawValue: '1' } }));
     check('the success event is accepted', success.status === 200, success);
-    const replays = await Promise.all([openxswitchWebhook(event()), openxswitchWebhook(event()), openxswitchWebhook(pendingEvent)]);
-    check('replays and a late pending answer 200', replays.every((r) => r.status === 200), replays);
+    const replays = await Promise.all([openxswitchWebhook(event('oxs-dep-1')), openxswitchWebhook(event('oxs-dep-1')), openxswitchWebhook(event('oxs-dep-1', 'wallets:deposit.pending'))]);
+    check('replays, and a late "pending" event (re-fetched as success), answer 200', replays.every((r) => r.status === 200), replays);
     const deposits = await prisma.cryptoTransaction.findMany({ where: { providerTransactionId: 'oxs-dep-1' } });
-    check('the deposit is recorded once, as success', deposits.length === 1 && deposits[0].status === 'success' && deposits[0].amount.equals('25.5') && deposits[0].hash === '0xdeposit1', deposits.map((d) => ({ status: d.status, amount: String(d.amount) })));
-    const sequentialReplay = await openxswitchWebhook(event());
+    check('B36: the deposit is recorded once, as success, with the API amount (25.5), not the body\'s (99999)', deposits.length === 1 && deposits[0].status === 'success' && deposits[0].amount.equals('25.5') && deposits[0].hash === '0xdeposit1', deposits.map((d) => ({ status: d.status, amount: String(d.amount) })));
+    const sequentialReplay = await openxswitchWebhook(event('oxs-dep-1'));
     const depositReference = deposits[0]?.reference;
     const auditRows = await prisma.userAuditLog.count({ where: { userId: alice.userId, action: 'CRYPTO_DEPOSIT_RECEIVED', meta: { path: ['reference'], equals: depositReference } } });
-    const depositRow = await prisma.cryptoTransaction.findFirst({ where: { reference: depositReference }, select: { id: true } });
-    const notices = notifyEvents.filter((n) => n.kind === 'crypto.deposit.credited' && n.cryptoTransactionId === depositRow?.id).length;
-    check('a success replayed 3 times writes one audit row and sends one notification', sequentialReplay.status === 200 && sequentialReplay.body.message === 'Webhook already processed' && auditRows === 1 && notices === 1, { sequentialReplay: sequentialReplay.body, auditRows, notices });
+    const notices = notifyEvents.filter((n) => n.kind === 'crypto.deposit.credited' && n.cryptoTransactionId === deposits[0]?.id).length;
+    check('a success replayed 4 times writes one audit row and sends one notification', sequentialReplay.status === 200 && sequentialReplay.body.message === 'Webhook already processed' && auditRows === 1 && notices === 1, { sequentialReplay: sequentialReplay.body, auditRows, notices });
     const asset = await prisma.cryptoWalletAsset.findFirst({ where: { cryptoWalletId: wallet.id } });
-    check('the balance is the success event\'s snapshot; the late pending did not restore an older one', asset.balance.equals('1025.5'), String(asset.balance));
-    const olderSuccess = event({ id: 'oxs-dep-0', updatedAt: '2026-06-20T10:00:00.000Z', txHash: '0xolder' }, { balance: { value: '900', rawValue: '900000000' } });
-    await openxswitchWebhook(olderSuccess);
+    check('B36: the balance is OpenXSwitch\'s (1025.5), not the body\'s (999999)', asset.balance.equals('1025.5'), String(asset.balance));
+    // With a balance line present, a re-fetch that answers with another transaction is still refused.
+    oxs.getAnswers.set('oxs-dep-swapped-2', apiTx({ id: 'oxs-dep-other-2', txHash: '0xother2' }));
+    const swapped = await openxswitchWebhook(event('oxs-dep-swapped-2'));
+    check('B36: an API answer for another transaction than the one named is refused (502), nothing recorded', swapped.status === 502 && (await prisma.cryptoTransaction.count({ where: { providerTransactionId: { in: ['oxs-dep-swapped-2', 'oxs-dep-other-2'] } } })) === 0, swapped);
+    putTx(apiTx({ id: 'oxs-dep-0', txHash: '0xolder' }));
+    putBalance('oxs-wallet-alice', '900', T0);
+    await openxswitchWebhook(event('oxs-dep-0'));
     const afterOlder = await prisma.cryptoWalletAsset.findFirst({ where: { cryptoWalletId: wallet.id } });
-    check('an older event records its transaction but does not overwrite a newer balance', afterOlder.balance.equals('1025.5') && (await prisma.cryptoTransaction.count({ where: { providerTransactionId: 'oxs-dep-0' } })) === 1, String(afterOlder.balance));
-    const badAmount = await openxswitchWebhook(event({ id: 'oxs-dep-bad', amount: { value: 'abc', rawValue: 'x' } }));
-    check('an invalid required amount fails loudly (400) so the provider retries', badAmount.status === 400 && (await prisma.cryptoTransaction.count({ where: { providerTransactionId: 'oxs-dep-bad' } })) === 0, badAmount);
+    check('an older balance snapshot records its transaction but does not overwrite a newer balance', afterOlder.balance.equals('1025.5') && (await prisma.cryptoTransaction.count({ where: { providerTransactionId: 'oxs-dep-0' } })) === 1, String(afterOlder.balance));
 
-    // A second customer with a wallet on the same chain. Each deposit must land on the wallet OpenXSwitch names, so one
-    // deposit is sent to each wallet: matching on the chain alone would put both on the same customer.
+    const foreign = putTx(apiTx({ id: 'oxs-dep-foreign', walletId: 'oxs-wallet-not-ours' }));
+    const ignored = await openxswitchWebhook(event(foreign.id));
+    check('a transaction on a wallet that is not a customer\'s is acknowledged and ignored (200)', ignored.status === 200 && ignored.body.message === 'Event ignored' && (await prisma.cryptoTransaction.count({ where: { providerTransactionId: foreign.id } })) === 0, ignored);
+
+    // A second customer with a wallet on the same chain: each deposit lands on the wallet OpenXSwitch's API names.
     const bobWallet = await prisma.cryptoWallet.create({ data: { userId: bob.userId, refId: 'ref-bob', walletId: 'oxs-wallet-bob', chain: 'tron', protocol: 'TRC20', address: 'TBobAddress' } });
-    const toBob = await openxswitchWebhook(event({ id: 'oxs-dep-bob', txHash: '0xdepositbob', updatedAt: '2026-06-23T09:00:00.000Z', wallet: { id: 'oxs-wallet-bob', token: { symbol: 'USDT', name: 'Tether', blockchain: 'tron', decimals: 6, isNative: false, balance: { value: '40', rawValue: '40000000' } } } }));
-    const toAlice = await openxswitchWebhook(event({ id: 'oxs-dep-alice-2', txHash: '0xdepositalice2', updatedAt: '2026-06-23T09:00:01.000Z' }, { balance: { value: '1030.5', rawValue: '1030500000' } }));
+    putTx(apiTx({ id: 'oxs-dep-bob', walletId: 'oxs-wallet-bob', txHash: '0xdepositbob' }));
+    putBalance('oxs-wallet-bob', '40', T2);
+    putTx(apiTx({ id: 'oxs-dep-alice-2', txHash: '0xdepositalice2' }));
+    putBalance('oxs-wallet-alice', '1030.5', T2);
+    // The bob deposit's body names alice's wallet: only the API's wallet counts.
+    const toBob = await openxswitchWebhook(event('oxs-dep-bob'));
+    const toAlice = await openxswitchWebhook(event('oxs-dep-alice-2'));
     const bobRow = await prisma.cryptoTransaction.findFirst({ where: { providerTransactionId: 'oxs-dep-bob' } });
     const aliceRow = await prisma.cryptoTransaction.findFirst({ where: { providerTransactionId: 'oxs-dep-alice-2' } });
     const bobAsset = await prisma.cryptoWalletAsset.findFirst({ where: { cryptoWalletId: bobWallet.id } });
     const aliceAsset = await prisma.cryptoWalletAsset.findFirst({ where: { cryptoWalletId: wallet.id } });
-    check('a deposit to a second customer\'s wallet on the same chain is credited to that customer only', toBob.status === 200 && toAlice.status === 200
+    check('B36: each deposit is credited to the wallet the API names, never the one in the body', toBob.status === 200 && toAlice.status === 200
       && bobRow?.userId === bob.userId && bobRow?.cryptoWalletId === bobWallet.id && bobAsset?.balance.equals(40)
       && aliceRow?.userId === alice.userId && aliceRow?.cryptoWalletId === wallet.id && aliceAsset.balance.equals('1030.5'),
     { bobRow: bobRow && { userId: bobRow.userId, wallet: bobRow.cryptoWalletId }, aliceRow: aliceRow && { userId: aliceRow.userId, wallet: aliceRow.cryptoWalletId }, bobBalance: String(bobAsset?.balance), aliceBalance: String(aliceAsset.balance) });
 
-    // An event on bob's wallet whose idempotencyKey names alice's pending withdrawal must not touch alice's row.
+    // A transaction on bob's wallet whose idempotencyKey names alice's pending withdrawal must not touch alice's row.
     const victim = await prisma.cryptoTransaction.findFirst({ where: { userId: alice.userId, type: 'WITHDRAW', status: 'pending' }, orderBy: { createdAt: 'asc' } });
-    const crossOwner = await openxswitchWebhook({
-      requestId: '', method: 'wallets:withdraw.failed',
-      params: { ...event().params, id: 'oxs-wd-cross-owner', txType: 'outgoing', status: 'failed', idempotencyKey: victim.id, txHash: '0xcross', amount: { value: String(victim.amount), rawValue: '1' }, updatedAt: '2026-06-23T10:00:00.000Z', wallet: { id: 'oxs-wallet-bob', token: { symbol: 'USDT', name: 'Tether', blockchain: 'tron', decimals: 6, isNative: false, balance: { value: '999', rawValue: '999000000' } } } },
-    });
+    putTx(apiTx({ id: 'oxs-wd-cross-owner', walletId: 'oxs-wallet-bob', txType: 'outgoing', status: 'failed', idempotencyKey: victim.id, txHash: '0xcross', amount: { formatted: String(victim.amount), raw: '1' } }));
+    const crossOwner = await openxswitchWebhook(event('oxs-wd-cross-owner', 'wallets:withdraw.failed'));
     const victimAfter = await prisma.cryptoTransaction.findUnique({ where: { id: victim.id } });
     const bobAssetAfter = await prisma.cryptoWalletAsset.findFirst({ where: { cryptoWalletId: bobWallet.id } });
     check('an event naming another customer\'s withdrawal is refused (400) and changes nothing', crossOwner.status === 400 && victimAfter.status === 'pending' && victimAfter.providerTransactionId === victim.providerTransactionId && JSON.stringify(victimAfter.webhookMetaData) === JSON.stringify(victim.webhookMetaData) && String(victimAfter.updatedAt?.toISOString()) === String(victim.updatedAt?.toISOString()) && bobAssetAfter.balance.equals(40) && (await prisma.cryptoTransaction.count({ where: { providerTransactionId: 'oxs-wd-cross-owner' } })) === 0, { crossOwner, status: victimAfter.status, bobBalance: String(bobAssetAfter.balance) });
 
     // The signature covers the exact bytes received: extra whitespace and reordered keys, as a provider may send them.
-    const spaced = event({ id: 'oxs-dep-spaced', txHash: '0xspaced', updatedAt: '2026-06-23T11:00:00.000Z', wallet: { id: 'oxs-wallet-bob', token: { symbol: 'USDT', name: 'Tether', blockchain: 'tron', decimals: 6, isNative: false, balance: { value: '45', rawValue: '45000000' } } } });
+    putTx(apiTx({ id: 'oxs-dep-spaced', walletId: 'oxs-wallet-bob', txHash: '0xspaced' }));
+    putBalance('oxs-wallet-bob', '45', '2026-06-23T11:00:00.000Z');
+    const spaced = event('oxs-dep-spaced');
     const spacedRaw = `{\n  "params" :  ${JSON.stringify(spaced.params, null, 3)} ,\n\t"method":"${spaced.method}",   "requestId": ""\n}\n`;
     const reserialized = JSON.stringify(JSON.parse(spacedRaw));
     check('the test body really differs from its re-serialized JSON', spacedRaw !== reserialized && spacedRaw.indexOf('"params"') < spacedRaw.indexOf('"method"'));
@@ -1115,19 +1191,34 @@ async function main() {
     const signedRaw = await api('POST', '/webhooks/crypto', { rawBody: spacedRaw, headers: { 'x-webhook-signature': hmacHex(SECRETS.openxswitchWebhookSecret, spacedRaw) } });
     check('a signature over the exact bytes (whitespace, reordered keys) is accepted and recorded', signedRaw.status === 200 && (await prisma.cryptoTransaction.count({ where: { providerTransactionId: 'oxs-dep-spaced', userId: bob.userId } })) === 1, signedRaw);
 
-    const ours = await prisma.cryptoTransaction.findFirst({ where: { userId: alice.userId, type: 'WITHDRAW', status: 'pending' }, orderBy: { createdAt: 'asc' } });
-    const withdrawEvent = (status, id) => ({
-      requestId: '', method: `wallets:withdraw.${status}`,
-      params: { ...event().params, id, txType: 'outgoing', status, idempotencyKey: ours.id, txHash: '0xwithdraw', amount: { value: String(ours.amount), rawValue: '1' }, totalFee: { value: '0.000001224105803529', rawValue: '1224105803529' }, updatedAt: '2026-06-22T10:00:00.000Z' },
-    });
-    const withdrawn = await openxswitchWebhook(withdrawEvent('success', ours.providerTransactionId ?? 'oxs-wd-1'));
+    const openWithdrawals = () => prisma.cryptoTransaction.findMany({ where: { userId: alice.userId, type: 'WITHDRAW', status: 'pending', needsReview: false }, orderBy: { createdAt: 'asc' } });
+    const withdrawalTx = (row, status, id) => putTx(apiTx({ id, txType: 'outgoing', status, idempotencyKey: row.id, refId: row.reference, txHash: `0x${status}`, amount: { formatted: String(row.amount), raw: '1' }, totalFee: { formatted: '0.000001224105803529', raw: '1224105803529' } }));
+    const [ours, another, cancelled, weird] = await openWithdrawals();
+    putBalance('oxs-wallet-alice', '1000', '2026-06-24T10:00:00.000Z');
+    withdrawalTx(ours, 'success', ours.providerTransactionId ?? 'oxs-wd-1');
+    const withdrawn = await openxswitchWebhook(event(ours.providerTransactionId ?? 'oxs-wd-1', 'wallets:withdraw.success'));
     const settled = await prisma.cryptoTransaction.findUnique({ where: { id: ours.id } });
-    check('a withdrawal event settles the row our request created', withdrawn.status === 200 && settled.status === 'success' && (await prisma.cryptoTransaction.count({ where: { type: 'WITHDRAW', hash: '0xwithdraw' } })) === 1, { withdrawn, status: settled.status });
-    const another = await prisma.cryptoTransaction.findFirst({ where: { userId: alice.userId, type: 'WITHDRAW', status: 'pending' }, orderBy: { createdAt: 'asc' } });
-    const failEvent = withdrawEvent('failed', another.providerTransactionId ?? 'oxs-wd-2');
-    failEvent.params.idempotencyKey = another.id;
-    const failed = await openxswitchWebhook(failEvent);
-    check('a failed withdrawal is recorded as failed', failed.status === 200 && (await prisma.cryptoTransaction.findUnique({ where: { id: another.id } })).status === 'failed', failed);
+    check('a withdrawal success settles the row our request created', withdrawn.status === 200 && settled.status === 'success' && (await prisma.cryptoTransaction.count({ where: { type: 'WITHDRAW', hash: '0xsuccess' } })) === 1, { withdrawn, status: settled.status });
+    withdrawalTx(another, 'failed', another.providerTransactionId ?? 'oxs-wd-2');
+    // The body says success; the API says failed.
+    const failed = await openxswitchWebhook(event(another.providerTransactionId ?? 'oxs-wd-2', 'wallets:withdraw.success'));
+    check('B36: a withdrawal the API reports failed is recorded as failed, whatever the body says', failed.status === 200 && (await prisma.cryptoTransaction.findUnique({ where: { id: another.id } })).status === 'failed', failed);
+
+    // B41: cancelled (and rejected, expired) is final: the hold is released. An unknown status flags the row for a person.
+    withdrawalTx(cancelled, 'CANCELLED', cancelled.providerTransactionId ?? 'oxs-wd-3');
+    const cancelledAnswer = await openxswitchWebhook(event(cancelled.providerTransactionId ?? 'oxs-wd-3', 'wallets:withdraw.cancelled'));
+    check('B41: a cancelled withdrawal is final: recorded failed, hold released (200)', cancelledAnswer.status === 200 && (await prisma.cryptoTransaction.findUnique({ where: { id: cancelled.id } })).status === 'failed', cancelledAnswer);
+    const weirdId = weird.providerTransactionId ?? 'oxs-wd-4';
+    withdrawalTx(weird, 'reversal_in_review', weirdId);
+    const weirdAnswers = [await openxswitchWebhook(event(weirdId, 'wallets:withdraw.updated')), await openxswitchWebhook(event(weirdId, 'wallets:withdraw.updated'))];
+    const weirdAfter = await prisma.cryptoTransaction.findUnique({ where: { id: weird.id } });
+    check('B41: an unknown status is answered 200 (not a permanent 400), the withdrawal stays held and is flagged for review once', weirdAnswers.every((r) => r.status === 200) && weirdAfter.status === 'pending' && weirdAfter.needsReview === true && weirdAfter.reviewReason === 'unknown-provider-status' && capturedLogs.filter((l) => l.includes(`crypto withdrawal=${weird.id}`) && l.includes('flagged for review')).length === 1, { statuses: weirdAnswers.map((r) => r.status), status: weirdAfter.status, reason: weirdAfter.reviewReason });
+    putTx(apiTx({ id: 'oxs-dep-unknown-status', status: 'on_hold_aml' }));
+    const unknownDeposit = await openxswitchWebhook(event('oxs-dep-unknown-status'));
+    check('B41: an unknown status on a deposit we have no row for is acknowledged and records nothing', unknownDeposit.status === 200 && (await prisma.cryptoTransaction.count({ where: { providerTransactionId: 'oxs-dep-unknown-status' } })) === 0, unknownDeposit);
+    // Back in the reconciler's scan for later sections, and the API stub emptied.
+    await prisma.cryptoTransaction.update({ where: { id: weird.id }, data: { needsReview: false, reviewReason: null } });
+    oxs.ledger.length = 0; oxs.balances.length = 0; oxs.getFails.clear(); oxs.getAnswers.clear();
   });
 
   await section('Dojah webhook', async () => {
@@ -1714,6 +1805,284 @@ async function main() {
     check('after 5 wrong codes the sign-in code is dead: the right code is refused', misses.every((st) => st === 400) && rightButDead.status === 400 && otpRow?.attempts === 5, { misses, right: rightButDead.status, attempts: otpRow?.attempts });
     const fresh = await signIn(ivy.email);
     check('a newly requested code works', fresh.status === 200, fresh);
+    await resetLimits();
+  });
+
+  await section('Deposits credit what Flutterwave settled; deposits we cannot credit are parked (B28, B37, B42)', async () => {
+    await resetLimits();
+    const kate = await signUpAndIn('kate_e2e', 'ng_ngn');
+    const redeliver = (id) => flutterwaveWebhook({ event: 'charge.completed', data: { id, amount: 99_999_999 } });
+    const parkedFor = (id) => prisma.unmatchedDeposit.findMany({ where: { provider: 'flutterWave', providerTransactionId: String(id) } });
+
+    const net = await deposit(kate.email, 10_000, { settled: 9_860 });
+    const row = await prisma.fiatTransaction.findUnique({ where: { reference: net.reference } });
+    await notificationQueueIdle();
+    check('B28: a 10,000 charge with 9,860 settled credits 9,860, records the 140 fee, and the customer is told 9,860', net.response.status === 200 && (await balanceOf(kate.userId)).equals(9860) && row.amount.equals(9860) && row.totalAmount.equals(9860) && row.fee.equals(140) && notifyEvents.some((e) => e.kind === 'deposit.credited' && e.fiatTransactionId === row.id), { response: net.response.body, amount: String(row?.amount), fee: String(row?.fee) });
+    const history = await api('GET', '/pay/transactions', { token: kate.token });
+    const shown = history.body?.data?.transactions?.find?.((t) => t.reference === net.reference) ?? history.body?.data?.items?.find?.((t) => t.reference === net.reference);
+    check('B28: the history shows the credited 9,860, not the 10,000 charged', history.status === 200 && JSON.stringify(shown ?? history.body).includes('9860') && !JSON.stringify(shown ?? {}).includes('10000'), shown ?? history.body);
+
+    const cases = [
+      ['no amount_settled', { settled: 'omit' }, 'SETTLED_AMOUNT_MISSING', 5_000],
+      ['amount_settled above the amount', { settled: 5_001 }, 'SETTLED_AMOUNT_INVALID', 5_000],
+      ['amount_settled of 0', { settled: 0 }, 'SETTLED_AMOUNT_INVALID', 5_000],
+      ['amount_settled with 3 decimals', { settled: 4_999.999 }, 'SETTLED_AMOUNT_INVALID', 5_000],
+      ['amount_settled as hex text', { settled: '0x1388' }, 'SETTLED_AMOUNT_INVALID', 5_000],
+      ['an amount with 3 decimals (never rounded)', { settled: 100 }, 'AMOUNT_PRECISION', 100.555],
+      ['a card payment', { paymentType: 'card' }, 'UNSUPPORTED_PAYMENT_TYPE', 5_000],
+    ];
+    for (const [label, options, reason, amount] of cases) {
+      const before = await balanceOf(kate.userId);
+      const sent = await deposit(kate.email, amount, options);
+      const parked = await parkedFor(sent.id);
+      check(`B28/B37: ${label} is not credited; parked as ${reason}, answered 200`, sent.response.status === 200 && (await balanceOf(kate.userId)).equals(before) && !(await prisma.fiatTransaction.findUnique({ where: { reference: sent.reference } })) && parked.length === 1 && parked[0].reason === reason && parked[0].userId === kate.userId && parked[0].customerEmail === null, { response: sent.response.body, parked });
+    }
+
+    const stranger = await deposit('Nobody.Here@Example.TEST', 3_000);
+    const replays = await Promise.all(Array.from({ length: 5 }, () => redeliver(stranger.id)));
+    const strangerRows = await parkedFor(stranger.id);
+    check('B37: a charge for an unknown email is parked once, with only what resolving needs; 5 parallel redeliveries answer 200', stranger.response.status === 200 && replays.every((r) => r.status === 200) && strangerRows.length === 1 && strangerRows[0].reason === 'UNKNOWN_CUSTOMER' && strangerRows[0].userId === null && strangerRows[0].customerEmail === 'nobody.here@example.test' && strangerRows[0].amount.equals(3000) && strangerRows[0].amountSettled.equals(3000) && strangerRows[0].providerReference === stranger.reference && strangerRows[0].status === 'NEEDS_REVIEW', { replays: replays.map((r) => r.status), strangerRows });
+    // The customer appears later: a redelivery still never re-decides a parked deposit.
+    flw.charges.get(String(stranger.id)).customer.email = kate.email;
+    const later = await redeliver(stranger.id);
+    check('B37: a parked deposit is never re-evaluated by a redelivery (a person decides)', later.status === 200 && later.body.alreadyProcessed === true && !(await prisma.fiatTransaction.findUnique({ where: { reference: stranger.reference } })) && (await parkedFor(stranger.id)).length === 1, later.body);
+    check('B37: the provider body never reaches the stored row (its amount 99,999,999 is ignored)', !(await prisma.unmatchedDeposit.findFirst({ where: { amount: 99_999_999 } })));
+    const ledger = await ledgerViolations();
+    check('ledger chains are intact after the deposit checks', ledger.problems.length === 0, ledger.problems.slice(0, 5));
+  });
+
+  await section('Sends: idempotency key, per-send maximum (B39)', async () => {
+    await resetLimits();
+    const leo = await signUpAndIn('leo_e2e', 'ng_ngn');
+    const mia = await signUpAndIn('mia_e2e', 'ng_ngn');
+    await deposit(leo.email, 50_000);
+    const send = (body) => api('POST', '/pay/send', { token: leo.token, body: { receiverId: mia.userId, pin: PIN, ...body } });
+    const sendRows = (key) => prisma.fiatTransaction.count({ where: { userId: leo.userId, type: 'SEND', ...(key ? { idempotencyKey: key } : {}) } });
+
+    const key = `send-${randomUUID()}`;
+    const first = await send({ amount: '1000', idempotencyKey: key });
+    const again = await send({ amount: '1000', idempotencyKey: key });
+    check('B39: a repeated send with the same key returns the first result (same reference) and moves money once', first.status === 201 && again.status === 201 && again.body.data.reference === first.body.data.reference && again.body.data.amount === first.body.data.amount && (await sendRows(key)) === 1 && (await balanceOf(mia.userId)).equals(1000), { first: first.body, again: again.body });
+
+    const parallelKey = `send-${randomUUID()}`;
+    const leoBefore = await balanceOf(leo.userId);
+    const parallel = await Promise.all(Array.from({ length: 10 }, () => send({ amount: '500', idempotencyKey: parallelKey })));
+    const references = new Set(parallel.map((r) => r.body?.data?.reference));
+    check('B39: 10 parallel sends with one key: one transfer, every answer 201 with the same reference', parallel.every((r) => r.status === 201) && references.size === 1 && (await sendRows(parallelKey)) === 1 && (await balanceOf(mia.userId)).equals(1500) && (await balanceOf(leo.userId)).equals(leoBefore.minus((await prisma.fiatTransaction.findFirst({ where: { idempotencyKey: parallelKey } })).totalAmount)), { statuses: parallel.map((r) => r.status), references: [...references] });
+
+    const otherAmount = await send({ amount: '999', idempotencyKey: key });
+    const otherReceiver = await api('POST', '/pay/send', { token: leo.token, body: { receiverId: alice.userId, amount: '1000', pin: PIN, idempotencyKey: key } });
+    check('B39: the same key for another amount or recipient is refused (409), nothing moves', otherAmount.status === 409 && otherReceiver.status === 409 && (await sendRows()) === 2, { otherAmount, otherReceiver });
+    const badKey = await send({ amount: '10', idempotencyKey: 'short' });
+    check('B39: a malformed key is refused at the boundary (422)', badKey.status === 422, badKey);
+    const noKey = [await send({ amount: '10' }), await send({ amount: '10' })];
+    check('B39: without a key, every send is its own transfer (old app builds unchanged)', noKey.every((r) => r.status === 201) && noKey[0].body.data.reference !== noKey[1].body.data.reference, noKey.map((r) => r.status));
+
+    const ng = await prisma.fiatCurrencyConfig.findFirstOrThrow({ where: { countryCode: 'NG' } });
+    await prisma.fiatCurrencyConfig.update({ where: { id: ng.id }, data: { maxSend: 2_000 } });
+    const over = await send({ amount: '2000.01' });
+    const atMax = await send({ amount: '2000' });
+    await prisma.fiatCurrencyConfig.update({ where: { id: ng.id }, data: { maxSend: null } });
+    const overWithdrawMax = await send({ amount: '2000000.01' });
+    check('B39: a send above the country\'s maxSend is refused (400); at the max it goes; with none set, maxWithdraw applies', over.status === 400 && /at most/.test(over.body.message) && atMax.status === 201 && overWithdrawMax.status === 400 && /at most/.test(overWithdrawMax.body.message), { over: over.body, atMax: atMax.status, overWithdrawMax: overWithdrawMax.body });
+    const settings = app.get(PlatformSettingsService);
+    await prisma.platformSetting.update({ where: { key: 'default' }, data: { fiatSendMax: 1_500 } });
+    settings.cache = null;
+    const overPlatform = await send({ amount: '1600' });
+    await prisma.platformSetting.update({ where: { key: 'default' }, data: { fiatSendMax: 5_000_000 } });
+    settings.cache = null;
+    check('B39: the platform fiatSendMax the app shows also caps a send (400)', overPlatform.status === 400 && /at most/.test(overPlatform.body.message), overPlatform.body);
+    const crossCurrency = await api('POST', '/pay/send', { token: leo.token, body: { receiverId: carol.userId, amount: '10', pin: PIN, idempotencyKey: `send-${randomUUID()}` } });
+    check('sending to another currency is still refused (400)', crossCurrency.status === 400, crossCurrency.body);
+  });
+
+  await section('Withdrawals: idempotency key (B32); Flutterwave keys changed before submit (n2); paid after refund (B42)', async () => {
+    await resetLimits();
+    const nina = await signUpAndIn('nina_e2e', 'ng_ngn');
+    await deposit(nina.email, 60_000);
+    const payout = await addPayoutAccount(nina.userId);
+    flw.payoutMode = 'accept';
+    const withdraw = (amount, idempotencyKey) => api('POST', '/pay/withdraw', { token: nina.token, body: { amount, payoutAccountId: payout.id, pin: PIN, ...(idempotencyKey ? { idempotencyKey } : {}) } });
+    const withdrawRows = () => prisma.fiatTransaction.findMany({ where: { userId: nina.userId, type: 'WITHDRAW' }, orderBy: { createdAt: 'asc' } });
+    const payoutsFor = async () => { const refs = new Set((await withdrawRows()).map((r) => r.reference)); return flw.payoutCalls.filter((c) => refs.has(c.reference)).length; };
+
+    const key = `wd-${randomUUID()}`;
+    const first = await withdraw('2000', key);
+    const repeat = await withdraw('2000', key); // inside the 2-minute window: a replay, not a 429
+    check('B32: a repeated withdrawal with the same key (inside the 2-minute window) answers as the first and pays out once', first.status === 201 && repeat.status === 201 && JSON.stringify(repeat.body) === JSON.stringify(first.body) && (await withdrawRows()).length === 1 && (await payoutsFor()) === 1, { first, repeat });
+    const mismatch = await withdraw('2500', key);
+    check('B32: the same key for another amount is refused (409)', mismatch.status === 409 && (await withdrawRows()).length === 1, mismatch);
+    const noKeyInWindow = await withdraw('1000');
+    check('the 2-minute limit still holds for a new withdrawal (429)', noKeyInWindow.status === 429, noKeyInWindow);
+
+    await resetLimits();
+    const parallelKey = `wd-${randomUUID()}`;
+    const balanceBefore = await balanceOf(nina.userId);
+    const parallel = await Promise.all(Array.from({ length: 8 }, () => withdraw('3000', parallelKey)));
+    const parallelRows = (await withdrawRows()).filter((r) => r.idempotencyKey === parallelKey);
+    check('B32: 8 parallel withdrawals with one key: one row, one payout, one debit, no 500', parallelRows.length === 1 && (await payoutsFor()) === 2 && (await balanceOf(nina.userId)).equals(balanceBefore.minus(parallelRows[0].totalAmount)) && parallel.some((r) => r.status === 201) && parallel.every((r) => r.status === 201 || r.status === 429), parallel.map((r) => r.status));
+
+    await resetLimits();
+    flw.payoutMode = 'reject';
+    const refusedKey = `wd-${randomUUID()}`;
+    const refused = await withdraw('1500', refusedKey);
+    const refusedRow = (await withdrawRows()).at(-1);
+    flw.payoutMode = 'accept';
+    await resetLimits();
+    const retried = await withdraw('1500', refusedKey);
+    check('B32: a refused withdrawal frees its key; a retry with it is a new withdrawal', refused.status === 400 && refusedRow.status === 'FAILED' && refusedRow.idempotencyKey === null && retried.status === 201 && (await withdrawRows()).at(-1).idempotencyKey === refusedKey, { refused: refused.status, retried: retried.status });
+
+    // n2: the keys change after the withdrawal is recorded (debited) and before it is submitted.
+    await resetLimits();
+    const flwService = app.get(FlutterWaveService);
+    const realInitiate = flwService.initiateTransfer;
+    const callsBefore = flw.payoutCalls.length;
+    const beforeN2 = await balanceOf(nina.userId);
+    const rotated = await withPatched(flwService, 'initiateTransfer', async (input) => {
+      await prisma.platformSetting.update({ where: { key: 'default' }, data: { flutterWaveSecretKey: 'FLWSECK_TEST-rotated-key-0000' } });
+      return realInitiate.call(flwService, input);
+    }, () => withdraw('2000', `wd-${randomUUID()}`));
+    await prisma.platformSetting.update({ where: { key: 'default' }, data: { flutterWaveSecretKey: SECRETS.flutterWaveSecretKey } });
+    const n2Row = (await withdrawRows()).at(-1);
+    const n2Entries = await prisma.fiatBalanceHistory.findMany({ where: { transactionId: n2Row.id } });
+    check('n2: keys changed between recording and submitting: nothing is sent, the withdrawal fails and is refunded exactly once', rotated.status === 400 && flw.payoutCalls.length === callsBefore && n2Row.status === 'FAILED' && n2Entries.length === 2 && (await balanceOf(nina.userId)).equals(beforeN2), { rotated, calls: flw.payoutCalls.length - callsBefore, status: n2Row.status, entries: n2Entries.length, balance: String(await balanceOf(nina.userId)) });
+
+    // B42: Flutterwave reports SUCCESSFUL for a withdrawal we already refunded: flagged for a person, once.
+    const refundedRow = refusedRow;
+    const transferId = 88_555;
+    flw.transfers.set(String(transferId), { id: transferId, reference: refundedRow.reference, amount: Number(refundedRow.amount), currency: 'NGN', status: 'SUCCESSFUL', complete_message: 'Transaction was successful' });
+    const paid = await Promise.all(Array.from({ length: 3 }, () => flutterwaveWebhook({ event: 'transfer.completed', data: { id: transferId } })));
+    const paidRow = await prisma.fiatTransaction.findUnique({ where: { id: refundedRow.id } });
+    check('B42: a SUCCESSFUL transfer after a refund flags the withdrawal for review (once), answered 200, no money moved', paid.every((r) => r.status === 200) && paidRow.status === 'FAILED' && paidRow.needsReview === true && paidRow.reviewReason === 'paid-after-refund' && capturedLogs.filter((l) => l.includes(`withdrawal=${refundedRow.id} paid after refund`)).length === 1 && (await prisma.fiatBalanceHistory.count({ where: { transactionId: refundedRow.id } })) === 2, { statuses: paid.map((r) => r.status), needsReview: paidRow.needsReview, reason: paidRow.reviewReason });
+
+    // Reviewer note 4: the rescan script puts no-record-refund-disabled rows back in the scan once refunds are on.
+    await resetLimits();
+    flw.payoutMode = 'timeout';
+    await withdraw('1000', `wd-${randomUUID()}`);
+    flw.payoutMode = 'accept';
+    const stuck = (await withdrawRows()).at(-1);
+    await prisma.fiatTransaction.update({ where: { id: stuck.id }, data: { needsReview: true, reviewReason: 'no-record-refund-disabled' } });
+    const script = path.join(ROOT, 'scripts/reconcile-rescan-refund-disabled.js');
+    const run = (args, env) => require('node:child_process').spawnSync(process.execPath, [script, ...args], { env: { PATH: process.env.PATH, DATABASE_URL: process.env.DATABASE_URL, ...env }, encoding: 'utf8' });
+    const dry = run([], {});
+    const refusedApply = run(['--apply'], {});
+    const stillFlagged = (await prisma.fiatTransaction.findUnique({ where: { id: stuck.id } })).needsReview;
+    const applied = run(['--apply'], { RECONCILE_REFUND_ON_NOT_FOUND: 'true' });
+    const cleared = await prisma.fiatTransaction.findUnique({ where: { id: stuck.id } });
+    const second = run(['--apply'], { RECONCILE_REFUND_ON_NOT_FOUND: 'true' });
+    check('rescan script: dry run changes nothing, --apply needs the flag on, then clears exactly the flagged open rows; a rerun changes 0', dry.status === 0 && /1 open withdrawal/.test(dry.stdout) && refusedApply.status === 1 && stillFlagged === true && applied.status === 0 && cleared.needsReview === false && cleared.reviewReason === null && cleared.status === 'PROCESSING' && /done: 1 /.test(applied.stdout) && second.status === 0 && /done: 0 /.test(second.stdout), { dry: dry.stdout, refusedApply: refusedApply.stderr, applied: applied.stdout, second: second.stdout });
+    await prisma.fiatTransaction.update({ where: { id: stuck.id }, data: { needsReview: true, reviewReason: 'e2e-parked' } });
+  });
+
+  await section('KYC tier limits on sends, withdrawals and crypto buys (B38)', async () => {
+    await resetLimits();
+    const oscar = await signUpAndIn('oscar_e2e', 'ng_ngn');
+    const pia = await signUpAndIn('pia_e2e', 'ng_ngn');
+    await deposit(oscar.email, 200_000);
+    const payout = await addPayoutAccount(oscar.userId);
+    const ng = await prisma.fiatCurrencyConfig.findFirstOrThrow({ where: { countryCode: 'NG' } });
+    const tier = await prisma.kycTierRule.create({ data: { level: 9, title: 'e2e limits', dailyLimitLocal: 10_000, monthlyLimitLocal: 25_000, requirements: [], documentTypes: [], fiatCurrencyConfigId: ng.id } });
+    await prisma.userProfile.update({ where: { userId: oscar.userId }, data: { kycTierId: tier.id } });
+    const send = (amount) => api('POST', '/pay/send', { token: oscar.token, body: { receiverId: pia.userId, amount, pin: PIN } });
+    const counted = async () => (await prisma.fiatTransaction.aggregate({ where: { userId: oscar.userId, type: { in: ['SEND', 'WITHDRAW'] }, status: { in: ['PENDING', 'PROCESSING', 'COMPLETED'] } }, _sum: { amount: true } }))._sum.amount ?? new Prisma.Decimal(0);
+
+    // 20 sends of 600 meet at the limit check (PIN hash skipped, each insert slowed): 16 fit under 10,000, never more.
+    await createSlowFiatInsertTrigger(0.05);
+    let parallel;
+    try {
+      parallel = await withPatched(UserPinGuard.prototype, 'canActivate', async () => true, () => Promise.all(Array.from({ length: 20 }, () => send('600'))));
+    } finally {
+      await dropSlowFiatInsertTrigger();
+    }
+    const accepted = parallel.filter((r) => r.status === 201).length;
+    check('B38: 20 parallel sends of 600 against a 10,000 daily limit: exactly 16 go, the rest are refused (400), never past the limit', accepted === 16 && (await counted()).equals(9600) && parallel.filter((r) => r.status === 400).every((r) => /daily limit/.test(r.body.message)) && parallel.every((r) => r.status < 500), { accepted, counted: String(await counted()), statuses: parallel.map((r) => r.status) });
+    const overByOne = await send('400.01');
+    const exact = await send('400');
+    check('B38: the limit is exact: 400.01 more is refused, 400 more (to exactly 10,000) goes', overByOne.status === 400 && exact.status === 201 && (await counted()).equals(10_000), { overByOne: overByOne.body, exact: exact.status });
+
+    await prisma.kycTierRule.update({ where: { id: tier.id }, data: { dailyLimitLocal: 12_000 } });
+    const balanceBefore = await balanceOf(oscar.userId);
+    const overWithdraw = await api('POST', '/pay/withdraw', { token: oscar.token, body: { amount: '2000.01', payoutAccountId: payout.id, pin: PIN } });
+    check('B38: withdrawals count against the same limit: 2,000.01 more is refused before anything is debited or sent', overWithdraw.status === 400 && /daily limit/.test(overWithdraw.body.message) && (await balanceOf(oscar.userId)).equals(balanceBefore), overWithdraw.body);
+    await resetLimits();
+    const okWithdraw = await api('POST', '/pay/withdraw', { token: oscar.token, body: { amount: '2000', payoutAccountId: payout.id, pin: PIN } });
+    check('B38: a withdrawal that fits is accepted', okWithdraw.status === 201, okWithdraw.body);
+
+    await prisma.kycTierRule.update({ where: { id: tier.id }, data: { dailyLimitLocal: 100_000 } });
+    const toMonth = await send('13000');
+    const overMonth = await send('0.01');
+    check('B38: the monthly limit holds too (25,000: 25,000 used, 0.01 more refused)', toMonth.status === 201 && overMonth.status === 400 && /monthly limit/.test(overMonth.body.message), { toMonth: toMonth.status, overMonth: overMonth.body });
+
+    // Crypto buys count; a buy over the limit is refused before a Quidax order is placed.
+    await prisma.kycTierRule.update({ where: { id: tier.id }, data: { dailyLimitLocal: 40_000, monthlyLimitLocal: 1_000_000 } });
+    const buy = () => api('POST', '/crypto/buy', { token: oscar.token, body: { idempotencyKey: randomUUID(), amount: 16000, token: 'USDT', network: 'tron', pin: PIN } });
+    const initiateBefore = quidax.initiateCalls;
+    const overBuy = await buy(); // 25,000 + 16,000 > 40,000
+    check('B38: a crypto buy past the daily limit is refused (400) before any Quidax order', overBuy.status === 400 && /daily limit/.test(overBuy.body.message) && quidax.initiateCalls === initiateBefore, { overBuy: overBuy.body, calls: quidax.initiateCalls - initiateBefore });
+    await prisma.kycTierRule.update({ where: { id: tier.id }, data: { dailyLimitLocal: 50_000 } });
+    const okBuy = await buy();
+    const afterBuy = await send('9000.01'); // 25,000 + 16,000 + 9,000.01 > 50,000
+    check('B38: a placed buy counts toward the limit for later sends', okBuy.status === 201 && afterBuy.status === 400 && /daily limit/.test(afterBuy.body.message), { okBuy: okBuy.status, afterBuy: afterBuy.body });
+    // A failed withdrawal moved nothing and stops counting.
+    await prisma.fiatTransaction.updateMany({ where: { userId: oscar.userId, type: 'WITHDRAW' }, data: { status: 'FAILED' } });
+    const afterRefund = await send('9000.01');
+    check('B38: failed and refunded withdrawals do not count', afterRefund.status === 201, afterRefund.body);
+    await prisma.userProfile.update({ where: { userId: oscar.userId }, data: { kycTierId: null } });
+    await prisma.kycTierRule.delete({ where: { id: tier.id } });
+    const ledger = await ledgerViolations();
+    check('ledger chains are intact after the limit checks', ledger.problems.length === 0, ledger.problems.slice(0, 5));
+  });
+
+  await section('Crypto reconciler: account fingerprint (B62) and unknown statuses (B41)', async () => {
+    const HOUR = 60 * 60_000;
+    const reconciler = app.get(WithdrawalReconcilerService, { strict: false });
+    await prisma.cryptoWalletAsset.updateMany({ where: { cryptoWalletId: wallet.id }, data: { balance: '1000', balanceAsOf: new Date('2026-01-01T00:00:00Z') } });
+    // Everything already open stays out of this section's runs.
+    await prisma.cryptoTransaction.updateMany({ where: { type: 'WITHDRAW', status: 'pending', needsReview: false }, data: { needsReview: true, reviewReason: 'e2e-parked' } });
+    const stuck = async () => {
+      await resetLimits();
+      oxs.withdrawMode = 'timeout';
+      const response = await api('POST', '/crypto/withdraw', { token: alice.token, body: { idempotencyKey: randomUUID(), token: 'USDT', chain: 'tron', address: 'TDestination', amount: '5', pin: PIN } });
+      oxs.withdrawMode = 'accept';
+      const row = await prisma.cryptoTransaction.findFirst({ where: { userId: alice.userId, type: 'WITHDRAW' }, orderBy: { createdAt: 'desc' } });
+      if (response.status >= 300 || row.status !== 'pending') throw new Error(`could not make a stuck crypto withdrawal: ${util.inspect(response.body)}`);
+      await prisma.cryptoTransaction.update({ where: { id: row.id }, data: { createdAt: new Date(Date.now() - 25 * HOUR), nextReconcileAt: new Date(Date.now() - 25 * HOUR) } });
+      return row;
+    };
+    const noAccount = await stuck();
+    const otherAccount = await stuck();
+    const sameAccount = await stuck();
+    const weird = await stuck();
+    await prisma.cryptoTransaction.update({ where: { id: noAccount.id }, data: { providerAccount: null } });
+    await prisma.cryptoTransaction.update({ where: { id: otherAccount.id }, data: { providerAccount: 'unknown:00000000deadbeef' } });
+    oxs.ledger.push({ id: 'oxs-tx-weird', refId: weird.reference, idempotencyKey: weird.id, walletId: 'oxs-wallet-alice', txType: 'outgoing', status: 'SUSPENDED_BY_COMPLIANCE', tokenSymbol: 'USDT', tokenName: 'Tether', isNative: false, decimals: 6, blockchain: 'tron', amount: { formatted: '5', raw: '5000000' }, totalAmount: null, totalFee: null, txHash: null, confirmation: '0', confirmed: false, confirmedAt: null });
+    oxs.listMode = 'normal';
+    await reconciler.runOnce();
+    const after = async (row) => prisma.cryptoTransaction.findUnique({ where: { id: row.id } });
+    const [a, b, c, d] = await Promise.all([after(noAccount), after(otherAccount), after(sameAccount), after(weird)]);
+    check('B62: a day-old "no record" withdrawal with no account recorded is flagged (provider-account-unknown), never failed', a.status === 'pending' && a.needsReview && a.reviewReason === 'provider-account-unknown' && a.idempotencyKey !== null, { status: a.status, reason: a.reviewReason });
+    check('B62: one sent with other keys than today\'s is flagged (provider-account-changed), never failed', b.status === 'pending' && b.needsReview && b.reviewReason === 'provider-account-changed', { status: b.status, reason: b.reviewReason });
+    check('B62: one sent with today\'s keys is failed and its hold released, as before', c.status === 'failed' && !c.needsReview, { status: c.status });
+    check('B41: the reconciler flags a withdrawal OpenXSwitch reports with an unknown status, never settles it', d.status === 'pending' && d.needsReview && d.reviewReason === 'unknown-provider-status', { status: d.status, reason: d.reviewReason });
+    oxs.ledger.length = 0;
+  });
+
+  await section('PIN sign-in: a correct PIN between wrong ones does not refill the day budget (n1)', async () => {
+    await resetLimits();
+    const quinn = await signUpAndIn('quinn_e2e', 'ng_ngn');
+    const pinSignIn = (pin) => api('POST', '/auth/signin/pin', { body: { userId: quinn.userId, pin } });
+    const wrong = [];
+    for (let i = 0; i < 9; i += 1) {
+      if (i === 5) { await deleteRedisKeys('pin:signin:fail:*'); await deleteRedisKeys('throttle:*'); } // the short window passes after 5
+      wrong.push((await pinSignIn('0000')).status);
+    }
+    // The per-account request throttle is a separate guard (B27): cleared so only the lockout decides.
+    await deleteRedisKeys('pin:signin:fail:*');
+    await deleteRedisKeys('throttle:*');
+    const right = await pinSignIn(PIN);
+    const tenth = await pinSignIn('0000');
+    const locked = (await prisma.user.findUnique({ where: { id: quinn.userId }, select: { pinSignInLockedAt: true } })).pinSignInLockedAt;
+    check('n1: 9 wrong PINs, the right one (signs in), then 1 wrong: the 10th wrong in 24h hard-locks (403, recorded in Postgres)', wrong.every((st) => st === 401) && right.status === 200 && tenth.status === 403 && locked !== null, { wrong, right: right.status, tenth: tenth.status });
     await resetLimits();
   });
 

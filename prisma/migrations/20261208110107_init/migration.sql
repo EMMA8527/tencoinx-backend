@@ -44,6 +44,12 @@ CREATE TYPE "TransactionMethod" AS ENUM ('BANK_TRANSFER', 'MOBILE_MONEY', 'TCX_U
 CREATE TYPE "NotificationType" AS ENUM ('WITHDRAW', 'DEPOSIT_BANK_TRANSFER', 'MOBILE_MONEY_WITHDRAW', 'GENERAL', 'SYSTEM');
 
 -- CreateEnum
+CREATE TYPE "UnmatchedDepositReason" AS ENUM ('UNKNOWN_CUSTOMER', 'CURRENCY_MISMATCH', 'UNSUPPORTED_PAYMENT_TYPE', 'SETTLED_AMOUNT_MISSING', 'SETTLED_AMOUNT_INVALID', 'AMOUNT_PRECISION');
+
+-- CreateEnum
+CREATE TYPE "UnmatchedDepositStatus" AS ENUM ('NEEDS_REVIEW', 'RESOLVED');
+
+-- CreateEnum
 CREATE TYPE "AdminStatus" AS ENUM ('INVITED', 'ACTIVE', 'DISABLED');
 
 -- CreateTable
@@ -390,6 +396,7 @@ CREATE TABLE "fiat_currency_configs" (
     "max_deposit" INTEGER NOT NULL,
     "min_withdraw" INTEGER NOT NULL,
     "max_withdraw" INTEGER NOT NULL,
+    "max_send" INTEGER,
     "modified_by" TEXT,
     "created_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updated_at" TIMESTAMPTZ,
@@ -436,6 +443,7 @@ CREATE TABLE "crypto_transactions" (
     "reference" TEXT NOT NULL,
     "idempotency_key" TEXT,
     "provider_transaction_id" TEXT,
+    "provider_account" TEXT,
     "token_name" TEXT NOT NULL,
     "token_symbol" TEXT NOT NULL,
     "token_ticker" TEXT NOT NULL,
@@ -479,6 +487,7 @@ CREATE TABLE "crypto_transactions" (
 CREATE TABLE "fiat_transactions" (
     "id" UUID NOT NULL,
     "reference" TEXT NOT NULL,
+    "idempotency_key" TEXT,
     "type" "TransactionType" NOT NULL,
     "status" "TransactionStatus" NOT NULL DEFAULT 'PENDING',
     "method" "TransactionMethod" NOT NULL,
@@ -543,6 +552,30 @@ CREATE TABLE "fiat_balance_histories" (
     "user_id" UUID NOT NULL,
 
     CONSTRAINT "fiat_balance_histories_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
+CREATE TABLE "unmatched_deposits" (
+    "id" UUID NOT NULL,
+    "provider" TEXT NOT NULL,
+    "provider_transaction_id" TEXT NOT NULL,
+    "provider_reference" TEXT NOT NULL,
+    "tx_ref" TEXT,
+    "amount" DECIMAL(38,18) NOT NULL,
+    "amount_settled" DECIMAL(38,18),
+    "currency" TEXT NOT NULL,
+    "payment_type" TEXT,
+    "reason" "UnmatchedDepositReason" NOT NULL,
+    "status" "UnmatchedDepositStatus" NOT NULL DEFAULT 'NEEDS_REVIEW',
+    "customer_email" TEXT,
+    "resolved_at" TIMESTAMPTZ,
+    "resolved_by" TEXT,
+    "resolution_note" TEXT,
+    "created_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updated_at" TIMESTAMPTZ,
+    "user_id" UUID,
+
+    CONSTRAINT "unmatched_deposits_pkey" PRIMARY KEY ("id")
 );
 
 -- CreateTable
@@ -980,10 +1013,22 @@ CREATE INDEX "fiat_transactions_created_at_idx" ON "fiat_transactions"("created_
 CREATE INDEX "fiat_transactions_type_status_needs_review_next_reconcile_a_idx" ON "fiat_transactions"("type", "status", "needs_review", "next_reconcile_at", "id");
 
 -- CreateIndex
+CREATE UNIQUE INDEX "fiat_transactions_user_id_idempotency_key_key" ON "fiat_transactions"("user_id", "idempotency_key");
+
+-- CreateIndex
 CREATE INDEX "fiat_balance_histories_transaction_id_idx" ON "fiat_balance_histories"("transaction_id");
 
 -- CreateIndex
 CREATE UNIQUE INDEX "fiat_balance_histories_user_id_currency_sequence_key" ON "fiat_balance_histories"("user_id", "currency", "sequence");
+
+-- CreateIndex
+CREATE INDEX "unmatched_deposits_status_created_at_idx" ON "unmatched_deposits"("status", "created_at");
+
+-- CreateIndex
+CREATE INDEX "unmatched_deposits_user_id_idx" ON "unmatched_deposits"("user_id");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "unmatched_deposits_provider_provider_transaction_id_key" ON "unmatched_deposits"("provider", "provider_transaction_id");
 
 -- CreateIndex
 CREATE UNIQUE INDEX "notifications_dedupe_key_key" ON "notifications"("dedupe_key");
@@ -1154,6 +1199,9 @@ ALTER TABLE "fiat_balance_histories" ADD CONSTRAINT "fiat_balance_histories_tran
 ALTER TABLE "fiat_balance_histories" ADD CONSTRAINT "fiat_balance_histories_user_id_fkey" FOREIGN KEY ("user_id") REFERENCES "users"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
 
 -- AddForeignKey
+ALTER TABLE "unmatched_deposits" ADD CONSTRAINT "unmatched_deposits_user_id_fkey" FOREIGN KEY ("user_id") REFERENCES "users"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+
+-- AddForeignKey
 ALTER TABLE "notifications" ADD CONSTRAINT "notifications_user_id_fkey" FOREIGN KEY ("user_id") REFERENCES "users"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
@@ -1173,8 +1221,6 @@ ALTER TABLE "crypto_trade_transactions" ADD CONSTRAINT "crypto_trade_transaction
 
 -- AddForeignKey
 ALTER TABLE "quidax_ramp_quotes" ADD CONSTRAINT "quidax_ramp_quotes_user_id_fkey" FOREIGN KEY ("user_id") REFERENCES "users"("id") ON DELETE CASCADE ON UPDATE CASCADE;
-
-
 
 
 -- Written by hand: Prisma cannot express check constraints. A wallet can never go below zero.

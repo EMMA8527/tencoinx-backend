@@ -53,7 +53,7 @@ export async function postFiatEntries(
   tx: Prisma.TransactionClient,
   entries: FiatLedgerEntry[],
 ): Promise<void> {
-  await lockWallets(tx, entries);
+  await lockFiatWallets(tx, entries);
 
   for (const entry of entries) {
     if (
@@ -103,7 +103,7 @@ export async function postFiatEntries(
  * Holds each wallet until the transaction ends. An advisory lock also covers a wallet that has no rows yet. Locks are
  * always taken in sorted order, so two customers paying each other at the same moment cannot deadlock.
  */
-async function lockWallets(
+export async function lockFiatWallets(
   tx: Prisma.TransactionClient,
   wallets: Pick<FiatLedgerEntry, 'userId' | 'currency'>[],
 ): Promise<void> {

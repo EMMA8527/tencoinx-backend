@@ -1,19 +1,22 @@
 import { Prisma } from '@prisma/client';
 import { parseDecimal } from '../../utils/decimal.util';
 import {
-  CRYPTO_TX_STATUS,
-  type CryptoTxStatus,
-} from '../crypto/lib/crypto-wallet-lock';
+  classifyOpenXSwitchStatus,
+  type OpenXSwitchStatus,
+} from '../crypto/lib/openxswitch-status';
 
 /**
- * An OpenXSwitch transaction from its API (GET /v2/transactions and /list), with every field the reconciler acts on
- * checked. API amounts are { formatted, raw }; webhooks use { value, rawValue }.
+ * An OpenXSwitch transaction from its API (GET /v2/transactions and /list), with every field the webhook (B36) and the
+ * reconciler act on checked. API amounts are { formatted, raw }; webhooks use { value, rawValue }.
  */
 export type ApiTransaction = {
   id: string;
   refId: string | null;
   idempotencyKey: string | null;
-  status: CryptoTxStatus;
+  /** Classified (openxswitch-status.ts). `unknown` is kept, not dropped, so the caller can flag the row (B41). */
+  status: OpenXSwitchStatus;
+  /** As OpenXSwitch sent it, for logs and the review reason. */
+  rawStatus: string | null;
   outgoing: boolean;
   walletId: string | null;
   tokenName: string | null;
@@ -37,13 +40,6 @@ export type ApiTokenBalance = {
   blockchain: string;
   balance: Prisma.Decimal;
   updatedAt: Date;
-};
-
-const API_STATUSES: Record<string, CryptoTxStatus> = {
-  queued: CRYPTO_TX_STATUS.PENDING,
-  pending: CRYPTO_TX_STATUS.PENDING,
-  success: CRYPTO_TX_STATUS.SUCCESS,
-  failed: CRYPTO_TX_STATUS.FAILED,
 };
 
 type Json = Record<string, unknown>;
@@ -71,20 +67,22 @@ function apiAmount(value: unknown): Prisma.Decimal | null {
   return parsed && !parsed.isNegative() ? parsed : null;
 }
 
-/** Null when anything we act on is missing or unknown: the reconciler then leaves the withdrawal alone. */
+/**
+ * Null when anything we act on is missing or malformed: the caller then leaves the transaction alone. An unrecognised
+ * status is not malformed: it comes back as `unknown` (B41).
+ */
 export function parseApiTransaction(value: unknown): ApiTransaction | null {
   const tx = asRecord(value);
   if (!tx) return null;
 
   const id = text(tx.id);
-  const status = API_STATUSES[text(tx.status)?.toLowerCase() ?? ''];
+  const rawStatus = text(tx.status);
   const txType = text(tx.txType)?.toLowerCase();
   const tokenSymbol = text(tx.tokenSymbol);
   const amount = apiAmount(tx.amount);
   const decimals = Number(tx.decimals);
   if (
     !id ||
-    !status ||
     (txType !== 'incoming' && txType !== 'outgoing') ||
     !tokenSymbol ||
     !amount
@@ -96,7 +94,8 @@ export function parseApiTransaction(value: unknown): ApiTransaction | null {
     id,
     refId: text(tx.refId),
     idempotencyKey: text(tx.idempotencyKey),
-    status,
+    status: classifyOpenXSwitchStatus(rawStatus),
+    rawStatus,
     outgoing: txType === 'outgoing',
     walletId: text(tx.walletId),
     tokenName: text(tx.tokenName),

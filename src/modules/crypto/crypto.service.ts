@@ -4,8 +4,12 @@ import {
   Inject,
   Injectable,
   Logger,
+  BadGatewayException,
   NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
+import { lockFiatWallets } from '../pay/ledger/fiat-ledger';
+import { assertWithinKycLimits } from '../pay/limits/kyc-limits';
 import { GetAssetsDto, GetTokensDto, GetWalletsDto } from './dto/wallets.dto';
 import { OpenXSwitchLib } from './lib/openxswitchlib';
 import { PrismaService } from 'src/prisma/prisma.service';
@@ -70,6 +74,14 @@ export interface CryptoPortfolioAsset {
 
 const isTransactionType = (value: string): value is TransactionType =>
   Object.hasOwn(TransactionType, value);
+
+/** Digits, optionally a point and more digits. No sign, exponent, hex (0x), binary (0b) or octal (0o): Decimal accepts all of those. */
+const PLAIN_DECIMAL = /^\d{1,40}(?:\.\d{1,40})?$/;
+
+/** A crypto amount as typed by the customer (B42): a plain decimal string, or null. */
+export function parsePlainCryptoAmount(value: string): Prisma.Decimal | null {
+  return PLAIN_DECIMAL.test(value) ? parseDecimal(value) : null;
+}
 
 @Injectable()
 export class CryptoService {
@@ -234,9 +246,11 @@ export class CryptoService {
     const blockchain = payload.chain.toUpperCase();
     const { address } = payload;
 
-    const amount = parseDecimal(payload.amount);
+    const amount = parsePlainCryptoAmount(payload.amount);
     if (!amount?.greaterThan(0)) {
-      throw new BadRequestException('Amount must be greater than zero');
+      throw new BadRequestException(
+        'Enter the amount as a plain number greater than zero',
+      );
     }
 
     const wallet = await this.prisma.cryptoWallet.findFirst({
@@ -248,7 +262,14 @@ export class CryptoService {
 
     if (!wallet) throw new BadRequestException('Wallet not found');
 
-    const withdrawal = await this.recordWithdrawal(wallet, payload, amount);
+    // B62: before the hold. With no key configured this refuses (503) and nothing is held.
+    const providerAccount = await this.openXSwitchAccount();
+    const withdrawal = await this.recordWithdrawal(
+      wallet,
+      payload,
+      amount,
+      providerAccount,
+    );
     const { reference } = withdrawal;
 
     try {
@@ -257,6 +278,8 @@ export class CryptoService {
         idempotencyKey: withdrawal.id,
         // Lets the reconciliation job find the transaction by our reference when this call's answer was lost.
         refId: reference,
+        // Refused unsent if the keys changed since the row was recorded.
+        providerAccount,
         walletId: wallet.walletId,
         address,
         amount: decimalString(amount),
@@ -331,10 +354,25 @@ export class CryptoService {
    * Checks the balance and saves the pending withdrawal before anything is sent. The wallet lock makes simultaneous
    * requests wait for each other, and withdrawals still pending count as spent.
    */
+  /** The OpenXSwitch account the current keys point at; 503 when none is configured. */
+  private async openXSwitchAccount(): Promise<string> {
+    try {
+      return await this.openXSwitchLib.accountFingerprint();
+    } catch (error) {
+      this.logger.error(
+        `OpenXSwitch account unavailable, withdrawal refused: ${redactForLog(error)}`,
+      );
+      throw new ServiceUnavailableException(
+        'Crypto withdrawals are unavailable right now. Please try again later.',
+      );
+    }
+  }
+
   private async recordWithdrawal(
     wallet: CryptoWallet,
     payload: GetWithdrawAssetsDto,
     amount: Prisma.Decimal,
+    providerAccount: string,
   ): Promise<CryptoTransaction> {
     const { userId } = wallet;
     const { idempotencyKey, address, note } = payload;
@@ -395,6 +433,7 @@ export class CryptoService {
             note,
             type: TransactionType.WITHDRAW,
             status: CRYPTO_TX_STATUS.PENDING,
+            providerAccount,
             confirmation: '0',
             userId,
             cryptoWalletId: wallet.id,
@@ -761,6 +800,18 @@ export class CryptoService {
       };
     }
 
+    // B38, early: refuse before placing a Quidax order that could not be kept. Rechecked under the lock below.
+    const requested = parseDecimal(payload.amount);
+    if (!requested?.greaterThan(0)) {
+      throw new BadRequestException('Amount must be greater than zero');
+    }
+    await assertWithinKycLimits(this.prisma, {
+      userId,
+      profile: userProfile,
+      currency,
+      amount: requested,
+    });
+
     let quote = await this.claimQuote(
       await this.findRecentQuidaxQuote(
         userId,
@@ -812,6 +863,14 @@ export class CryptoService {
       reference: confirmation.data.reference,
     };
 
+    const fiatAmount =
+      parseDecimal(confirmation.data.amount) ??
+      parseDecimal(transaction.from_amount);
+    if (!fiatAmount?.greaterThan(0)) {
+      throw new BadGatewayException('Quidax returned no amount for this order');
+    }
+    const fiatCurrency = transaction.from_currency.toUpperCase();
+
     const newTradeData: Prisma.CryptoTradeTransactionCreateInput = {
       reference: transaction.reference,
       transactionGroupReference: idempotencyReference,
@@ -820,9 +879,8 @@ export class CryptoService {
       provider: 'QUIDAX',
       type: TransactionType.BUY_CRYPTO,
       status: 'PENDING',
-      fiatAmount:
-        parseDecimal(confirmation.data.amount) ?? transaction.from_amount,
-      fiatCurrency: transaction.from_currency.toUpperCase(),
+      fiatAmount,
+      fiatCurrency,
       fee: parseDecimal(confirmation.data.processor_fee) ?? 0,
       totalFeeUSD: '0',
       networkFee: '0',
@@ -844,7 +902,26 @@ export class CryptoService {
       user: { connect: { id: userId } },
     };
 
-    const { trade, created } = await this.createTrade(newTradeData);
+    // B38: the limit check and the order commit together under the wallet lock every send and withdrawal also takes,
+    // so parallel buys (or a buy racing a send) can never pass the limit between them.
+    const { trade, created } = await this.createTrade(
+      newTradeData,
+      async (tx) => {
+        await lockFiatWallets(tx, [{ userId, currency: fiatCurrency }]);
+        // A twin request with this key committed first: let the insert collide and replay it, not count it twice.
+        const twin = await tx.cryptoTradeTransaction.findUnique({
+          where: { transactionGroupReference: idempotencyReference },
+          select: { id: true },
+        });
+        if (twin) return;
+        await assertWithinKycLimits(tx, {
+          userId,
+          profile: userProfile,
+          currency: fiatCurrency,
+          amount: fiatAmount,
+        });
+      },
+    );
     if (!created) {
       return {
         message: 'Buy crypto initiated successfully',
@@ -1174,12 +1251,17 @@ export class CryptoService {
    * Saves a placed order. The same idempotency key sent twice at once gets past the duplicate check in both requests;
    * the unique reference stops the second, which then answers with the first order.
    */
+  /** `beforeCreate` runs in the same transaction, before the insert: a refusal there stores nothing. */
   private async createTrade(
     data: Prisma.CryptoTradeTransactionCreateInput,
+    beforeCreate?: (tx: Prisma.TransactionClient) => Promise<void>,
   ): Promise<{ trade: CryptoTradeTransaction; created: boolean }> {
     try {
       return {
-        trade: await this.prisma.cryptoTradeTransaction.create({ data }),
+        trade: await this.prisma.$transaction(async (tx) => {
+          await beforeCreate?.(tx);
+          return tx.cryptoTradeTransaction.create({ data });
+        }),
         created: true,
       };
     } catch (error) {

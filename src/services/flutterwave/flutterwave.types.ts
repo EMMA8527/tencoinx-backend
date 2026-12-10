@@ -45,7 +45,8 @@ export type FlutterWavePayoutRequestInput = {
   reference: string;
   /** The account fingerprint recorded on the withdrawal (flutterwave-account.ts); the payout is refused if keys moved. */
   providerAccount: string;
-  amount: number;
+  /** Exactly the amount debited; never a float (B46). */
+  amount: Prisma.Decimal;
   currency: string;
   beneficiaryName: string;
   narration: string;
@@ -119,7 +120,13 @@ export interface FlutterWaveVerifiedTransaction {
   id: number;
   tx_ref: string;
   flw_ref: string;
+  /** What the payer sent. */
   amount: number;
+  /**
+   * What reaches our balance after Flutterwave's fee (B28): the amount credited. As Flutterwave sent it (a number in its v3
+   * verify response); undefined when it sent none. Checked by depositAmounts, never trusted blindly.
+   */
+  amount_settled?: unknown;
   /** Upper case. */
   currency: string;
   /** Lower case; only "successful" is paid. */

@@ -158,6 +158,7 @@ model User {
   cryptoTransactions       CryptoTransaction[]
   cryptoTradeTransactions  CryptoTradeTransaction[]
   quidaxRampQuotes         QuidaxRampQuote[]
+  unmatchedDeposits        UnmatchedDeposit[]
 
   @@index([phone])
   @@index([createdAt])
@@ -559,10 +560,12 @@ model FiatCurrencyConfig {
 
   paymentMethods Json[] @map("payment_methods")
 
-  minDeposit  Int @map("min_deposit")
-  maxDeposit  Int @map("max_deposit")
-  minWithdraw Int @map("min_withdraw")
-  maxWithdraw Int @map("max_withdraw")
+  minDeposit  Int  @map("min_deposit")
+  maxDeposit  Int  @map("max_deposit")
+  minWithdraw Int  @map("min_withdraw")
+  maxWithdraw Int  @map("max_withdraw")
+  // Largest single member-to-member send, in whole units of the currency (B39). Null: the country's maxWithdraw applies.
+  maxSend     Int? @map("max_send")
 
   modifiedBy String? @map("modified_by")
 
@@ -630,6 +633,9 @@ model CryptoTransaction {
 
   // OpenXSwitch's own transaction id; null until it answers
   providerTransactionId String? @unique @map("provider_transaction_id")
+  // Withdrawals: the OpenXSwitch account the request was sent with (openxswitch-account.ts), stored before sending (B62).
+  // The reconciler never takes "no record" as final when today's keys point somewhere else.
+  providerAccount       String? @map("provider_account")
 
   tokenName       String   @map("token_name")
   tokenSymbol     String   @map("token_symbol")
@@ -695,8 +701,11 @@ model CryptoTransaction {
 }
 
 model FiatTransaction {
-  id        String @id @default(uuid(7)) @db.Uuid
-  reference String @unique
+  id             String  @id @default(uuid(7)) @db.Uuid
+  reference      String  @unique
+  // Sends and withdrawals: the app's optional key (B39, B32). Unique per customer, so a repeated request returns the first
+  // result instead of moving money again. Null for every other row.
+  idempotencyKey String? @map("idempotency_key")
 
   type   TransactionType
   status TransactionStatus @default(PENDING)
@@ -768,6 +777,7 @@ model FiatTransaction {
 
   balanceHistories FiatBalanceHistory[]
 
+  @@unique([userId, idempotencyKey])
   @@index([userId, createdAt])
   @@index([counterpartyId])
   @@index([payoutAccountId])
@@ -818,6 +828,60 @@ model FiatBalanceHistory {
   @@unique([userId, currency, sequence])
   @@index([transactionId])
   @@map("fiat_balance_histories")
+}
+
+/// Why a deposit that arrived could not be credited (B37).
+enum UnmatchedDepositReason {
+  /// No customer has the email Flutterwave reports.
+  UNKNOWN_CUSTOMER
+  /// The charge's currency is not the customer's wallet currency.
+  CURRENCY_MISMATCH
+  /// Neither bank transfer nor mobile money.
+  UNSUPPORTED_PAYMENT_TYPE
+  /// Flutterwave did not report amount_settled, so what we received is unknown (B28).
+  SETTLED_AMOUNT_MISSING
+  /// amount_settled is zero or less, larger than the amount charged, or has more than 2 decimals.
+  SETTLED_AMOUNT_INVALID
+  /// The amount charged has more than 2 decimals (B42): never rounded into a different amount.
+  AMOUNT_PRECISION
+}
+
+enum UnmatchedDepositStatus {
+  NEEDS_REVIEW
+  RESOLVED
+}
+
+/// Suspense for deposits that reached us but cannot be credited (B37). One row per provider transaction, written from the
+/// verified re-fetch, never from the webhook body. A person resolves it (admin API under D-003). Only what resolving needs
+/// is kept: the provider ids (everything else can be fetched again), the amounts, and the email only when no customer
+/// matched it.
+model UnmatchedDeposit {
+  id                    String                 @id @default(uuid(7)) @db.Uuid
+  provider              String
+  providerTransactionId String                 @map("provider_transaction_id")
+  providerReference     String                 @map("provider_reference")
+  txRef                 String?                @map("tx_ref")
+  // As Flutterwave reported them; wider than fiat (38, 18) so an amount with too many decimals is kept exactly.
+  amount                Decimal                @db.Decimal(38, 18)
+  amountSettled         Decimal?               @map("amount_settled") @db.Decimal(38, 18)
+  currency              String
+  paymentType           String?                @map("payment_type")
+  reason                UnmatchedDepositReason
+  status                UnmatchedDepositStatus @default(NEEDS_REVIEW)
+  customerEmail         String?                @map("customer_email")
+  resolvedAt            DateTime?              @map("resolved_at") @db.Timestamptz
+  resolvedBy            String?                @map("resolved_by")
+  resolutionNote        String?                @map("resolution_note")
+  createdAt             DateTime               @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt             DateTime?              @updatedAt @map("updated_at") @db.Timestamptz
+
+  userId String? @map("user_id") @db.Uuid
+  user   User?   @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@unique([provider, providerTransactionId])
+  @@index([status, createdAt])
+  @@index([userId])
+  @@map("unmatched_deposits")
 }
 
 model Notification {

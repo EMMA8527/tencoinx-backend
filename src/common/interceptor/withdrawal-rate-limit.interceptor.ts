@@ -16,6 +16,7 @@ import { catchError, from, Observable, switchMap, throwError } from 'rxjs';
 import { API_MESSAGES } from '../constants/api-messages';
 import { AuthRequest } from '../types/guards.types';
 import { redactForLog } from '../../utils/text.util';
+import { PrismaService } from '../../prisma/prisma.service';
 import {
   WithdrawalRateLimitService,
   type WithdrawalKind,
@@ -36,6 +37,7 @@ export class WithdrawalRateLimitInterceptor implements NestInterceptor {
   constructor(
     private readonly reflector: Reflector,
     private readonly withdrawalRateLimit: WithdrawalRateLimitService,
+    private readonly prisma: PrismaService,
   ) {}
 
   async intercept(
@@ -50,6 +52,12 @@ export class WithdrawalRateLimitInterceptor implements NestInterceptor {
     const userId = request.user?.id;
 
     if (!kind || !userId) return next.handle();
+
+    // B32: a fiat retry carrying the key of a withdrawal already recorded moves no money; the handler replays the first
+    // answer. It must not be refused as a second withdrawal inside the window. A new key always claims the slot.
+    if (kind === 'fiat' && (await this.isFiatReplay(userId, request.body))) {
+      return next.handle();
+    }
 
     let claim: WithdrawalSlotClaim;
     try {
@@ -86,6 +94,19 @@ export class WithdrawalRateLimitInterceptor implements NestInterceptor {
         ).pipe(switchMap(() => throwError(() => error))),
       ),
     );
+  }
+
+  private async isFiatReplay(userId: string, body: unknown): Promise<boolean> {
+    const idempotencyKey =
+      typeof body === 'object' && body !== null && 'idempotencyKey' in body
+        ? body.idempotencyKey
+        : undefined;
+    if (typeof idempotencyKey !== 'string' || !idempotencyKey) return false;
+    const prior = await this.prisma.fiatTransaction.findUnique({
+      where: { userId_idempotencyKey: { userId, idempotencyKey } },
+      select: { id: true },
+    });
+    return prior !== null;
   }
 
   private formatRemaining(resetAt: number): string {

@@ -1,4 +1,7 @@
-import { IsNotEmpty, IsOptional, IsString, MaxLength } from "class-validator";
+import { IsNotEmpty, IsOptional, IsString, Matches, MaxLength } from "class-validator";
+
+/** A plain decimal: no sign, exponent, or 0x / 0b / 0o prefix (B42). */
+const PLAIN_DECIMAL = /^\d{1,40}(?:\.\d{1,40})?$/;
 
 export class GetWithdrawAssetsDto {
 
@@ -24,6 +27,7 @@ export class GetWithdrawAssetsDto {
 
     @IsString()
     @IsNotEmpty()
+    @Matches(PLAIN_DECIMAL, { message: 'amount must be a plain decimal number, e.g. 12.5' })
     amount: string;
 
     @IsString()

@@ -6,7 +6,7 @@ import {
   Logger,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import {
   isDefiniteRefusal,
   ProviderRejectedException,
@@ -108,6 +108,7 @@ export class FlutterWaveService {
       tx_ref: data.tx_ref,
       flw_ref: data.flw_ref.trim(),
       amount: data.amount,
+      amount_settled: data.amount_settled ?? undefined,
       currency: data.currency.trim().toUpperCase(),
       status: data.status.trim().toLowerCase(),
       payment_type: this.pickString(data.payment_type),
@@ -465,55 +466,7 @@ export class FlutterWaveService {
   }
 
   async initiateDirectMobileMoneyTransfer(input: {
-    amount: number;
-    currency: string;
-    destinationCurrency: string;
-    narration?: string;
-    reference: string;
-    providerAccount: string;
-    firstName: string;
-    lastName: string;
-    network: string;
-    phoneNumber: string;
-    countryCode: string;
-  }): Promise<FlutterWaveTransferResult> {
-    return this.submitTransfer('/direct-transfers', input, () => {
-      const countryCode = normalizeCountryCode(input.countryCode);
-
-      const body: FlutterWaveMobileMoneyTransferRequest = {
-        action: 'instant',
-        payment_instruction: {
-          source_currency: countryCode,
-          amount: {
-            applies_to: 'source_currency',
-            value: this.toTransferAmount(
-              input.amount,
-              FlutterWavePaymentMethodType.MOBILE_MONEY,
-            ),
-          },
-          recipient: {
-            name: {
-              first: input.firstName,
-              last: input.lastName,
-            },
-            mobile_money: {
-              network: input.network,
-              msisdn: input.phoneNumber,
-            },
-          },
-          destination_currency: input.destinationCurrency,
-        },
-        type: FlutterWavePaymentMethodType.MOBILE_MONEY,
-        narration: input.narration || 'TenCoinX Direct Transfer',
-        reference: input.reference,
-      };
-
-      return body;
-    });
-  }
-
-  async initiateDirectBankTransfer(input: {
-    amount: number;
+    amount: Prisma.Decimal;
     currency: string;
     destinationCurrency: string;
     narration?: string;
@@ -649,13 +602,28 @@ export class FlutterWaveService {
     };
   }
 
+  /**
+   * The JSON number Flutterwave takes for a payout, equal to the amount debited (B46). Nothing is rounded: an amount that
+   * is not positive, has more than 2 decimals (mobile money: any decimals), or does not survive the trip to a JSON number
+   * exactly, is refused. It runs inside submitTransfer's body builder, so a refusal means nothing was sent and the
+   * withdrawal is refunded. O(1).
+   */
   private toTransferAmount(
-    amount: number,
+    amount: Prisma.Decimal,
     type: FlutterWavePayoutRequestInput['type'],
   ): number {
-    const value = Math.round(amount * 100) / 100;
-    if (type === 'mobile_money') {
-      return Math.round(value);
+    if (!amount.isPositive() || amount.isZero() || amount.decimalPlaces() > 2) {
+      throw new BadRequestException('Invalid payout amount');
+    }
+    if (type === 'mobile_money' && !amount.isInteger()) {
+      throw new BadRequestException(
+        'Mobile money payouts must be a whole amount',
+      );
+    }
+    // Below 2^53 / 100 every 2-decimal value has a double whose shortest form prints back as that value.
+    const value = Number(amount.toFixed(2));
+    if (!Number.isFinite(value) || !new Prisma.Decimal(value).equals(amount)) {
+      throw new BadRequestException('Payout amount cannot be sent exactly');
     }
     return value;
   }

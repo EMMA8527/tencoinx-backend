@@ -1,14 +1,20 @@
-import { BadRequestException, Injectable, Logger } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import {
+  BadRequestException,
+  Inject,
+  Injectable,
+  Logger,
+} from '@nestjs/common';
+import { Prisma, UnmatchedDepositReason } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { DojahService } from '../../services/dojah/dojah.service';
 import { FlutterWaveService } from '../../services/flutterwave/flutterwave.service';
 import { NotificationService } from '../../services/notification/notification.service';
 import { bestEffort } from '../../utils/best-effort.util';
-import { fiatString, parseFiat } from '../../utils/decimal.util';
+import { fiatString, parseDecimal } from '../../utils/decimal.util';
 import { generateReference } from '../../utils/money.util';
 import { logUserActivity, USER_ACTIVITY } from '../../utils/user-activity.util';
 import { handleOpenXSwitchWebhook } from '../crypto/lib/openxswitch-webhook';
+import type { OpenXSwitchLib } from '../crypto/lib/openxswitchlib';
 import {
   DEPOSIT_METHODS,
   DepositMethodKey,
@@ -20,6 +26,9 @@ import {
 } from '../pay/constants/pay.enums';
 import { postFiatEntries } from '../pay/ledger/fiat-ledger';
 import { applyVerifiedTransfer } from '../pay/ledger/fiat-withdrawal';
+import { flagFiatForReview } from '../reconciliation/review';
+import { depositAmounts } from './deposit-amounts';
+import type { FlutterWaveVerifiedTransaction } from '../../services/flutterwave/flutterwave.types';
 import type {
   DojahWebhook,
   FlutterWaveWebhook,
@@ -30,6 +39,8 @@ import {
   ourTransferReference,
 } from '../../services/flutterwave/flutterwave-reference';
 
+const FLUTTERWAVE = 'flutterWave';
+
 @Injectable()
 export class WebhookService {
   private readonly logger = new Logger(WebhookService.name);
@@ -39,6 +50,7 @@ export class WebhookService {
     private readonly notifications: NotificationService,
     private readonly dojahService: DojahService,
     private readonly flutterWaveService: FlutterWaveService,
+    @Inject('OpenXSwitchLib') private readonly openXSwitch: OpenXSwitchLib,
   ) {}
 
   /** The body only says which record to fetch. Amount, currency, status, reference and owner come from the API. */
@@ -93,51 +105,42 @@ export class WebhookService {
 
     const existing = await this.findDeposit(reference);
     if (existing) return existing;
+    // A parked deposit is never re-evaluated by a replay: a person decides (B37).
+    const parked = await this.findParkedDeposit(verified.id);
+    if (parked) return parked;
 
-    const method = this.getDepositMethod(verified.payment_type);
-    const amount = parseFiat(verified.amount);
-    if (!amount?.greaterThan(0)) {
-      throw new BadRequestException(
-        'FlutterWave returned an invalid charge amount',
-      );
-    }
-
-    if (!verified.customerEmail) {
-      throw new BadRequestException(
-        'FlutterWave charge must include a customer email',
-      );
-    }
-
-    const user = await this.prisma.user.findUnique({
-      where: { email: verified.customerEmail },
-      include: { profile: true, virtualAccounts: true },
-    });
-
+    const user = verified.customerEmail
+      ? await this.prisma.user.findUnique({
+          where: { email: verified.customerEmail },
+          include: { profile: true, virtualAccounts: true },
+        })
+      : null;
     if (!user) {
-      throw new BadRequestException(
-        'No TenCoinX user matches the FlutterWave customer email',
-      );
+      return this.parkDeposit(verified, 'UNKNOWN_CUSTOMER', null);
     }
 
-    if (
-      user.virtualAccounts.length &&
-      !user.virtualAccounts.some(
-        (account) => account.currencyCode.toUpperCase() === currency,
-      )
-    ) {
-      throw new BadRequestException(
-        'FlutterWave transaction currency does not match the virtual account',
-      );
+    const currencyMatches =
+      (!user.virtualAccounts.length ||
+        user.virtualAccounts.some(
+          (account) => account.currencyCode.toUpperCase() === currency,
+        )) &&
+      (!user.profile?.currencyCode ||
+        user.profile.currencyCode.toUpperCase() === currency);
+    if (!currencyMatches) {
+      return this.parkDeposit(verified, 'CURRENCY_MISMATCH', user.id);
     }
 
-    if (
-      user.profile?.currencyCode &&
-      user.profile.currencyCode.toUpperCase() !== currency
-    ) {
-      throw new BadRequestException(
-        'FlutterWave transaction currency does not match the user profile',
-      );
+    const method = this.depositMethod(verified.payment_type);
+    if (!method) {
+      return this.parkDeposit(verified, 'UNSUPPORTED_PAYMENT_TYPE', user.id);
     }
+
+    // B28 (D-007): credit what reached us, amount_settled, never the amount the payer was charged.
+    const amounts = depositAmounts(verified.amount, verified.amount_settled);
+    if (!amounts.ok) {
+      return this.parkDeposit(verified, amounts.reason, user.id);
+    }
+    const { credited: amount, fee } = amounts;
 
     const description = `${DEPOSIT_METHODS[method].label} deposit`;
     const transactionGroupId = generateReference('TCX');
@@ -157,12 +160,12 @@ export class WebhookService {
                 : PayTxMethod.BANK_TRANSFER,
             amount,
             totalAmount: amount,
-            fee: 0,
+            fee,
             currency,
             description,
             transactionGroupId,
             counterpartyLabel: '',
-            provider: 'flutterWave',
+            provider: FLUTTERWAVE,
             providerTransactionId: reference,
             providerReference: verified.tx_ref,
             processorResponse: verified.processor_response,
@@ -242,13 +245,91 @@ export class WebhookService {
     return existing && { transactionId: existing.id, alreadyProcessed: true };
   }
 
-  private getDepositMethod(paymentType: string | undefined): DepositMethodKey {
-    if (paymentType === 'bank_transfer' || paymentType === 'mobile_money') {
-      return paymentType;
-    }
-    throw new BadRequestException(
-      `Unsupported FlutterWave deposit payment type: ${paymentType}`,
+  private depositMethod(
+    paymentType: string | undefined,
+  ): DepositMethodKey | null {
+    return paymentType === 'bank_transfer' || paymentType === 'mobile_money'
+      ? paymentType
+      : null;
+  }
+
+  private async findParkedDeposit(chargeId: number) {
+    const parked = await this.prisma.unmatchedDeposit.findUnique({
+      where: {
+        provider_providerTransactionId: {
+          provider: FLUTTERWAVE,
+          providerTransactionId: String(chargeId),
+        },
+      },
+      select: { id: true, reason: true },
+    });
+    return (
+      parked && {
+        message: 'Deposit held for review',
+        unmatchedDepositId: parked.id,
+        reason: parked.reason,
+        alreadyProcessed: true,
+      }
     );
+  }
+
+  /**
+   * B37: a verified, successful charge we cannot credit goes to suspense, once per Flutterwave transaction, and the
+   * webhook is answered 200 so Flutterwave stops retrying. Only verified facts are stored: the provider ids and amounts
+   * exactly as sent, and the email only when no customer matched it (the person resolving needs it to find the payer).
+   */
+  private async parkDeposit(
+    verified: FlutterWaveVerifiedTransaction,
+    reason: UnmatchedDepositReason,
+    userId: string | null,
+  ) {
+    const amount = parseDecimal(verified.amount);
+    const amountSettled = parseDecimal(verified.amount_settled);
+    if (!amount) {
+      // verifyTransaction already refuses this; never store a guess.
+      throw new BadRequestException(
+        'FlutterWave returned an invalid charge amount',
+      );
+    }
+    try {
+      const row = await this.prisma.unmatchedDeposit.create({
+        data: {
+          provider: FLUTTERWAVE,
+          providerTransactionId: String(verified.id),
+          providerReference: verified.flw_ref,
+          txRef: verified.tx_ref,
+          amount,
+          amountSettled,
+          currency: verified.currency,
+          paymentType: verified.payment_type ?? null,
+          reason,
+          userId,
+          customerEmail:
+            reason === 'UNKNOWN_CUSTOMER'
+              ? (verified.customerEmail ?? null)
+              : null,
+        },
+        select: { id: true },
+      });
+      this.logger.error(
+        `[FlutterWave Webhook] charge ${verified.id} held for review: reason=${reason} unmatchedDeposit=${row.id}`,
+      );
+      return {
+        message: 'Deposit held for review',
+        unmatchedDepositId: row.id,
+        reason,
+      };
+    } catch (error) {
+      // The same charge delivered twice at once: the first one parked it.
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        const parked = await this.findParkedDeposit(verified.id);
+        if (parked) return parked;
+      }
+      throw error;
+    }
   }
 
   private async handleFlutterWaveTransfer(transferId: string) {
@@ -303,6 +384,19 @@ export class WebhookService {
           transactionId: withdrawal.id,
         };
       case 'already-closed':
+        // B42: Flutterwave paid a withdrawal we had refunded. The customer has the money twice: a person must act.
+        if (
+          applied.paidAfterRefund &&
+          (await flagFiatForReview(
+            this.prisma,
+            withdrawal.id,
+            'paid-after-refund',
+          ))
+        ) {
+          this.logger.error(
+            `[FlutterWave Webhook] withdrawal=${withdrawal.id} paid after refund: flagged for review`,
+          );
+        }
         return { transactionId: withdrawal.id, alreadyProcessed: true };
       case 'settled':
         return {
@@ -328,6 +422,7 @@ export class WebhookService {
         prisma: this.prisma,
         logger: this.logger,
         notifications: this.notifications,
+        openXSwitch: this.openXSwitch,
       },
       event,
     );

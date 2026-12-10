@@ -1,4 +1,8 @@
-import { BadRequestException, Logger } from '@nestjs/common';
+import {
+  BadGatewayException,
+  BadRequestException,
+  Logger,
+} from '@nestjs/common';
 import {
   CryptoTransaction,
   CryptoWallet,
@@ -10,17 +14,28 @@ import { PrismaService } from '../../../prisma/prisma.service';
 import { NotificationService } from '../../../services/notification/notification.service';
 import type { CryptoNotificationKind } from '../../../services/notification/notification.event';
 import { bestEffort } from '../../../utils/best-effort.util';
-import { decimalString, parseDecimal } from '../../../utils/decimal.util';
+import { decimalString } from '../../../utils/decimal.util';
 import { equalsIgnoreCase } from '../../../utils/query.util';
+import { redactForLog } from '../../../utils/text.util';
 import {
   logUserActivity,
   USER_ACTIVITY,
 } from '../../../utils/user-activity.util';
 import {
+  parseApiTransaction,
+  type ApiTransaction,
+} from '../../reconciliation/openxswitch-transaction';
+import { flagCryptoForReview } from '../../reconciliation/review';
+import {
   CRYPTO_TX_STATUS,
   CryptoTxStatus,
   lockCryptoWallet,
 } from './crypto-wallet-lock';
+import {
+  isKnownApiTransaction,
+  walletEventFromApi,
+} from './openxswitch-verified';
+import type { OpenXSwitchLib } from './openxswitchlib';
 
 export type WebhookDeps = {
   prisma: PrismaService;
@@ -28,9 +43,16 @@ export type WebhookDeps = {
   notifications: NotificationService;
 };
 
+export type OpenXSwitchWebhookDeps = WebhookDeps & {
+  openXSwitch: Pick<
+    OpenXSwitchLib,
+    'getTransaction' | 'getWalletTokenBalances'
+  >;
+};
+
 type Json = Record<string, unknown>;
 
-/** A deposit or withdrawal event with every field we rely on checked. */
+/** A deposit or withdrawal event with every field we rely on checked. Built from OpenXSwitch's API, never a body. */
 export type WalletEvent = {
   providerId: string;
   reference: string;
@@ -66,52 +88,137 @@ const STATUS_RANK: Record<CryptoTxStatus, number> = {
   success: 2,
 };
 
-const PROVIDER_STATUSES: Record<string, CryptoTxStatus> = {
-  queued: CRYPTO_TX_STATUS.PENDING,
-  pending: CRYPTO_TX_STATUS.PENDING,
-  success: CRYPTO_TX_STATUS.SUCCESS,
-  failed: CRYPTO_TX_STATUS.FAILED,
-};
+/** Answered with a 502 so OpenXSwitch delivers the event again (every 5 minutes, for up to 12 hours). */
+function retryLater(reason: string): never {
+  throw new BadGatewayException(
+    `OpenXSwitch could not confirm this transaction yet (${reason}); please retry`,
+  );
+}
 
 /**
- * Records an OpenXSwitch deposit or withdrawal event. Call it only for a request whose signature was checked.
- * The transaction and the wallet balance are written together. Anything invalid throws, so OpenXSwitch delivers it again.
+ * Records an OpenXSwitch deposit or withdrawal event (B36). Call it only for a request whose signature was checked; even
+ * so, the signed body is used for one thing only, the transaction id. Amount, status, token, wallet and balance are
+ * fetched from OpenXSwitch's API (GET /v2/transactions, then /v2/wallets/balances for a success), as AGENTS.md §4 requires.
+ *
+ * Answers: 200 once the event is recorded, already recorded, not ours, or flagged for a person; 502 whenever the re-fetch
+ * is unclear (timeout, 5xx, 404, an unreadable or different transaction, no balance yet), so OpenXSwitch retries; 400
+ * only for a body without an id, or an event that names another customer's withdrawal.
  */
 export async function handleOpenXSwitchWebhook(
-  { prisma, logger, notifications }: WebhookDeps,
+  deps: OpenXSwitchWebhookDeps,
   { method, params }: { method: string; params: Json },
 ) {
+  const { prisma, logger, openXSwitch } = deps;
   if (!/^wallets:(deposit|withdraw)\./.test(method)) {
     logger.log(`[OpenXSwitch Webhook] ignored method=${method}`);
     return { message: 'Event ignored' };
   }
 
-  const event = parseWalletEvent(params);
-  const { token } = event;
+  const providerId =
+    optionalText(params.id) ??
+    (() => {
+      throw new BadRequestException('Invalid webhook payload: id');
+    })();
+
+  let fetched: unknown;
+  try {
+    fetched = await openXSwitch.getTransaction(providerId);
+  } catch (error) {
+    logger.warn(
+      `[OpenXSwitch Webhook] re-fetch of ${providerId} failed: ${redactForLog(error)}`,
+    );
+    retryLater('lookup failed');
+  }
+
+  const tx = parseApiTransaction(fetched);
+  if (!tx) retryLater('unreadable transaction');
+  if (tx.id !== providerId) {
+    logger.error(
+      `[OpenXSwitch Webhook] asked for ${providerId}, OpenXSwitch returned ${tx.id}`,
+    );
+    retryLater('a different transaction came back');
+  }
+  if (!tx.walletId || !tx.blockchain)
+    retryLater('no wallet on the transaction');
 
   const wallet = await prisma.cryptoWallet.findFirst({
-    where: {
-      walletId: event.providerWalletId,
-      chain: equalsIgnoreCase(token.blockchain),
-    },
+    where: { walletId: tx.walletId, chain: equalsIgnoreCase(tx.blockchain) },
   });
 
   // Normal for wallets that are not a customer's, such as our settlement wallet.
   if (!wallet) {
     logger.warn(
-      `[OpenXSwitch Webhook] transaction ${event.providerId} ignored: no customer wallet ${event.providerWalletId} on ${token.blockchain}`,
+      `[OpenXSwitch Webhook] transaction ${tx.id} ignored: no customer wallet ${tx.walletId} on ${tx.blockchain}`,
     );
     return { message: 'Event ignored' };
   }
 
-  const recorded = await applyWalletEvent(
-    { prisma, logger, notifications },
-    wallet,
-    event,
-  );
+  if (!isKnownApiTransaction(tx)) {
+    return flagUnknownStatus(deps, wallet, tx);
+  }
+
+  const event = await walletEventFromApi(openXSwitch, tx, {
+    walletId: tx.walletId,
+    blockchain: tx.blockchain,
+    reference: tx.id,
+  }).catch((error: unknown) => {
+    logger.warn(
+      `[OpenXSwitch Webhook] balance re-fetch for ${tx.id} failed: ${redactForLog(error)}`,
+    );
+    return retryLater('balance lookup failed');
+  });
+  if (!event) retryLater('no balance for the token yet');
+
+  const recorded = await applyWalletEvent(deps, wallet, event);
   if (!recorded) return { message: 'Webhook already processed' };
 
   return { message: 'Webhook processed successfully' };
+}
+
+/**
+ * B41: a status we cannot interpret is never acted on. Our open withdrawal is flagged for a person (once) and leaves the
+ * reconciler's scan, so its hold stays until someone decides; anything else is logged. Answered 200: retrying the same
+ * unknown status for 12 hours would change nothing.
+ */
+async function flagUnknownStatus(
+  { prisma, logger }: OpenXSwitchWebhookDeps,
+  wallet: CryptoWallet,
+  tx: ApiTransaction,
+) {
+  const status = tx.rawStatus ?? 'none';
+  const ids: Prisma.CryptoTransactionWhereInput[] = [
+    { providerTransactionId: tx.id },
+  ];
+  if (tx.outgoing && isUUID(tx.idempotencyKey))
+    ids.push({ id: tx.idempotencyKey! });
+  const ours = await prisma.cryptoTransaction.findFirst({
+    where: {
+      OR: ids,
+      cryptoWalletId: wallet.id,
+      type: TransactionType.WITHDRAW,
+      status: CRYPTO_TX_STATUS.PENDING,
+    },
+    select: { id: true },
+  });
+
+  if (!ours) {
+    logger.warn(
+      `[OpenXSwitch Webhook] transaction ${tx.id} has unknown status=${status}; nothing of ours is open for it`,
+    );
+    return { message: 'Event ignored: unknown status' };
+  }
+
+  const flagged = await flagCryptoForReview(
+    prisma,
+    ours.id,
+    'unknown-provider-status',
+  );
+  if (flagged) {
+    logger.error(
+      `[OpenXSwitch Webhook] crypto withdrawal=${ours.id} transaction=${tx.id} unknown status=${status}: flagged for review`,
+    );
+  }
+  return { message: 'Event flagged for review' };
 }
 
 /**
@@ -345,85 +452,7 @@ async function saveBalance(
   });
 }
 
-function parseWalletEvent(params: Json): WalletEvent {
-  const wallet = requiredObject(params.wallet, 'wallet');
-  const token = requiredObject(wallet.token, 'wallet.token');
-  const txType = requiredText(params.txType, 'txType').toLowerCase();
-  const status =
-    PROVIDER_STATUSES[requiredText(params.status, 'status').toLowerCase()];
-
-  if (txType !== 'incoming' && txType !== 'outgoing') invalid('txType');
-  if (!status) invalid('status');
-
-  const decimals = Number(token.decimals);
-  if (!Number.isInteger(decimals) || decimals < 0)
-    invalid('wallet.token.decimals');
-
-  const symbol = requiredText(token.symbol, 'wallet.token.symbol');
-
-  return {
-    providerId: requiredText(params.id, 'id'),
-    reference: requiredText(params.refId, 'refId'),
-    idempotencyKey: optionalText(params.idempotencyKey),
-    type:
-      txType === 'incoming'
-        ? TransactionType.DEPOSIT
-        : TransactionType.WITHDRAW,
-    status,
-    amount: requiredAmount(params.amount, 'amount'),
-    totalAmount: amountValue(params.totalAmount),
-    totalFee: amountValue(params.totalFee),
-    hash: optionalText(params.txHash),
-    confirmation: optionalText(params.confirmation),
-    confirmedAt: optionalDate(params.confirmedAt),
-    occurredAt: optionalDate(params.updatedAt) ?? invalid('updatedAt'),
-    providerWalletId: requiredText(wallet.id, 'wallet.id'),
-    token: {
-      name: optionalText(token.name) ?? symbol,
-      symbol,
-      blockchain: requiredText(token.blockchain, 'wallet.token.blockchain'),
-      contractAddress: optionalText(token.tokenAddress),
-      isNative: token.isNative === true,
-      decimals,
-      balance: requiredAmount(token.balance, 'wallet.token.balance'),
-    },
-    params,
-  };
-}
-
-function invalid(field: string): never {
-  throw new BadRequestException(`Invalid webhook payload: ${field}`);
-}
-
-function requiredObject(value: unknown, field: string): Json {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Json)
-    : invalid(field);
-}
-
 function optionalText(value: unknown): string | null {
   if (typeof value === 'number') return String(value);
   return (typeof value === 'string' && value.trim()) || null;
-}
-
-function requiredText(value: unknown, field: string): string {
-  return optionalText(value) ?? invalid(field);
-}
-
-function optionalDate(value: unknown): Date | null {
-  if (typeof value !== 'string') return null;
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? null : date;
-}
-
-/** Amounts arrive as { value, rawValue }; value is in whole tokens. */
-function amountValue(amount: unknown): Prisma.Decimal | null {
-  const value =
-    amount && typeof amount === 'object' ? (amount as Json).value : undefined;
-  const parsed = parseDecimal(value);
-  return parsed?.isNegative() ? null : parsed;
-}
-
-function requiredAmount(amount: unknown, field: string): Prisma.Decimal {
-  return amountValue(amount) ?? invalid(field);
 }

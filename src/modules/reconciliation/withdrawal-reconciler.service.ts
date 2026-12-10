@@ -25,10 +25,11 @@ import {
   CRYPTO_TX_STATUS,
   lockCryptoWallet,
 } from '../crypto/lib/crypto-wallet-lock';
+import { applyWalletEvent } from '../crypto/lib/openxswitch-webhook';
 import {
-  applyWalletEvent,
-  type WalletEvent,
-} from '../crypto/lib/openxswitch-webhook';
+  walletEventFromApi,
+  type KnownApiTransaction,
+} from '../crypto/lib/openxswitch-verified';
 import type { OpenXSwitchLib } from '../crypto/lib/openxswitchlib';
 import { PayTxMethod } from '../pay/constants/pay.enums';
 import {
@@ -36,10 +37,16 @@ import {
   closeFiatWithdrawal,
 } from '../pay/ledger/fiat-withdrawal';
 import {
-  parseApiTokenBalances,
   parseApiTransaction,
   type ApiTransaction,
 } from './openxswitch-transaction';
+import {
+  flagCryptoForReview,
+  flagFiatForReview,
+  type ReviewReason,
+} from './review';
+
+export type { ReviewReason };
 
 /**
  * One run at a time across every instance. The lease is renewed after every row, so a slow run keeps it; a run that
@@ -59,17 +66,6 @@ type ProviderView<T> =
   | { kind: 'foreign'; reason: ReviewReason }
   /** Anything else: an error, a timeout, an odd answer. Never acted on; looked at again later. */
   | { kind: 'unclear'; reason: string };
-
-/** Why a row was taken out of the scan for a person (FiatTransaction/CryptoTransaction.reviewReason). */
-export type ReviewReason =
-  | 'no-record-not-a-bank-transfer'
-  | 'no-record-refund-disabled'
-  | 'provider-account-unknown'
-  | 'provider-account-changed'
-  | 'amount-or-currency-mismatch'
-  | 'transfer-id-points-at-another-reference'
-  | 'paid-after-refund'
-  | 'transaction-not-ours';
 
 /** What one look at one row decided. Only `retry` rows are looked at again, after a backoff. */
 type Verdict =
@@ -146,9 +142,11 @@ export function reconcileBackoffMs(
  *    which we have not confirmed the v3 lookup sees, so "not found" there proves nothing.
  *  - Anything else (errors, timeouts, NEW/PENDING) is looked at again with exponential backoff; what cannot fix itself
  *    (a mismatched amount, a transfer id naming someone else's transfer) is flagged needsReview and leaves the scan.
- *  - OpenXSwitch success and failed go through applyWalletEvent, the webhook's own path, with a fresh balance. A pending
- *    withdrawal OpenXSwitch has no record of (by our refId) after the same age is marked failed, which only releases the
- *    hold: OpenXSwitch holds the coins and reports the balance, so a wrong call there moves no money, and a later
+ *  - OpenXSwitch success and failed (cancelled, rejected and expired included, B41) go through applyWalletEvent, the
+ *    webhook's own path, with a fresh balance; a status we do not know flags the row for a person. A pending withdrawal
+ *    OpenXSwitch has no record of (by our refId) after the same age is marked failed only when the keys in use are the
+ *    ones it was sent with (providerAccount, B62); otherwise it goes to a person, because another account's empty list
+ *    proves nothing. Failing it only releases our hold: OpenXSwitch holds the coins and reports the balance, and a later
  *    success event still completes the row.
  *
  * Every write is claim-once, so overlapping runs, a webhook arriving mid-run, or a retried job settle a row once.
@@ -376,18 +374,14 @@ export class WithdrawalReconcilerService {
   }
 
   /** True when this call set the flag (it was not set before). */
-  private async flagForReview(
+  private flagForReview(
     kind: Kind,
     id: string,
     reviewReason: ReviewReason,
   ): Promise<boolean> {
-    const where = { id, needsReview: false };
-    const data = { needsReview: true, reviewReason };
-    const { count } =
-      kind === 'fiat'
-        ? await this.prisma.fiatTransaction.updateMany({ where, data })
-        : await this.prisma.cryptoTransaction.updateMany({ where, data });
-    return count === 1;
+    return kind === 'fiat'
+      ? flagFiatForReview(this.prisma, id, reviewReason)
+      : flagCryptoForReview(this.prisma, id, reviewReason);
   }
 
   // -------------------------------------------------------------------------------------------------------------------
@@ -603,6 +597,15 @@ export class WithdrawalReconcilerService {
             dueBy: maturesAt,
           };
         }
+        // B62: only the account the withdrawal was sent with can say it never arrived.
+        if (!row.providerAccount) {
+          return { kind: 'review', reason: 'provider-account-unknown' };
+        }
+        if (
+          row.providerAccount !== (await this.openXSwitch.accountFingerprint())
+        ) {
+          return { kind: 'review', reason: 'provider-account-changed' };
+        }
         const failed = await this.failUnsentCryptoWithdrawal(row);
         return {
           kind: 'closed',
@@ -613,38 +616,27 @@ export class WithdrawalReconcilerService {
 
       case 'found': {
         const tx = view.record;
-        if (tx.status === CRYPTO_TX_STATUS.PENDING) {
-          return {
-            kind: 'retry',
-            action: 'left-open',
-            detail: 'status=pending',
-          };
+        switch (tx.status) {
+          case CRYPTO_TX_STATUS.PENDING:
+            return {
+              kind: 'retry',
+              action: 'left-open',
+              detail: 'status=pending',
+            };
+          case 'unknown':
+            return {
+              kind: 'review',
+              reason: 'unknown-provider-status',
+              detail: `status=${tx.rawStatus ?? 'none'}`,
+            };
+          case CRYPTO_TX_STATUS.SUCCESS:
+          case CRYPTO_TX_STATUS.FAILED:
+            return this.applyCryptoOutcome(row, { ...tx, status: tx.status });
+          default: {
+            const unreachable: never = tx.status;
+            throw new Error(`Unhandled crypto status ${String(unreachable)}`);
+          }
         }
-
-        const event = await this.walletEventFor(row, tx);
-        if (!event) {
-          return {
-            kind: 'retry',
-            action: 'left-unclear',
-            detail: 'reason=no-balance-for-token',
-          };
-        }
-        const moved = await applyWalletEvent(
-          {
-            prisma: this.prisma,
-            logger: this.logger,
-            notifications: this.notifications,
-          },
-          row.cryptoWallet,
-          event,
-        );
-        if (!moved) return { kind: 'closed', action: 'already-closed' };
-        return {
-          kind: 'closed',
-          action:
-            tx.status === CRYPTO_TX_STATUS.SUCCESS ? 'completed' : 'failed',
-          detail: `provider=${tx.id}`,
-        };
       }
 
       default: {
@@ -654,6 +646,40 @@ export class WithdrawalReconcilerService {
         );
       }
     }
+  }
+
+  /** A final answer from OpenXSwitch, applied through the webhook's own path. */
+  private async applyCryptoOutcome(
+    row: CryptoRow,
+    tx: KnownApiTransaction,
+  ): Promise<Verdict> {
+    const event = await walletEventFromApi(this.openXSwitch, tx, {
+      walletId: row.cryptoWallet.walletId,
+      blockchain: tx.blockchain ?? row.blockchain,
+      reference: row.reference,
+    });
+    if (!event) {
+      return {
+        kind: 'retry',
+        action: 'left-unclear',
+        detail: 'reason=no-balance-for-token',
+      };
+    }
+    const moved = await applyWalletEvent(
+      {
+        prisma: this.prisma,
+        logger: this.logger,
+        notifications: this.notifications,
+      },
+      row.cryptoWallet,
+      event,
+    );
+    if (!moved) return { kind: 'closed', action: 'already-closed' };
+    return {
+      kind: 'closed',
+      action: tx.status === CRYPTO_TX_STATUS.SUCCESS ? 'completed' : 'failed',
+      detail: `provider=${tx.id}`,
+    };
   }
 
   /**
@@ -706,64 +732,6 @@ export class WithdrawalReconcilerService {
         reason: `lookup-error:${redactForLog(error).replace(/\s+/g, '-')}`,
       };
     }
-  }
-
-  /**
-   * The event the webhook would have delivered. A success needs OpenXSwitch's current balance (the webhook carries it, the
-   * transaction API does not); without one the row is left for the next run. A failure changes no balance.
-   */
-  private async walletEventFor(
-    row: CryptoRow,
-    tx: ApiTransaction,
-  ): Promise<WalletEvent | null> {
-    let balance: Prisma.Decimal | null = null;
-    let occurredAt = new Date();
-
-    if (tx.status === CRYPTO_TX_STATUS.SUCCESS) {
-      const blockchain = tx.blockchain ?? row.blockchain;
-      const lines = parseApiTokenBalances(
-        await this.openXSwitch.getWalletTokenBalances({
-          walletId: row.cryptoWallet.walletId,
-          token: tx.tokenSymbol,
-          blockchain,
-        }),
-      );
-      const line = lines.find(
-        (item) =>
-          item.symbol.toUpperCase() === tx.tokenSymbol.toUpperCase() &&
-          item.blockchain.toUpperCase() === blockchain.toUpperCase(),
-      );
-      if (!line) return null;
-      balance = line.balance;
-      // The balance belongs to this moment; saveBalance keeps a newer one already stored.
-      occurredAt = line.updatedAt;
-    }
-
-    return {
-      providerId: tx.id,
-      reference: tx.refId ?? row.reference,
-      idempotencyKey: tx.idempotencyKey,
-      type: TransactionType.WITHDRAW,
-      status: tx.status,
-      amount: tx.amount,
-      totalAmount: tx.totalAmount,
-      totalFee: tx.totalFee,
-      hash: tx.txHash,
-      confirmation: tx.confirmation,
-      confirmedAt: tx.confirmedAt,
-      occurredAt,
-      providerWalletId: row.cryptoWallet.walletId,
-      token: {
-        name: tx.tokenName ?? tx.tokenSymbol,
-        symbol: tx.tokenSymbol,
-        blockchain: tx.blockchain ?? row.blockchain,
-        contractAddress: tx.tokenAddress,
-        isNative: tx.isNative,
-        decimals: tx.decimals,
-        balance,
-      },
-      params: tx.raw,
-    };
   }
 
   /**

@@ -8,86 +8,82 @@ import {
 } from './types';
 import { randomUUID } from 'crypto';
 import { ProviderRejectedException } from 'src/common/errors/provider-rejected.exception';
+import { openXSwitchAccountFingerprint } from './openxswitch-account';
+
+export const OPENXSWITCH_BASE_URL = 'https://api.openxswitch.com';
 
 export type OpenXSwitchConfig = { API_KEY: string; ACCOUNT_ID: string };
 export type OpenXSwitchConfigResolver = () => Promise<OpenXSwitchConfig>;
 
+const WITHDRAWALS_UNAVAILABLE =
+  'Crypto withdrawals are unavailable right now. Please try again later.';
+
+/**
+ * OpenXSwitch API client. One HTTP client serves every call, and the credentials are resolved for each call and sent with
+ * that request only (L7). Nothing per call is stored on the instance, so two calls running at once, or a key changed
+ * between them, can never send one call's request with the other's key. That is what lets withdrawCrypto promise that the
+ * account it checked is the account it sends to.
+ */
 export class OpenXSwitchLib {
-  API_KEY: string = '';
-  ACCOUNT_ID: string = '';
-  http: HttpClient;
-  private resolver?: OpenXSwitchConfigResolver;
+  readonly http = new HttpClient({
+    baseURL: OPENXSWITCH_BASE_URL,
+    headers: { 'Content-Type': 'application/json' },
+  });
+  private readonly resolver: OpenXSwitchConfigResolver;
 
   constructor(
     config:
       | { API_KEY?: string; ACCOUNT_ID?: string }
       | OpenXSwitchConfigResolver,
   ) {
-    if (typeof config === 'function') {
-      this.resolver = config;
-      this.http = new HttpClient({
-        baseURL: 'https://api.openxswitch.com',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-      });
-    } else {
-      this.API_KEY = config.API_KEY || '';
-      this.ACCOUNT_ID = config.ACCOUNT_ID || '';
-      this.http = new HttpClient({
-        baseURL: 'https://api.openxswitch.com',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${this.API_KEY}`,
-        },
-      });
-    }
+    this.resolver =
+      typeof config === 'function'
+        ? config
+        : () =>
+            Promise.resolve({
+              API_KEY: config.API_KEY ?? '',
+              ACCOUNT_ID: config.ACCOUNT_ID ?? '',
+            });
   }
 
-  private async ensureConfig(): Promise<void> {
-    if (this.resolver) {
-      const resolved = await this.resolver();
-      this.API_KEY = resolved.API_KEY;
-      this.ACCOUNT_ID = resolved.ACCOUNT_ID;
-      this.http = new HttpClient({
-        baseURL: 'https://api.openxswitch.com',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${this.API_KEY}`,
-        },
-      });
-    }
+  /** The credentials as they are now. Read once per call; never cached on the instance. */
+  resolveConfig(): Promise<OpenXSwitchConfig> {
+    return this.resolver();
+  }
+
+  /** The account the current key points at (openxswitch-account.ts). Throws when no key is set, as every request would. */
+  async accountFingerprint(): Promise<string> {
+    return openXSwitchAccountFingerprint(
+      OPENXSWITCH_BASE_URL,
+      (await this.requireConfig()).API_KEY,
+    );
   }
 
   async createUser(payload: {
     email: string;
     name?: string;
   }): Promise<{ data: EndUserEntity }> {
-    await this.ensureConfig();
-
-    const urlPath = '/v2/users';
-    const body = {
-      email: payload.email,
-      displayName: payload.name,
-    };
-
-    const res = await this.http.post(urlPath, body);
-
+    const config = await this.resolveConfig();
+    const body = { email: payload.email, displayName: payload.name };
+    const res = await this.http.post<{ data: { data: EndUserEntity } }>(
+      '/v2/users',
+      body,
+      this.auth(config),
+    );
     return res.data;
   }
 
   async getUserWallets(payload: {
     userId: string;
   }): Promise<{ data: CryptoWalletEntity[] }> {
-    await this.ensureConfig();
-
-    const urlPath = '/v2/users/wallets';
-    const body = {
-      userId: payload.userId,
-    };
-
-    const res = await this.http.get(urlPath, { params: body });
-
+    const config = await this.resolveConfig();
+    const res = await this.http.get<{ data: { data: CryptoWalletEntity[] } }>(
+      '/v2/users/wallets',
+      {
+        ...this.auth(config),
+        params: { userId: payload.userId },
+      },
+    );
     return res.data;
   }
 
@@ -95,76 +91,87 @@ export class OpenXSwitchLib {
     refId: string;
     blockchain: string;
   }): Promise<CryptoWalletEntity> {
-    await this.ensureConfig();
-
-    const urlPath = '/v2/wallets';
+    const config = await this.resolveConfig();
     const body = {
       idempotencyKey: randomUUID(),
-      accountId: this.ACCOUNT_ID,
+      accountId: config.ACCOUNT_ID,
       refId: payload.refId,
       blockchain: payload.blockchain,
     };
-
-    const res = await this.http.post(urlPath, body);
-
+    const res = await this.http.post<{ data: CryptoWalletEntity }>(
+      '/v2/wallets',
+      body,
+      this.auth(config),
+    );
     return res.data;
   }
 
-  async getUserWalletBalances(payload: {
-    userId: string;
-  }): Promise<{
+  async getUserWalletBalances(payload: { userId: string }): Promise<{
     totalBalanceInUsd: string;
     data: CryptoWalletBalanceEntity[];
   }> {
-    await this.ensureConfig();
-
-    const urlPath = '/v2/users/wallets/balances';
-    const body = {
-      userId: payload.userId,
-    };
-
-    const res = await this.http.post(urlPath, body);
-
+    const config = await this.resolveConfig();
+    const res = await this.http.post<{
+      data: { totalBalanceInUsd: string; data: CryptoWalletBalanceEntity[] };
+    }>(
+      '/v2/users/wallets/balances',
+      { userId: payload.userId },
+      this.auth(config),
+    );
     return res.data;
   }
 
   async getSupportTokensWithBlockchain(payload: {
     chain?: string;
   }): Promise<{ data: any }> {
-    await this.ensureConfig();
-
-    const urlPath = `/v2/chains/tokens-with-chains${payload.chain ? `?blockchain=${payload.chain}` : ''}`;
-
-    const res = await this.http.get(urlPath);
-
+    const config = await this.resolveConfig();
+    const res = await this.http.get<{ data: { data: unknown } }>(
+      '/v2/chains/tokens-with-chains',
+      {
+        ...this.auth(config),
+        params: payload.chain ? { blockchain: payload.chain } : undefined,
+      },
+    );
     return res.data;
   }
 
-  /** Throws ProviderRejectedException when nothing was sent, so the caller can release the held amount. */
+  /**
+   * Sends a withdrawal. Throws ProviderRejectedException when nothing was sent, so the caller can release the held amount.
+   *
+   * `providerAccount` is the fingerprint recorded on the withdrawal before this call (B62). The credentials are resolved
+   * once, checked against it, and the request goes out with exactly those credentials: if the keys changed in between,
+   * the withdrawal is refused unsent, so the account a withdrawal names is always the account it went to.
+   */
   async withdrawCrypto(payload: {
     idempotencyKey: string;
     refId: string;
+    providerAccount: string;
     walletId: string;
     address: string;
     amount: string;
     tokenSymbol: string;
     blockchain: string;
   }): Promise<OpenXSwitchTransactionObject> {
+    let config: OpenXSwitchConfig;
     try {
-      await this.ensureConfig();
+      config = await this.resolveConfig();
     } catch (error) {
-      throw new ProviderRejectedException(
-        'Crypto withdrawals are unavailable right now. Please try again later.',
-        { cause: error },
-      );
+      throw new ProviderRejectedException(WITHDRAWALS_UNAVAILABLE, {
+        cause: error,
+      });
     }
-    if (!this.API_KEY) {
+    if (!config.API_KEY) {
+      throw new ProviderRejectedException(WITHDRAWALS_UNAVAILABLE);
+    }
+    if (
+      openXSwitchAccountFingerprint(OPENXSWITCH_BASE_URL, config.API_KEY) !==
+      payload.providerAccount
+    ) {
       throw new ProviderRejectedException(
-        'Crypto withdrawals are unavailable right now. Please try again later.',
+        'Crypto services were reconfigured. Please try again.',
       );
     }
 
-    const urlPath = '/v2/transactions/withdraw';
     const body = {
       idempotencyKey: payload.idempotencyKey,
       refId: payload.refId,
@@ -174,9 +181,11 @@ export class OpenXSwitchLib {
       token: payload.tokenSymbol,
       blockchain: payload.blockchain,
     };
-
-    const res = await this.http.post(urlPath, body);
-
+    const res = await this.http.post<{ data: OpenXSwitchTransactionObject }>(
+      '/v2/transactions/withdraw',
+      body,
+      this.auth(config),
+    );
     return res.data;
   }
 
@@ -185,8 +194,9 @@ export class OpenXSwitchLib {
    * Rejects with HttpClient's { status, message } on any error, a 404 included.
    */
   async getTransaction(transactionId: string): Promise<unknown> {
-    await this.ensureConfiguredForLookup();
+    const config = await this.requireConfig();
     const res = await this.http.get<{ data?: unknown }>('/v2/transactions', {
+      ...this.auth(config),
       params: { transactionId },
     });
     return res?.data;
@@ -197,17 +207,19 @@ export class OpenXSwitchLib {
     walletId: string;
     refId: string;
   }): Promise<unknown> {
-    await this.ensureConfiguredForLookup();
-    const params = {
-      walletId: payload.walletId,
-      refId: payload.refId,
-      txType: 'outgoing',
-      pageNo: '1',
-      pageLimit: '10',
-    };
+    const config = await this.requireConfig();
     const res = await this.http.get<{ data?: unknown }>(
       '/v2/transactions/list',
-      { params },
+      {
+        ...this.auth(config),
+        params: {
+          walletId: payload.walletId,
+          refId: payload.refId,
+          txType: 'outgoing',
+          pageNo: '1',
+          pageLimit: '10',
+        },
+      },
     );
     return res?.data;
   }
@@ -218,24 +230,19 @@ export class OpenXSwitchLib {
     token: string;
     blockchain: string;
   }): Promise<unknown> {
-    await this.ensureConfiguredForLookup();
-    const params = {
-      walletId: payload.walletId,
-      token: payload.token,
-      blockchain: payload.blockchain,
-    };
+    const config = await this.requireConfig();
     const res = await this.http.get<{ data?: unknown }>(
       '/v2/wallets/balances',
-      { params },
+      {
+        ...this.auth(config),
+        params: {
+          walletId: payload.walletId,
+          token: payload.token,
+          blockchain: payload.blockchain,
+        },
+      },
     );
     return res?.data;
-  }
-
-  private async ensureConfiguredForLookup(): Promise<void> {
-    await this.ensureConfig();
-    if (!this.API_KEY) {
-      throw new Error('OpenXSwitch is not configured');
-    }
   }
 
   /** Network fee for a withdrawal; OpenXSwitch deducts it from the amount sent. */
@@ -246,19 +253,20 @@ export class OpenXSwitchLib {
     tokenSymbol: string;
     blockchain: string;
   }): Promise<OpenXSwitchFeeEstimate> {
-    await this.ensureConfig();
-
-    const urlPath = '/v2/transactions/estimate-fee';
-    const params = {
-      walletId: payload.walletId,
-      token: payload.tokenSymbol,
-      blockchain: payload.blockchain,
-      amount: payload.amount,
-      toAddress: payload.address,
-    };
-
-    const res = await this.http.get(urlPath, { params });
-
+    const config = await this.resolveConfig();
+    const res = await this.http.get<{ data: OpenXSwitchFeeEstimate }>(
+      '/v2/transactions/estimate-fee',
+      {
+        ...this.auth(config),
+        params: {
+          walletId: payload.walletId,
+          token: payload.tokenSymbol,
+          blockchain: payload.blockchain,
+          amount: payload.amount,
+          toAddress: payload.address,
+        },
+      },
+    );
     return res.data;
   }
 
@@ -270,13 +278,48 @@ export class OpenXSwitchLib {
     baseCurrency?: string;
     data: Record<string, string>;
   }> {
-    await this.ensureConfig();
-
+    const config = await this.resolveConfig();
     const base = payload?.baseCurrency || 'USD';
-    const urlPath = `/v1/markets/prices?baseCurrency=${encodeURIComponent(base)}${payload?.coins ? `&coins=${encodeURIComponent(payload.coins)}` : ''}`;
-    const res: any = await this.http.get(urlPath);
-    const data =
-      res?.data || (typeof res === 'object' && !res?.success ? res : {});
+    const res = await this.http.get<unknown>('/v1/markets/prices', {
+      ...this.auth(config),
+      params: {
+        baseCurrency: base,
+        ...(payload?.coins ? { coins: payload.coins } : {}),
+      },
+    });
+    // Prices arrive either wrapped ({ data }) or as the bare map; anything else is no prices.
+    const body = asStringRecord(res);
+    const wrapped = isObject(res) ? asStringRecord(res.data) : null;
+    const data = wrapped ?? (body && !('success' in body) ? body : {});
     return { success: true, baseCurrency: base, data };
   }
+
+  private async requireConfig(): Promise<OpenXSwitchConfig> {
+    const config = await this.resolveConfig();
+    if (!config.API_KEY) {
+      throw new Error('OpenXSwitch is not configured');
+    }
+    return config;
+  }
+
+  private auth(config: OpenXSwitchConfig) {
+    return { headers: { Authorization: `Bearer ${config.API_KEY}` } };
+  }
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** A price map: every value a string or finite number (kept as text), else null. O(n) in the number of entries. */
+function asStringRecord(value: unknown): Record<string, string> | null {
+  if (!isObject(value)) return null;
+  const out: Record<string, string> = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (typeof item === 'string') out[key] = item;
+    else if (typeof item === 'number' && Number.isFinite(item)) {
+      out[key] = String(item);
+    } else return null;
+  }
+  return out;
 }

@@ -7,6 +7,7 @@ import {
   IsOptional,
   IsString,
   IsUUID,
+  Matches,
   Max,
   MaxLength,
   Min,
@@ -40,6 +41,19 @@ export class InitiateWithdrawDto {
   @IsString()
   @IsNotEmpty()
   pin: string;
+
+  @ApiPropertyOptional({
+    example: '0193b6a2-6f1e-7c3a-9d4e-2b8f5a1c7e90',
+    description:
+      'Optional. Generate one per attempt and resend it on retry: a repeat with the same key returns the first result ' +
+      'and moves no money again. Reusing a key for a different amount or recipient is refused (409).',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(/^[A-Za-z0-9_-]{8,128}$/, {
+    message: 'idempotencyKey must be 8-128 letters, digits, - or _',
+  })
+  idempotencyKey?: string;
 }
 
 export class FindRecipientDto {
@@ -74,6 +88,19 @@ export class SendMoneyDto {
   @IsString()
   @MaxLength(200)
   note?: string;
+
+  @ApiPropertyOptional({
+    example: '0193b6a2-6f1e-7c3a-9d4e-2b8f5a1c7e90',
+    description:
+      'Optional. Generate one per attempt and resend it on retry: a repeat with the same key returns the first result ' +
+      'and moves no money again. Reusing a key for a different amount or recipient is refused (409).',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(/^[A-Za-z0-9_-]{8,128}$/, {
+    message: 'idempotencyKey must be 8-128 letters, digits, - or _',
+  })
+  idempotencyKey?: string;
 }
 
 export class CreateNotificationDto {

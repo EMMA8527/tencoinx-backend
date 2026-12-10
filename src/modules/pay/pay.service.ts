@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   Logger,
@@ -55,7 +56,12 @@ import {
 } from '../../utils/decimal.util';
 import { findProfileFiatConfig } from '../../utils/fiat-config.util';
 import { redactForLog } from '../../utils/text.util';
-import { getFiatBalance, postFiatEntries } from './ledger/fiat-ledger';
+import {
+  getFiatBalance,
+  lockFiatWallets,
+  postFiatEntries,
+} from './ledger/fiat-ledger';
+import { assertWithinKycLimits, type LimitProfile } from './limits/kyc-limits';
 import { settleFiatWithdrawal } from './ledger/fiat-withdrawal';
 import { containsIgnoreCase, equalsIgnoreCase } from '../../utils/query.util';
 
@@ -68,6 +74,10 @@ type PayUserContext = {
   maxDeposit: number;
   minWithdraw: number;
   maxWithdraw: number;
+  /** Largest single send (B39): the country's maxSend, else its maxWithdraw, capped by the platform's fiatSendMax. */
+  maxSend: number;
+  /** What the KYC limits are looked up by (B38). */
+  limitProfile: LimitProfile;
   kycStatus: KycStatus;
   kycLevel: number;
   vipLevel: number;
@@ -97,6 +107,64 @@ function parsePayAmount(value: string): Prisma.Decimal {
     throw new BadRequestException('Amount can have at most 2 decimal places');
   }
   return amount;
+}
+
+/**
+ * Thrown inside the debit transaction when, under the wallet lock, the row for this idempotency key turns out to exist:
+ * a twin request committed first. The caller replays it. Checked before the limits, so the twin is never counted twice.
+ */
+class IdempotencyTwinCommitted extends Error {}
+
+async function assertNoTwin(
+  tx: Prisma.TransactionClient,
+  userId: string,
+  idempotencyKey: string | undefined,
+): Promise<void> {
+  if (!idempotencyKey) return;
+  const twin = await tx.fiatTransaction.findUnique({
+    where: { userId_idempotencyKey: { userId, idempotencyKey } },
+    select: { id: true },
+  });
+  if (twin) throw new IdempotencyTwinCommitted();
+}
+
+const WITHDRAWAL_INITIATED = {
+  message: 'Withdrawal initiated successfully',
+  data: {},
+} as const;
+
+const SEND_RECIPIENT_FIELDS = {
+  id: true,
+  username: true,
+  firstName: true,
+  lastName: true,
+  otherName: true,
+} as const satisfies Prisma.UserSelect;
+
+type SendRecipient = Prisma.UserGetPayload<{
+  select: typeof SEND_RECIPIENT_FIELDS;
+}>;
+
+/** The send answer; a replay (B39) gives the same shape. */
+function sendResponse(
+  reference: string,
+  amount: Prisma.Decimal,
+  recipient: SendRecipient,
+) {
+  return {
+    message: 'Transfer completed successfully',
+    data: {
+      reference,
+      amount: fiatString(amount),
+      recipient: {
+        id: recipient.id,
+        username: recipient.username,
+        firstName: recipient.firstName,
+        lastName: recipient.lastName,
+        otherName: recipient.otherName,
+      },
+    },
+  };
 }
 
 /** Outgoing money in the history summary. Failed and cancelled transactions moved nothing, so they are left out. */
@@ -209,6 +277,11 @@ export class PayService {
     const ctx = await this.getUserContext(user);
     this.assertPayEnabled(ctx);
 
+    if (dto.idempotencyKey) {
+      const replay = await this.replayWithdrawal(userId, dto);
+      if (replay) return replay;
+    }
+
     const payoutAccount = await this.prisma.payoutAccount.findFirst({
       where: {
         id: dto.payoutAccountId,
@@ -252,6 +325,45 @@ export class PayService {
       fiatPercentage(amount, req.platformSettings.fiatWithdrawFeePercent),
       payoutAccount,
       withdrawMethod,
+      dto,
+    );
+  }
+
+  /**
+   * B32: the withdrawal this key already made, answered as the first request was. Null when the key is new. The same
+   * key for another amount or payout account is a client bug, refused rather than guessed at.
+   */
+  private async replayWithdrawal(userId: string, dto: InitiateWithdrawDto) {
+    const prior = await this.findByIdempotencyKey(userId, dto.idempotencyKey);
+    if (!prior) return null;
+    const amount = parsePayAmount(dto.amount);
+    if (
+      prior.type !== PayTxType.WITHDRAW ||
+      !amount?.equals(prior.amount) ||
+      prior.payoutAccountId !== dto.payoutAccountId
+    ) {
+      throw new ConflictException(
+        'This request key was already used for a different transaction',
+      );
+    }
+    return WITHDRAWAL_INITIATED;
+  }
+
+  private findByIdempotencyKey(userId: string, idempotencyKey?: string) {
+    return idempotencyKey
+      ? this.prisma.fiatTransaction.findUnique({
+          where: { userId_idempotencyKey: { userId, idempotencyKey } },
+        })
+      : Promise.resolve(null);
+  }
+
+  /** This request lost the race to another with the same key: seen under the lock, or by the unique index. */
+  private isIdempotencyRace(error: unknown, idempotencyKey?: string): boolean {
+    return (
+      !!idempotencyKey &&
+      (error instanceof IdempotencyTwinCommitted ||
+        (error instanceof Prisma.PrismaClientKnownRequestError &&
+          error.code === 'P2002'))
     );
   }
 
@@ -335,6 +447,19 @@ export class PayService {
       throw new BadRequestException('Amount must be greater than zero');
     }
 
+    // B39: a repeat of a send already made returns it, before any limit that may have changed since.
+    if (dto.idempotencyKey) {
+      const replay = await this.replaySend(userId, dto, amount);
+      if (replay) return replay;
+    }
+
+    const maxSend = Math.min(ctx.maxSend, req.platformSettings.fiatSendMax);
+    if (amount.greaterThan(maxSend)) {
+      throw new BadRequestException(
+        `You can send at most ${ctx.symbol}${maxSend.toLocaleString()} at a time`,
+      );
+    }
+
     //TODO - remove platform fee if required - pls ignore this for now
     const platformFee = fiatPercentage(amount, SEND_PLATFORM_FEE_PERCENT);
     const totalDebit = amount.plus(platformFee);
@@ -343,11 +468,7 @@ export class PayService {
     const recipient = await this.prisma.user.findUnique({
       where: { id: dto.receiverId },
       select: {
-        id: true,
-        username: true,
-        firstName: true,
-        lastName: true,
-        otherName: true,
+        ...SEND_RECIPIENT_FIELDS,
         accountStatus: true,
         profile: { select: { currencyCode: true } },
       },
@@ -369,11 +490,26 @@ export class PayService {
     const transactionGroupId = generateReference('SND-G');
     const formattedAmount = fiatString(amount);
 
-    const { sendTransactionId, receiveTransactionId } =
-      await this.prisma.$transaction(async (tx) => {
+    let committed: { sendTransactionId: string; receiveTransactionId: string };
+    try {
+      committed = await this.prisma.$transaction(async (tx) => {
+        // Both wallets, in postFiatEntries' order, before the limit check: the sum it reads cannot change until commit.
+        await lockFiatWallets(tx, [
+          { userId, currency },
+          { userId: recipient.id, currency },
+        ]);
+        await assertNoTwin(tx, userId, dto.idempotencyKey);
+        await assertWithinKycLimits(tx, {
+          userId,
+          profile: ctx.limitProfile,
+          currency,
+          amount,
+        });
+
         const sendTransaction = await tx.fiatTransaction.create({
           data: {
             reference,
+            idempotencyKey: dto.idempotencyKey ?? null,
             userId,
             type: PayTxType.SEND,
             status: PayTxStatus.COMPLETED,
@@ -470,6 +606,14 @@ export class PayService {
           receiveTransactionId: recipientTransaction.id,
         };
       });
+    } catch (error) {
+      if (this.isIdempotencyRace(error, dto.idempotencyKey)) {
+        const replay = await this.replaySend(userId, dto, amount);
+        if (replay) return replay;
+      }
+      throw error;
+    }
+    const { sendTransactionId, receiveTransactionId } = committed;
 
     // After the commit: a rolled-back send announces nothing.
     await Promise.all([
@@ -492,20 +636,32 @@ export class PayService {
       ),
     ]);
 
-    return {
-      message: 'Transfer completed successfully',
-      data: {
-        reference,
-        amount: formattedAmount,
-        recipient: {
-          id: recipient.id,
-          username: recipient.username,
-          firstName: recipient.firstName,
-          lastName: recipient.lastName,
-          otherName: recipient.otherName,
-        },
-      },
-    };
+    return sendResponse(reference, amount, recipient);
+  }
+
+  /** B39: the send this key already made, in the first answer's shape; null when the key is new. */
+  private async replaySend(
+    userId: string,
+    dto: SendMoneyDto,
+    amount: Prisma.Decimal,
+  ) {
+    const prior = await this.findByIdempotencyKey(userId, dto.idempotencyKey);
+    if (!prior) return null;
+    if (
+      prior.type !== PayTxType.SEND ||
+      !prior.amount.equals(amount) ||
+      prior.counterpartyId !== dto.receiverId
+    ) {
+      throw new ConflictException(
+        'This request key was already used for a different transaction',
+      );
+    }
+    const recipient = await this.prisma.user.findUnique({
+      where: { id: dto.receiverId },
+      select: SEND_RECIPIENT_FIELDS,
+    });
+    if (!recipient) throw new NotFoundException('Recipient not found');
+    return sendResponse(prior.reference, prior.amount, recipient);
   }
 
   async getBeneficiaries(userId: string) {
@@ -681,6 +837,7 @@ export class PayService {
     fee: Prisma.Decimal,
     payoutAccount: PayoutAccountRecord,
     withdrawMethod: WithdrawMethodKey,
+    dto: InitiateWithdrawDto,
   ) {
     if (withdrawMethod === 'bank_transfer' && !payoutAccount.bankCode?.trim()) {
       throw new BadRequestException(
@@ -690,15 +847,26 @@ export class PayService {
 
     // Before the debit: with no keys configured this refuses (503) and nothing is held.
     const providerAccount = await this.flutterWave.accountFingerprint();
-    const withdrawal = await this.recordWithdrawal(
-      userId,
-      ctx,
-      amount,
-      fee,
-      payoutAccount,
-      withdrawMethod,
-      providerAccount,
-    );
+    let withdrawal: FiatTransaction;
+    try {
+      withdrawal = await this.recordWithdrawal(
+        userId,
+        ctx,
+        amount,
+        fee,
+        payoutAccount,
+        withdrawMethod,
+        providerAccount,
+        dto.idempotencyKey,
+      );
+    } catch (error) {
+      // Another request with this key recorded it first; only that one pays out.
+      if (this.isIdempotencyRace(error, dto.idempotencyKey)) {
+        const replay = await this.replayWithdrawal(userId, dto);
+        if (replay) return replay;
+      }
+      throw error;
+    }
     const { reference } = withdrawal;
 
     try {
@@ -730,6 +898,13 @@ export class PayService {
           result: 'failed',
           message: error.message,
         });
+        // Nothing was sent: free the key, so a retry with it is a new attempt rather than a replay of this refusal.
+        if (dto.idempotencyKey) {
+          await this.prisma.fiatTransaction.updateMany({
+            where: { id: withdrawal.id, status: TransactionStatus.FAILED },
+            data: { idempotencyKey: null },
+          });
+        }
         throw error;
       }
       this.logger.error(
@@ -749,10 +924,7 @@ export class PayService {
         }),
     );
 
-    return {
-      message: 'Withdrawal initiated successfully',
-      data: {},
-    };
+    return WITHDRAWAL_INITIATED;
   }
 
   private recordWithdrawal(
@@ -763,6 +935,7 @@ export class PayService {
     payoutAccount: PayoutAccountRecord,
     withdrawMethod: WithdrawMethodKey,
     providerAccount: string,
+    idempotencyKey: string | undefined,
   ): Promise<FiatTransaction> {
     const reference = generateReference('WDR');
     const transactionGroupId = generateReference('TCX');
@@ -771,9 +944,20 @@ export class PayService {
     const description = `${WITHDRAW_METHODS[withdrawMethod].label} withdrawal`;
 
     return this.prisma.$transaction(async (tx) => {
+      // The lock postFiatEntries takes below, taken first so the limit sum cannot change before the debit commits.
+      await lockFiatWallets(tx, [{ userId, currency: ctx.currencyCode }]);
+      await assertNoTwin(tx, userId, idempotencyKey);
+      await assertWithinKycLimits(tx, {
+        userId,
+        profile: ctx.limitProfile,
+        currency: ctx.currencyCode,
+        amount,
+      });
+
       const withdrawal = await tx.fiatTransaction.create({
         data: {
           reference,
+          idempotencyKey: idempotencyKey ?? null,
           userId,
           type: PayTxType.WITHDRAW,
           status: PayTxStatus.PROCESSING,
@@ -830,8 +1014,8 @@ export class PayService {
     payoutAccount: PayoutAccountRecord,
     withdrawMethod: WithdrawMethodKey,
   ): Promise<FlutterWaveTransferResult> {
-    const { reference, currency } = withdrawal;
-    const amount = withdrawal.amount.toNumber();
+    // The Decimal itself (B46): FlutterWaveService turns it into the request number exactly, or refuses unsent.
+    const { reference, currency, amount } = withdrawal;
     const narration = `TenCoinX ${WITHDRAW_METHODS[withdrawMethod].label} withdrawal`;
 
     if (withdrawMethod === 'bank_transfer') {
@@ -1074,6 +1258,12 @@ export class PayService {
       maxDeposit: fiatConfig?.maxDeposit ?? 5_000_000,
       minWithdraw: fiatConfig?.minWithdraw ?? 1000,
       maxWithdraw: fiatConfig?.maxWithdraw ?? 2_000_000,
+      maxSend: fiatConfig?.maxSend ?? fiatConfig?.maxWithdraw ?? 2_000_000,
+      limitProfile: {
+        kycTierId: profile.kycTierId,
+        fiatCurrencyConfigId: profile.fiatCurrencyConfigId,
+        countryCode: profile.countryCode,
+      },
       kycStatus: profile.kycStatus,
       kycLevel: profile.kycLevel,
       vipLevel: profile.vipLevel,
