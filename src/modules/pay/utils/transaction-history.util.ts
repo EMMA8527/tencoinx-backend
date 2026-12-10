@@ -44,7 +44,8 @@ export function formatRelativeTime(date: Date): string {
   return date.toLocaleDateString('en-NG', {
     day: 'numeric',
     month: 'short',
-    year: date.getFullYear() !== new Date().getFullYear() ? 'numeric' : undefined,
+    year:
+      date.getFullYear() !== new Date().getFullYear() ? 'numeric' : undefined,
   });
 }
 
@@ -112,7 +113,9 @@ function resolveIcon(tx: FiatTransaction): HistoryIcon {
   }
 }
 
-function resolveDirection(tx: FiatTransaction): 'credit' | 'debit' {
+function resolveDirection(
+  tx: Pick<FiatTransaction, 'type'>,
+): 'credit' | 'debit' {
   return tx.type === PayTxType.DEPOSIT || tx.type === PayTxType.RECEIVE
     ? 'credit'
     : 'debit';
@@ -143,12 +146,22 @@ function formatSignedAmount(
   const value = parseFloat(amount);
   const formatted = Number.isFinite(value)
     ? value.toLocaleString('en-NG', {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
-    })
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      })
     : amount;
   const prefix = direction === 'credit' ? '+' : '-';
   return `${prefix}${symbol}${formatted}`;
+}
+
+/**
+ * What the row did to the customer's wallet: credits add `amount` (a deposit's fee was taken before it arrived), debits
+ * take `totalAmount` (amount plus our fee). Equal to totalAmount for every row but a deposit with a fee (L4).
+ */
+export function walletEffect(
+  tx: Pick<FiatTransaction, 'type' | 'amount' | 'totalAmount'>,
+) {
+  return resolveDirection(tx) === 'credit' ? tx.amount : tx.totalAmount;
 }
 
 export function formatTransactionHistoryItem(
@@ -172,7 +185,11 @@ export function formatTransactionHistoryItem(
     amountLocal: fiatString(tx.amount),
     totalAmount,
     fee: fiatString(tx.fee),
-    formattedAmount: formatSignedAmount(totalAmount, symbol, direction),
+    formattedAmount: formatSignedAmount(
+      fiatString(walletEffect(tx)),
+      symbol,
+      direction,
+    ),
     direction,
     currency: tx.currency,
     symbol,

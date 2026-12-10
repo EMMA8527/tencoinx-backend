@@ -121,9 +121,13 @@ export class OpenXSwitchLib {
     return res.data;
   }
 
+  /**
+   * Tokens and chains OpenXSwitch supports (GET /v2/chains/tokens-with-chains). The body's `data` is passed through to the
+   * app unread, so it stays `unknown` here: nothing on our side may act on it without parsing it first.
+   */
   async getSupportTokensWithBlockchain(payload: {
     chain?: string;
-  }): Promise<{ data: any }> {
+  }): Promise<{ data: unknown }> {
     const config = await this.resolveConfig();
     const res = await this.http.get<{ data: { data: unknown } }>(
       '/v2/chains/tokens-with-chains',

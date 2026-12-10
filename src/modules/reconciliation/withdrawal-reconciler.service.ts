@@ -656,7 +656,7 @@ export class WithdrawalReconcilerService {
     const event = await walletEventFromApi(this.openXSwitch, tx, {
       walletId: row.cryptoWallet.walletId,
       blockchain: tx.blockchain ?? row.blockchain,
-      reference: row.reference,
+      ownReference: row.reference,
     });
     if (!event) {
       return {

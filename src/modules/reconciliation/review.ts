@@ -20,27 +20,51 @@ type ReviewDb = Pick<
   'fiatTransaction' | 'cryptoTransaction'
 >;
 
-/** Sets the flag once. True when this call set it; false when it was already set (or the row is gone). */
+/**
+ * Reasons that replace whatever the row was flagged with (L2). `paid-after-refund` means the customer already holds the
+ * money twice: an earlier, milder reason (say `no-record-refund-disabled`) must not hide it from the person reviewing.
+ */
+const OVERRIDING_REASONS: ReadonlySet<ReviewReason> = new Set([
+  'paid-after-refund',
+]);
+
+/** Which rows a flag with this reason may write: unflagged rows, plus, for an overriding reason, rows flagged otherwise. */
+function flaggableWhere(reviewReason: ReviewReason) {
+  return OVERRIDING_REASONS.has(reviewReason)
+    ? {
+        OR: [
+          { needsReview: false },
+          { reviewReason: null },
+          { reviewReason: { not: reviewReason } },
+        ],
+      }
+    : { needsReview: false };
+}
+
+/**
+ * Sets the flag once. True when this call set it (or replaced a lesser reason with an overriding one); false when it was
+ * already set (with this reason, for an overriding one) or the row is gone.
+ */
 export async function flagFiatForReview(
   db: ReviewDb,
   id: string,
   reviewReason: ReviewReason,
 ): Promise<boolean> {
   const { count } = await db.fiatTransaction.updateMany({
-    where: { id, needsReview: false },
+    where: { id, ...flaggableWhere(reviewReason) },
     data: { needsReview: true, reviewReason },
   });
   return count === 1;
 }
 
-/** Sets the flag once. True when this call set it; false when it was already set (or the row is gone). */
+/** As flagFiatForReview, for crypto rows. */
 export async function flagCryptoForReview(
   db: ReviewDb,
   id: string,
   reviewReason: ReviewReason,
 ): Promise<boolean> {
   const { count } = await db.cryptoTransaction.updateMany({
-    where: { id, needsReview: false },
+    where: { id, ...flaggableWhere(reviewReason) },
     data: { needsReview: true, reviewReason },
   });
   return count === 1;

@@ -28,7 +28,8 @@ import {
 import { flagCryptoForReview } from '../../reconciliation/review';
 import {
   CRYPTO_TX_STATUS,
-  CryptoTxStatus,
+  type CryptoTxStatus,
+  isCryptoTxStatus,
   lockCryptoWallet,
 } from './crypto-wallet-lock';
 import {
@@ -43,11 +44,17 @@ export type WebhookDeps = {
   notifications: NotificationService;
 };
 
+/** Asks for a deposit's balance to be fetched again later (crypto-balance-refresh.ts). Never throws. */
+export type DepositBalanceRefresher = {
+  request(cryptoTransactionId: string): Promise<void>;
+};
+
 export type OpenXSwitchWebhookDeps = WebhookDeps & {
   openXSwitch: Pick<
     OpenXSwitchLib,
     'getTransaction' | 'getWalletTokenBalances'
   >;
+  balanceRefresh: DepositBalanceRefresher;
 };
 
 type Json = Record<string, unknown>;
@@ -81,6 +88,9 @@ export type WalletEvent = {
   params: Json;
 };
 
+/** The token fields a balance line is stored with (CryptoWalletAsset). */
+export type WalletToken = Omit<WalletEvent['token'], 'balance'>;
+
 /** An event only counts when it moves the transaction forward, so replays and late events change nothing. */
 const STATUS_RANK: Record<CryptoTxStatus, number> = {
   pending: 0,
@@ -101,8 +111,12 @@ function retryLater(reason: string): never {
  * fetched from OpenXSwitch's API (GET /v2/transactions, then /v2/wallets/balances for a success), as AGENTS.md §4 requires.
  *
  * Answers: 200 once the event is recorded, already recorded, not ours, or flagged for a person; 502 whenever the re-fetch
- * is unclear (timeout, 5xx, 404, an unreadable or different transaction, no balance yet), so OpenXSwitch retries; 400
- * only for a body without an id, or an event that names another customer's withdrawal.
+ * is unclear (timeout, 5xx, 404, an unreadable or different transaction, a balance lookup that failed, or a successful
+ * withdrawal with no balance line yet), so OpenXSwitch retries; 400 only for a body without an id, or an event that
+ * names another customer's withdrawal.
+ *
+ * A successful deposit with no balance line yet (M4) is recorded and answered 200: retrying could lose it after 12 hours.
+ * Its balance is left as it was and refreshed by a queued job, or by the token's next event.
  */
 export async function handleOpenXSwitchWebhook(
   deps: OpenXSwitchWebhookDeps,
@@ -160,7 +174,7 @@ export async function handleOpenXSwitchWebhook(
   const event = await walletEventFromApi(openXSwitch, tx, {
     walletId: tx.walletId,
     blockchain: tx.blockchain,
-    reference: tx.id,
+    ownReference: tx.id,
   }).catch((error: unknown) => {
     logger.warn(
       `[OpenXSwitch Webhook] balance re-fetch for ${tx.id} failed: ${redactForLog(error)}`,
@@ -170,9 +184,36 @@ export async function handleOpenXSwitchWebhook(
   if (!event) retryLater('no balance for the token yet');
 
   const recorded = await applyWalletEvent(deps, wallet, event);
-  if (!recorded) return { message: 'Webhook already processed' };
 
+  if (
+    event.type === TransactionType.DEPOSIT &&
+    event.status === CRYPTO_TX_STATUS.SUCCESS &&
+    event.token.balance === null
+  ) {
+    // On every delivery, not only the first: the job id dedupes, and a replay re-asks if an earlier enqueue was lost.
+    const deposit =
+      recorded ??
+      (await prisma.cryptoTransaction.findUnique({
+        where: { providerTransactionId: event.providerId },
+        select: { id: true },
+      }));
+    if (deposit) {
+      logger.warn(
+        `[OpenXSwitch Webhook] deposit ${event.providerId} recorded without a balance line for ${event.token.symbol} on ${event.token.blockchain}: balance refresh queued`,
+      );
+      await deps.balanceRefresh.request(deposit.id);
+    }
+  }
+
+  if (!recorded) return { message: 'Webhook already processed' };
   return { message: 'Webhook processed successfully' };
+}
+
+/** OpenXSwitch's idempotencyKey when it is one of our row ids (a uuid); anything else can name no row of ours. */
+function ourRowId(idempotencyKey: string | null): string | null {
+  return idempotencyKey !== null && isUUID(idempotencyKey)
+    ? idempotencyKey
+    : null;
 }
 
 /**
@@ -189,8 +230,8 @@ async function flagUnknownStatus(
   const ids: Prisma.CryptoTransactionWhereInput[] = [
     { providerTransactionId: tx.id },
   ];
-  if (tx.outgoing && isUUID(tx.idempotencyKey))
-    ids.push({ id: tx.idempotencyKey! });
+  const rowId = tx.outgoing ? ourRowId(tx.idempotencyKey) : null;
+  if (rowId) ids.push({ id: rowId });
   const ours = await prisma.cryptoTransaction.findFirst({
     where: {
       OR: ids,
@@ -243,8 +284,12 @@ export async function applyWalletEvent(
       ? await updateTransaction(tx, existing, event)
       : await createTransaction(tx, wallet, event);
 
-    if (event.status !== CRYPTO_TX_STATUS.PENDING) {
-      await saveBalance(tx, wallet, event);
+    if (event.status !== CRYPTO_TX_STATUS.PENDING && token.balance) {
+      await saveTokenBalance(tx, wallet, {
+        token,
+        balance: token.balance,
+        occurredAt: event.occurredAt,
+      });
     }
 
     if (
@@ -324,9 +369,11 @@ async function findTransaction(
   const ids: Prisma.CryptoTransactionWhereInput[] = [
     { providerTransactionId: event.providerId },
   ];
-  if (event.type === TransactionType.WITHDRAW && isUUID(event.idempotencyKey)) {
-    ids.push({ id: event.idempotencyKey! });
-  }
+  const rowId =
+    event.type === TransactionType.WITHDRAW
+      ? ourRowId(event.idempotencyKey)
+      : null;
+  if (rowId) ids.push({ id: rowId });
 
   const existing = await tx.cryptoTransaction.findFirst({ where: { OR: ids } });
   if (
@@ -342,10 +389,14 @@ async function findTransaction(
   return existing;
 }
 
+/**
+ * Only CRYPTO_TX_STATUS values are ever written. A null status (rows from before the column was filled) or any other
+ * value ranks as pending, so a real event can still move the row forward, as it always could.
+ */
 function statusRank(transaction: CryptoTransaction): number {
-  return STATUS_RANK[
-    (transaction.status ?? CRYPTO_TX_STATUS.PENDING) as CryptoTxStatus
-  ];
+  return isCryptoTxStatus(transaction.status)
+    ? STATUS_RANK[transaction.status]
+    : STATUS_RANK[CRYPTO_TX_STATUS.PENDING];
 }
 
 /** Fields an event can change. The amount is not one: a withdrawal keeps what the customer asked for, fee included. */
@@ -408,15 +459,19 @@ function createTransaction(
   });
 }
 
-/** Overwrites the balance with OpenXSwitch's own figure, as its docs require, unless a newer event already did. */
-async function saveBalance(
+/**
+ * Overwrites the balance with OpenXSwitch's own figure, as its docs require, unless a newer one is already stored.
+ * Call under lockCryptoWallet. Returns false when the stored balance was newer and kept.
+ */
+export async function saveTokenBalance(
   tx: Prisma.TransactionClient,
   wallet: CryptoWallet,
-  { token, occurredAt }: WalletEvent,
-): Promise<void> {
-  const { balance } = token;
-  if (!balance) return;
-
+  {
+    token,
+    balance,
+    occurredAt,
+  }: { token: WalletToken; balance: Prisma.Decimal; occurredAt: Date },
+): Promise<boolean> {
   const asset = await tx.cryptoWalletAsset.findFirst({
     where: {
       cryptoWalletId: wallet.id,
@@ -441,15 +496,16 @@ async function saveBalance(
         balanceAsOf: occurredAt,
       },
     });
-    return;
+    return true;
   }
 
-  if (asset.balanceAsOf && asset.balanceAsOf > occurredAt) return;
+  if (asset.balanceAsOf && asset.balanceAsOf > occurredAt) return false;
 
   await tx.cryptoWalletAsset.update({
     where: { id: asset.id },
     data: { balance, balanceAsOf: occurredAt },
   });
+  return true;
 }
 
 function optionalText(value: unknown): string | null {

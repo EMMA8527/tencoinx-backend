@@ -1225,3 +1225,6 @@ ALTER TABLE "quidax_ramp_quotes" ADD CONSTRAINT "quidax_ramp_quotes_user_id_fkey
 
 -- Written by hand: Prisma cannot express check constraints. A wallet can never go below zero.
 ALTER TABLE "fiat_balance_histories" ADD CONSTRAINT "fiat_balance_histories_after_balance_check" CHECK ("after_balance" >= 0);
+
+-- Written by hand (L4): every fiat row satisfies amount + fee = total_amount (schema.prisma, FiatTransaction).
+ALTER TABLE "fiat_transactions" ADD CONSTRAINT "fiat_transactions_amounts_add_up_check" CHECK ("amount" + "fee" = "total_amount");

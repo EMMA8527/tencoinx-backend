@@ -763,7 +763,7 @@ export class PayService {
       this.prisma.fiatTransaction.groupBy({
         by: ['type', 'status'],
         where: periodWhere,
-        _sum: { totalAmount: true },
+        _sum: { amount: true, totalAmount: true },
         _count: { _all: true },
       }),
     ]);
@@ -774,11 +774,11 @@ export class PayService {
     for (const group of periodTotals) {
       txCount += group._count._all;
       if (!SETTLED_OR_OPEN.has(group.status)) continue;
-      const sum = group._sum.totalAmount ?? new Prisma.Decimal(0);
+      // What moved the wallet (walletEffect): debits by totalAmount, credits by amount (L4).
       if (OUTGOING_TYPES.has(group.type)) {
-        totalSent = totalSent.plus(sum);
+        totalSent = totalSent.plus(group._sum.totalAmount ?? 0);
       } else {
-        totalReceived = totalReceived.plus(sum);
+        totalReceived = totalReceived.plus(group._sum.amount ?? 0);
       }
     }
 

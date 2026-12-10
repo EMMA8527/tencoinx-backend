@@ -212,7 +212,15 @@ export class CryptoService {
     });
 
     // Group by symbol to extract distinct tokens and their blockchains
-    const tokensMap = new Map<string, any>();
+    const tokensMap = new Map<
+      string,
+      {
+        symbol: string;
+        name: string;
+        decimals: number;
+        blockchains: { name: string; balance: string }[];
+      }
+    >();
     for (const asset of assets) {
       if (!tokensMap.has(asset.tokenSymbol)) {
         tokensMap.set(asset.tokenSymbol, {
@@ -223,11 +231,11 @@ export class CryptoService {
         });
       }
       const token = tokensMap.get(asset.tokenSymbol);
-      const isBlockchainAlreadyAdded = token?.blockchains?.find(
-        (x: any) => x?.name === asset?.chain,
+      const isBlockchainAlreadyAdded = token?.blockchains.some(
+        (x) => x.name === asset.chain,
       );
       if (!isBlockchainAlreadyAdded) {
-        token?.blockchains?.push({
+        token?.blockchains.push({
           name: asset.chain,
           balance: decimalString(asset.balance),
         });
@@ -537,13 +545,9 @@ export class CryptoService {
         tokenSymbol,
         blockchain: payload.chain,
       });
-    } catch (error: any) {
-      const msg =
-        error?.message?.message ||
-        error?.message ||
-        'Unable to estimate the network fee';
+    } catch (error: unknown) {
       throw new BadRequestException(
-        typeof msg === 'string' ? msg : 'Unable to estimate the network fee',
+        feeEstimateErrorMessage(error) ?? 'Unable to estimate the network fee',
       );
     }
 
@@ -630,8 +634,7 @@ export class CryptoService {
             userId: user.id,
             chain: equalsIgnoreCase(network),
           },
-        })) ??
-        (await this.createWallet(user, { chain: network } as GetWalletsDto));
+        })) ?? (await this.createWallet(user, { chain: network }));
       walletAddress = wallet.address;
     }
 
@@ -760,7 +763,11 @@ export class CryptoService {
     const token = asset.symbol;
     const network = chain.blockchain;
 
-    const currency = (userProfile.defaultCurrency || 'NGN').toUpperCase();
+    // L5: the one currency of this buy, for the order, both limit checks and the stored row. The wallet currency: the
+    // tier limits are denominated in it, and sends and withdrawals count in it, so a buy priced in anything else could
+    // not be added to them. (defaultCurrency is set to the same value at sign-up and never changed, but it is a display
+    // preference, not the wallet.)
+    const currency = userProfile.currencyCode.toUpperCase();
 
     const { cryptoBuyMin, cryptoBuyMax } = req.platformSettings;
 
@@ -777,8 +784,7 @@ export class CryptoService {
           userId,
           chain: equalsIgnoreCase(network),
         },
-      })) ??
-      (await this.createWallet(user, { chain: network } as GetWalletsDto));
+      })) ?? (await this.createWallet(user, { chain: network }));
     const walletAddress = payload.walletAddress || wallet.address;
 
     const idempotencyReference = this.getMerchantReference(
@@ -869,7 +875,15 @@ export class CryptoService {
     if (!fiatAmount?.greaterThan(0)) {
       throw new BadGatewayException('Quidax returned no amount for this order');
     }
-    const fiatCurrency = transaction.from_currency.toUpperCase();
+    if (transaction.from_currency.toUpperCase() !== currency) {
+      // Never counted or stored in a currency we did not ask for. The unpaid Quidax order lapses on its own.
+      this.logger.error(
+        `Buy ${transaction.merchant_reference} priced by Quidax in ${transaction.from_currency}, not ${currency}: refused, order not kept`,
+      );
+      throw new BadGatewayException(
+        'Unable to place this order right now. Please try again later.',
+      );
+    }
 
     const newTradeData: Prisma.CryptoTradeTransactionCreateInput = {
       reference: transaction.reference,
@@ -880,7 +894,7 @@ export class CryptoService {
       type: TransactionType.BUY_CRYPTO,
       status: 'PENDING',
       fiatAmount,
-      fiatCurrency,
+      fiatCurrency: currency,
       fee: parseDecimal(confirmation.data.processor_fee) ?? 0,
       totalFeeUSD: '0',
       networkFee: '0',
@@ -907,19 +921,28 @@ export class CryptoService {
     const { trade, created } = await this.createTrade(
       newTradeData,
       async (tx) => {
-        await lockFiatWallets(tx, [{ userId, currency: fiatCurrency }]);
+        await lockFiatWallets(tx, [{ userId, currency }]);
         // A twin request with this key committed first: let the insert collide and replay it, not count it twice.
         const twin = await tx.cryptoTradeTransaction.findUnique({
           where: { transactionGroupReference: idempotencyReference },
           select: { id: true },
         });
         if (twin) return;
-        await assertWithinKycLimits(tx, {
-          userId,
-          profile: userProfile,
-          currency: fiatCurrency,
-          amount: fiatAmount,
-        });
+        try {
+          await assertWithinKycLimits(tx, {
+            userId,
+            profile: userProfile,
+            currency,
+            amount: fiatAmount,
+          });
+        } catch (error) {
+          // L1: the Quidax order exists but is not kept. It is harmless while unpaid, but a person may need to match a
+          // transfer the customer makes to it anyway.
+          this.logger.error(
+            `Buy ${transaction.merchant_reference} refused by the limit recheck after the Quidax order was placed: ${redactForLog(error)}`,
+          );
+          throw error;
+        }
       },
     );
     if (!created) {
@@ -1649,8 +1672,8 @@ export class CryptoService {
 
     if (query.status && query.status !== 'all') {
       const s = query.status.toUpperCase();
-      if (Object.values(TransactionStatus).includes(s as any)) {
-        where.status = s as TransactionStatus;
+      if (isTransactionStatus(s)) {
+        where.status = s;
       }
     }
 
@@ -1770,4 +1793,33 @@ export class CryptoService {
       },
     };
   }
+}
+
+const TRANSACTION_STATUSES: ReadonlySet<string> = new Set(
+  Object.values(TransactionStatus),
+);
+
+function isTransactionStatus(value: string): value is TransactionStatus {
+  return TRANSACTION_STATUSES.has(value);
+}
+
+/**
+ * The provider error reaches us either as `{ message: string }` or wrapped as
+ * `{ message: { message: string } }`; anything else gets the generic text.
+ */
+function feeEstimateErrorMessage(error: unknown): string | null {
+  if (typeof error !== 'object' || error === null || !('message' in error)) {
+    return null;
+  }
+  const { message } = error;
+  if (typeof message === 'string') return message || null;
+  if (
+    typeof message === 'object' &&
+    message !== null &&
+    'message' in message &&
+    typeof message.message === 'string'
+  ) {
+    return message.message || null;
+  }
+  return null;
 }

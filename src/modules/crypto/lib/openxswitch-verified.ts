@@ -18,14 +18,25 @@ export function isKnownApiTransaction(
 
 /**
  * The event the webhook would have delivered, built only from OpenXSwitch's API. The one builder for the webhook (B36) and
- * the reconciler, so they cannot disagree. A success needs OpenXSwitch's current balance (the transaction API carries
- * none), fetched here: null when the balance list has no line for the token, and the caller tries again later. Pending
- * and failed change no balance. Throws on a request error.
+ * the reconciler, so they cannot disagree. Throws on a request error.
+ *
+ * A success carries OpenXSwitch's current balance (the transaction API has none), fetched here. When the balance list has
+ * no line for the token yet (M4):
+ * - a deposit is still final and must be recorded, or 12 hours of retries would lose it: the event comes back with
+ *   `balance: null`, which leaves the stored balance as it is, and the caller refreshes the balance on its own
+ *   (crypto-balance-refresh.ts). An under-stated balance until then is safe; nothing can be spent from it.
+ * - a withdrawal is not: settling it releases its hold, so the stored balance must drop in the same transaction, or the
+ *   customer could spend the amount twice. Null: the row stays pending and held, and the caller tries again later.
+ * Pending and failed change no balance.
+ *
+ * `ownReference` is the reference a new withdrawal row would get. A deposit's is always OpenXSwitch's transaction id
+ * (M6): `refId` on an incoming transaction is the wallet's refId (the customer's walletRefId), shared by every deposit
+ * to that wallet, so it can never identify one.
  */
 export async function walletEventFromApi(
   openXSwitch: Pick<OpenXSwitchLib, 'getWalletTokenBalances'>,
   tx: KnownApiTransaction,
-  where: { walletId: string; blockchain: string; reference: string },
+  where: { walletId: string; blockchain: string; ownReference: string },
 ): Promise<WalletEvent | null> {
   let balance: Prisma.Decimal | null = null;
   let occurredAt = new Date();
@@ -43,15 +54,18 @@ export async function walletEventFromApi(
         item.symbol.toUpperCase() === tx.tokenSymbol.toUpperCase() &&
         item.blockchain.toUpperCase() === where.blockchain.toUpperCase(),
     );
-    if (!line) return null;
-    balance = line.balance;
-    // The balance belongs to this moment; saveBalance keeps a newer one already stored.
-    occurredAt = line.updatedAt;
+    if (line) {
+      balance = line.balance;
+      // The balance belongs to this moment; saveBalance keeps a newer one already stored.
+      occurredAt = line.updatedAt;
+    } else if (tx.outgoing) {
+      return null;
+    }
   }
 
   return {
     providerId: tx.id,
-    reference: tx.refId ?? where.reference,
+    reference: tx.outgoing ? where.ownReference : tx.id,
     idempotencyKey: tx.idempotencyKey,
     type: tx.outgoing ? TransactionType.WITHDRAW : TransactionType.DEPOSIT,
     status: tx.status,

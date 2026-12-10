@@ -6,6 +6,7 @@ import {
   TransactionType,
   UserProfile,
 } from '@prisma/client';
+import { limitsConfig } from '../../../config/env.config';
 import { fiatString } from '../../../utils/decimal.util';
 
 /**
@@ -17,6 +18,11 @@ import { fiatString } from '../../../utils/decimal.util';
  *   is money the customer moves through us).
  * Only rows still in flight or done count: PENDING, PROCESSING, COMPLETED. FAILED and CANCELLED (refunded or never paid
  * out) do not. Deposits and receipts never count.
+ *
+ * One exception (M2): a PENDING buy counts only while its payment window is open (BUY_PENDING_COUNTS_MINUTES after it
+ * was placed, limitsConfig). Nothing moves a buy out of PENDING yet, so without the window an order the customer never
+ * paid would hold their headroom for the rest of the day and month. A buy Quidax reports as PROCESSING or COMPLETED (once
+ * something writes those) counts whatever its age.
  *
  * Race-free only under the wallet lock: the caller holds lockFiatWallets for (userId, currency) in the same transaction,
  * the lock every send, withdrawal and buy of that wallet takes. Two requests can then never both see the same headroom.
@@ -99,7 +105,11 @@ async function outflowSince(
   userId: string,
   currency: string,
   since: Date,
+  now: Date,
 ): Promise<Prisma.Decimal> {
+  const pendingBuysSince = new Date(
+    now.getTime() - limitsConfig().buyPendingCountsMs,
+  );
   const [fiat, buys] = await Promise.all([
     db.fiatTransaction.aggregate({
       _sum: { amount: true },
@@ -117,8 +127,18 @@ async function outflowSince(
         userId,
         fiatCurrency: { equals: currency, mode: 'insensitive' },
         type: TransactionType.BUY_CRYPTO,
-        status: { in: [...LIMIT_COUNTED_STATUSES] },
         createdAt: { gte: since },
+        OR: [
+          {
+            status: {
+              in: [TransactionStatus.PROCESSING, TransactionStatus.COMPLETED],
+            },
+          },
+          {
+            status: TransactionStatus.PENDING,
+            createdAt: { gte: pendingBuysSince },
+          },
+        ],
       },
     }),
   ]);
@@ -144,7 +164,8 @@ export async function assertWithinKycLimits(
   const tier = await resolveTier(db, input.profile);
   if (!tier || (!tier.dailyLimitLocal && !tier.monthlyLimitLocal)) return;
 
-  const { dayStart, monthStart } = utcLimitWindows(input.now ?? new Date());
+  const now = input.now ?? new Date();
+  const { dayStart, monthStart } = utcLimitWindows(now);
   const periods = [
     { label: 'daily', limit: tier.dailyLimitLocal, since: dayStart },
     { label: 'monthly', limit: tier.monthlyLimitLocal, since: monthStart },
@@ -152,7 +173,13 @@ export async function assertWithinKycLimits(
 
   for (const { label, limit, since } of periods) {
     if (!limit) continue;
-    const used = await outflowSince(db, input.userId, input.currency, since);
+    const used = await outflowSince(
+      db,
+      input.userId,
+      input.currency,
+      since,
+      now,
+    );
     if (used.plus(input.amount).greaterThan(limit)) {
       const left = Prisma.Decimal.max(limit.minus(used), 0);
       throw new BadRequestException(

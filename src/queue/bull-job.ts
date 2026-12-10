@@ -4,11 +4,13 @@ import type { Job, JobOptions, JobStatus, Queue } from 'bull';
 export const QUEUES = {
   NOTIFICATION: 'notification-queue',
   RECONCILE: 'reconcile-queue',
+  CRYPTO_BALANCE: 'crypto-balance-queue',
 } as const;
 
 export const JOBS = {
   NOTIFICATION_DELIVER: 'notification.deliver',
   RECONCILE_WITHDRAWALS: 'withdrawals.reconcile',
+  CRYPTO_DEPOSIT_BALANCE_REFRESH: 'crypto.deposit-balance.refresh',
 } as const;
 
 export type EnsureQueueJobResult =

@@ -4,6 +4,8 @@ import { queueConfig } from '../config/env.config';
 import { ReconciliationModule } from '../modules/reconciliation/reconciliation.module';
 import { NotificationDeliveryModule } from '../services/notification/notification-delivery.module';
 import { QUEUES } from './bull-job';
+import { CryptoBalanceConsumer } from './crypto-balance.consumer';
+import { CryptoBalanceRefreshProducer } from './crypto-balance.producer';
 import { NotificationConsumer } from './notification.consumer';
 import { ReconcileConsumer } from './reconcile.consumer';
 
@@ -50,10 +52,26 @@ const SharedQueues = BullModule.registerQueue(
       attempts: 1,
     },
   },
+  {
+    name: QUEUES.CRYPTO_BALANCE,
+    // M4: OpenXSwitch usually lists a new token's balance within seconds. 12 attempts at the default 5s base spread over
+    // about 5.7 hours (5s x (2^12 - 1)), inside the 12 hours OpenXSwitch itself keeps retrying a webhook. A job that gives
+    // up is kept a week; a redelivery or the next event for the deposit retries it (ensureQueueJob).
+    defaultJobOptions: {
+      removeOnComplete: true,
+      removeOnFail: keepFailed,
+      attempts: 12,
+      backoff,
+    },
+  },
 );
 
 /** Processors only where this instance may consume jobs; producers (the queues) are always available. */
-const QUEUE_CONSUMERS = [NotificationConsumer, ReconcileConsumer];
+const QUEUE_CONSUMERS = [
+  NotificationConsumer,
+  ReconcileConsumer,
+  CryptoBalanceConsumer,
+];
 
 if (!processorsEnabled) {
   new Logger('QueueModule').warn(
@@ -64,7 +82,10 @@ if (!processorsEnabled) {
 @Global()
 @Module({
   imports: [SharedQueues, NotificationDeliveryModule, ReconciliationModule],
-  providers: processorsEnabled ? QUEUE_CONSUMERS : [],
-  exports: [SharedQueues],
+  providers: [
+    CryptoBalanceRefreshProducer,
+    ...(processorsEnabled ? QUEUE_CONSUMERS : []),
+  ],
+  exports: [SharedQueues, CryptoBalanceRefreshProducer],
 })
 export class QueueModule {}

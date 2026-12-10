@@ -121,3 +121,16 @@ export function reconcileConfig() {
       positiveIntFromEnv('RECONCILE_BACKOFF_MAX_HOURS', 6) * HOUR_MS,
   };
 }
+
+/**
+ * KYC tier limits (B38). A Quidax buy is paid by the customer's own bank transfer to a single-use account. Quidax
+ * documents no expiry for that account (only a `buy_transaction.account_expired` webhook, which we do not receive yet),
+ * and nothing moves our buy rows out of PENDING, so an unpaid buy would otherwise hold limit headroom for the rest of the
+ * day and month (M2). A PENDING buy counts only this long after it was placed.
+ */
+export function limitsConfig() {
+  return {
+    buyPendingCountsMs:
+      positiveIntFromEnv('BUY_PENDING_COUNTS_MINUTES', 60) * MINUTE_MS,
+  };
+}

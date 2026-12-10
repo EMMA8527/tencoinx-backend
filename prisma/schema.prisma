@@ -711,6 +711,12 @@ model FiatTransaction {
   status TransactionStatus @default(PENDING)
   method TransactionMethod
 
+  // Every row: amount + fee = totalAmount (L4; a CHECK constraint in the init migration enforces it).
+  // - SEND, WITHDRAW: amount is what leaves for the recipient or bank, fee is ours, totalAmount is debited.
+  // - DEPOSIT: amount is what reached us and is credited (B28), fee is Flutterwave's, totalAmount is what the payer was
+  //   charged.
+  // - RECEIVE: amount = totalAmount, fee 0.
+  // The wallet moves by totalAmount on a debit and by amount on a credit (walletEffect in transaction-history.util.ts).
   amount      Decimal @db.Decimal(20, 2)
   totalAmount Decimal @map("total_amount") @db.Decimal(20, 2)
   fee         Decimal @default(0) @db.Decimal(20, 2)

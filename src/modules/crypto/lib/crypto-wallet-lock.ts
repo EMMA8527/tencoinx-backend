@@ -20,3 +20,14 @@ export const CRYPTO_TX_STATUS = {
 
 export type CryptoTxStatus =
   (typeof CRYPTO_TX_STATUS)[keyof typeof CRYPTO_TX_STATUS];
+
+const CRYPTO_TX_STATUSES: ReadonlySet<string> = new Set(
+  Object.values(CRYPTO_TX_STATUS),
+);
+
+/** Narrows a stored CryptoTransaction.status. O(1). */
+export function isCryptoTxStatus(
+  value: string | null | undefined,
+): value is CryptoTxStatus {
+  return value !== null && value !== undefined && CRYPTO_TX_STATUSES.has(value);
+}

@@ -3,6 +3,7 @@ import {
   Inject,
   Injectable,
   Logger,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { Prisma, UnmatchedDepositReason } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -14,6 +15,7 @@ import { fiatString, parseDecimal } from '../../utils/decimal.util';
 import { generateReference } from '../../utils/money.util';
 import { logUserActivity, USER_ACTIVITY } from '../../utils/user-activity.util';
 import { handleOpenXSwitchWebhook } from '../crypto/lib/openxswitch-webhook';
+import { CryptoBalanceRefreshProducer } from '../../queue/crypto-balance.producer';
 import type { OpenXSwitchLib } from '../crypto/lib/openxswitchlib';
 import {
   DEPOSIT_METHODS,
@@ -27,6 +29,7 @@ import {
 import { postFiatEntries } from '../pay/ledger/fiat-ledger';
 import { applyVerifiedTransfer } from '../pay/ledger/fiat-withdrawal';
 import { flagFiatForReview } from '../reconciliation/review';
+import { classifyChargeStatus } from './charge-status';
 import { depositAmounts } from './deposit-amounts';
 import type { FlutterWaveVerifiedTransaction } from '../../services/flutterwave/flutterwave.types';
 import type {
@@ -51,6 +54,7 @@ export class WebhookService {
     private readonly dojahService: DojahService,
     private readonly flutterWaveService: FlutterWaveService,
     @Inject('OpenXSwitchLib') private readonly openXSwitch: OpenXSwitchLib,
+    private readonly balanceRefresh: CryptoBalanceRefreshProducer,
   ) {}
 
   /** The body only says which record to fetch. Amount, currency, status, reference and owner come from the API. */
@@ -96,11 +100,22 @@ export class WebhookService {
       );
     }
 
-    if (verified.status !== 'successful') {
-      this.logger.warn(
-        `[FlutterWave Webhook] charge ${verified.id} not credited: status=${verified.status}`,
-      );
-      return { message: 'Charge is not successful', reference };
+    switch (classifyChargeStatus(verified.status)) {
+      case 'credit':
+        break;
+      case 'final-no-credit':
+        this.logger.warn(
+          `[FlutterWave Webhook] charge ${verified.id} not credited: status=${verified.status}`,
+        );
+        return { message: 'Charge is not successful', reference };
+      case 'not-final':
+        // M5: a 200 here would end Flutterwave's retries and the charge would never be looked at again.
+        this.logger.warn(
+          `[FlutterWave Webhook] charge ${verified.id} not final yet: status=${verified.status}; asking Flutterwave to retry`,
+        );
+        throw new ServiceUnavailableException(
+          'FlutterWave reports this charge as not final yet; please retry',
+        );
     }
 
     const existing = await this.findDeposit(reference);
@@ -140,7 +155,7 @@ export class WebhookService {
     if (!amounts.ok) {
       return this.parkDeposit(verified, amounts.reason, user.id);
     }
-    const { credited: amount, fee } = amounts;
+    const { credited: amount, charged, fee } = amounts;
 
     const description = `${DEPOSIT_METHODS[method].label} deposit`;
     const transactionGroupId = generateReference('TCX');
@@ -158,8 +173,10 @@ export class WebhookService {
               method === 'mobile_money'
                 ? PayTxMethod.MOBILE_MONEY
                 : PayTxMethod.BANK_TRANSFER,
+            // L4: amount + fee = totalAmount, as on every fiat row. amount is what the wallet was credited (B28);
+            // totalAmount is what the payer was charged; fee is Flutterwave's share.
             amount,
-            totalAmount: amount,
+            totalAmount: charged,
             fee,
             currency,
             description,
@@ -385,16 +402,15 @@ export class WebhookService {
         };
       case 'already-closed':
         // B42: Flutterwave paid a withdrawal we had refunded. The customer has the money twice: a person must act.
-        if (
-          applied.paidAfterRefund &&
-          (await flagFiatForReview(
+        // L2: logged on every delivery, and the reason replaces any other the row was flagged with (review.ts).
+        if (applied.paidAfterRefund) {
+          const flagged = await flagFiatForReview(
             this.prisma,
             withdrawal.id,
             'paid-after-refund',
-          ))
-        ) {
+          );
           this.logger.error(
-            `[FlutterWave Webhook] withdrawal=${withdrawal.id} paid after refund: flagged for review`,
+            `[FlutterWave Webhook] withdrawal=${withdrawal.id} paid after refund: ${flagged ? 'flagged for review' : 'already flagged paid-after-refund'}`,
           );
         }
         return { transactionId: withdrawal.id, alreadyProcessed: true };
@@ -423,6 +439,7 @@ export class WebhookService {
         logger: this.logger,
         notifications: this.notifications,
         openXSwitch: this.openXSwitch,
+        balanceRefresh: this.balanceRefresh,
       },
       event,
     );
