@@ -1,36 +1,37 @@
-import type {
-  ChainComparison,
-  OpenXSwitchChains,
+import {
+  compareChains,
+  type ChainIndex,
+  type OpenXSwitchChains,
 } from '../../../services/openxswitch/openxswitch-chains';
-import { canonicalChain } from './chains';
 
 export type ChainDirectory = Pick<
   OpenXSwitchChains,
-  'compare' | 'resolve' | 'requestRefresh'
+  'compare' | 'resolve' | 'snapshot' | 'requestRefresh'
 >;
 
 /**
- * B81: whether an OpenXSwitch chain text is the chain a wallet is stored under. The same text (up to case and surrounding
- * spaces) is the same chain without asking anything; otherwise both are compared under the canonical identity
- * (OpenXSwitch's slug, from its cached chain list), so a display name and a slug for one chain agree. Throws when the
- * list is needed and unavailable (the caller retries rather than guess). O(1) after the list is cached.
+ * B81 / M-2 / B2.3 F1: whether a balance line OpenXSwitch reported on `lineChain` belongs to a wallet on `walletChain`.
+ * Only a `same` comparison under the canonical identity counts (compareChains): there is no text shortcut, so a line
+ * spelled with a text that names more than one chain ("BSC" next to a chain named "BSC") never settles a "bsc" wallet.
+ * Pure; O(1).
  */
-export async function compareWalletChain(
-  chains: Pick<ChainDirectory, 'compare'>,
+export function balanceLineOnWalletChain(
+  index: ChainIndex,
   walletChain: string,
-  eventChain: string,
-): Promise<ChainComparison> {
-  if (canonicalChain(walletChain) === canonicalChain(eventChain)) return 'same';
-  return chains.compare(walletChain, eventChain);
+  lineChain: string,
+): boolean {
+  return compareChains(index, walletChain, lineChain) === 'same';
 }
 
 /**
  * Which of the wallets sharing one provider wallet id an OpenXSwitch event belongs to (M-1).
- * - `matched`: exactly one wallet is on the event's chain.
- * - `unknown`: the event's chain text is not in the list (or the wallets' are not), so no wallet can be vouched for or
- *   ruled out. A fresher list may settle it: the caller asks for one and answers retry-later.
- * - `different`: the text resolves, and to a chain none of the wallets is on. A list refresh will not change that.
- * - `ambiguous`: more than one wallet answers to it, or the text names more than one chain (L-3).
+ * - `matched`: exactly one wallet is on the event's chain, and no wallet's own chain text is ambiguous.
+ * - `unknown`: the event's chain text is not in the list, so no wallet can be vouched for or ruled out. A fresher list may
+ *   settle it: the caller asks for one and answers retry-later.
+ * - `different`: the text resolves, and to a chain none of the wallets is on (I2: a wallet whose own chain has left the
+ *   list is not on it either). A list refresh will not change that.
+ * - `ambiguous`: more than one wallet answers to it, the text names more than one chain (L-3), or a wallet's own chain
+ *   does.
  * Only `matched` may be applied. Answering anything else never picks a wallet.
  */
 export type WalletMatch<W> =
@@ -41,26 +42,20 @@ export type WalletMatch<W> =
 
 /**
  * Matches an event's chain against `candidates` (the rows sharing a provider wallet id; OpenXSwitch gives a customer one
- * EVM address for every EVM chain). An exact text match settles it without the chain list; otherwise each candidate is
- * compared under the canonical identity. Throws when the list is needed and unavailable. O(candidates), one list load.
+ * EVM address for every EVM chain), all against one list snapshot so a refresh landing midway cannot mix two lists.
+ * B2.3 F1: no text shortcut. Every candidate is compared under the canonical identity, so an exact text match is only
+ * `same` when the list says so (an exact listed slug, or a text no listed chain answers to). Pure; O(candidates).
  */
-export async function walletForChain<W extends { chain: string }>(
-  chains: Pick<ChainDirectory, 'compare'>,
+export function walletForChain<W extends { chain: string }>(
+  index: ChainIndex,
   candidates: readonly W[],
   eventChain: string,
-): Promise<WalletMatch<W>> {
-  const wanted = canonicalChain(eventChain);
-  const exact = candidates.filter(
-    (wallet) => canonicalChain(wallet.chain) === wanted,
-  );
-  if (exact.length === 1) return { kind: 'matched', wallet: exact[0] };
-  if (exact.length > 1) return { kind: 'ambiguous' };
-
+): WalletMatch<W> {
   const same: W[] = [];
   let sawUnknown = false;
   let sawAmbiguous = false;
   for (const wallet of candidates) {
-    const comparison = await chains.compare(wallet.chain, eventChain);
+    const comparison = compareChains(index, wallet.chain, eventChain);
     switch (comparison) {
       case 'same':
         same.push(wallet);
@@ -79,8 +74,8 @@ export async function walletForChain<W extends { chain: string }>(
       }
     }
   }
-  if (same.length === 1) return { kind: 'matched', wallet: same[0] };
   if (same.length > 1 || sawAmbiguous) return { kind: 'ambiguous' };
+  if (same.length === 1) return { kind: 'matched', wallet: same[0] };
   if (sawUnknown) return { kind: 'unknown' };
   return { kind: 'different' };
 }

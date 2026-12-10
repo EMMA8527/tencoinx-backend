@@ -1,4 +1,5 @@
 import type { Prisma } from '@prisma/client';
+import { CRYPTO_TX_STATUS } from '../crypto/lib/crypto-wallet-lock';
 
 /**
  * Why a row was taken out of the automatic paths for a person (FiatTransaction / CryptoTransaction /
@@ -28,7 +29,12 @@ export type ReviewReason =
   /** B70: Quidax reports a final status other than the final status we already recorded. */
   | 'conflicting-final-status'
   /** B81: OpenXSwitch's transaction names a chain that is not the chain of the wallet it names. */
-  | 'chain-mismatch';
+  | 'chain-mismatch'
+  /**
+   * B2.3 F3: OpenXSwitch now reports a deposit we already hold on another of the customer's wallets, or in another
+   * token. Never lifted automatically (unlike chain-mismatch): two verified answers disagree, so a person decides.
+   */
+  | 'record-conflict';
 
 type ReviewDb = Pick<
   Prisma.TransactionClient,
@@ -41,6 +47,8 @@ type ReviewDb = Pick<
  */
 const OVERRIDING_REASONS: ReadonlySet<ReviewReason> = new Set([
   'paid-after-refund',
+  // B2.3 F3: replaces chain-mismatch, which a later matching delivery lifts automatically; a record conflict must not be.
+  'record-conflict',
 ]);
 
 /** Which rows a flag with this reason may write: unflagged rows, plus, for an overriding reason, rows flagged otherwise. */
@@ -80,6 +88,33 @@ export async function flagCryptoForReview(
 ): Promise<boolean> {
   const { count } = await db.cryptoTransaction.updateMany({
     where: { id, ...flaggableWhere(reviewReason) },
+    data: { needsReview: true, reviewReason },
+  });
+  return count === 1;
+}
+
+/**
+ * As flagCryptoForReview, but never on a settled row (status success), checked in the same UPDATE (B2.3 F2). A settled
+ * deposit flagged for review would leave the customer's history while its credit stands, so a late or racing delivery
+ * that disagrees with it is logged instead. Postgres re-checks the WHERE on a row a concurrent settlement just changed,
+ * so this cannot flag a row that settles while it waits. A null status (rows from before the column was filled) is not
+ * settled.
+ */
+export async function flagUnsettledCryptoForReview(
+  db: Pick<Prisma.TransactionClient, 'cryptoTransaction'>,
+  id: string,
+  reviewReason: ReviewReason,
+): Promise<boolean> {
+  const { count } = await db.cryptoTransaction.updateMany({
+    where: {
+      id,
+      ...flaggableWhere(reviewReason),
+      AND: [
+        {
+          OR: [{ status: null }, { status: { not: CRYPTO_TX_STATUS.SUCCESS } }],
+        },
+      ],
+    },
     data: { needsReview: true, reviewReason },
   });
   return count === 1;

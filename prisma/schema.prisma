@@ -873,6 +873,10 @@ enum UnmatchedDepositReason {
   /// M-1 (OpenXSwitch): the chain is not in OpenXSwitch's list yet. OpenXSwitch keeps retrying (we answer 502); a later
   /// delivery that matches settles the deposit and resolves this row by itself.
   CHAIN_UNRESOLVED
+  /// B2.3 F3 (OpenXSwitch): a successful deposit matches one wallet, but the crypto transaction we already hold for it is
+  /// on another of the wallet id's wallets or in another token. Nothing is applied; that transaction is flagged
+  /// `record-conflict`. Parked only while our transaction is not settled, so resolving this row can never credit twice.
+  RECORD_CONFLICT
 }
 
 enum UnmatchedDepositStatus {
@@ -889,6 +893,12 @@ enum UnmatchedDepositStatus {
 /// token symbol, `providerReference` the chain hash or, without one, OpenXSwitch's id; `userId` set when every wallet with
 /// that wallet id is one customer's). Such a deposit has no crypto transaction, no balance change and nothing the customer
 /// sees until it is matched.
+///
+/// B2.3 I6, for the admin tool that will resolve OpenXSwitch rows: take the deposit lock first
+/// (`pg_advisory_xact_lock(hashtextextended('oxs-deposit:' || provider_transaction_id, 0))`, openxswitch-webhook.ts
+/// lockOpenXSwitchDeposit) and change the row only `WHERE status = 'NEEDS_REVIEW'`, in the same transaction. A later
+/// delivery that matches settles the deposit and resolves the row as "system" only while it is still NEEDS_REVIEW; once a
+/// person has resolved it, deliveries never settle that deposit automatically.
 model UnmatchedDeposit {
   id                    String                 @id @default(uuid(7)) @db.Uuid
   provider              String

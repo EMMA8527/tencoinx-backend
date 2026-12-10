@@ -7,7 +7,7 @@ import { canonicalChain, canonicalTokenSymbol } from './chains';
 import { CRYPTO_TX_STATUS, type CryptoTxStatus } from './crypto-wallet-lock';
 import type { WalletEvent } from './openxswitch-webhook';
 import type { OpenXSwitchLib } from './openxswitchlib';
-import { compareWalletChain, type ChainDirectory } from './wallet-chain';
+import { balanceLineOnWalletChain, type ChainDirectory } from './wallet-chain';
 
 /** An API transaction whose status we know how to apply. */
 export type KnownApiTransaction = ApiTransaction & { status: CryptoTxStatus };
@@ -38,12 +38,13 @@ export function isKnownApiTransaction(
  * M-2 / B88: the event is always about `where.walletChain`, the wallet's canonical slug: that is the chain the event and
  * its balance line are stored under, never OpenXSwitch's raw text. A balance line counts when its token is the
  * transaction's (any case) and its chain is the wallet's under the canonical identity, so a line spelled "BNB Smart
- * Chain" settles a "bsc" wallet. Two such lines: the newer wins. `where.queryChain` is the text OpenXSwitch is asked with.
- * Throws when the chain list is needed and unavailable (the caller retries).
+ * Chain" settles a "bsc" wallet, and (B2.3 F1) a line whose text names more than one chain settles none. Two such lines:
+ * the newer wins. `where.queryChain` is the text OpenXSwitch is asked with. Throws when the chain list is needed and
+ * unavailable (the caller retries). One list snapshot for every line; O(lines).
  */
 export async function walletEventFromApi(
   openXSwitch: Pick<OpenXSwitchLib, 'getWalletTokenBalances'>,
-  chains: Pick<ChainDirectory, 'compare'>,
+  chains: Pick<ChainDirectory, 'snapshot'>,
   tx: KnownApiTransaction,
   where: {
     walletId: string;
@@ -63,19 +64,13 @@ export async function walletEventFromApi(
         blockchain: where.queryChain,
       }),
     );
+    const index = await chains.snapshot();
     const symbol = canonicalTokenSymbol(tx.tokenSymbol);
     let line: (typeof lines)[number] | null = null;
     for (const item of lines) {
       if (canonicalTokenSymbol(item.symbol) !== symbol) continue;
-      if (
-        (await compareWalletChain(
-          chains,
-          where.walletChain,
-          item.blockchain,
-        )) !== 'same'
-      ) {
+      if (!balanceLineOnWalletChain(index, where.walletChain, item.blockchain))
         continue;
-      }
       if (!line || item.updatedAt > line.updatedAt) line = item;
     }
     if (line) {

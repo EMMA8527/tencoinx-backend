@@ -400,15 +400,23 @@ export class CryptoService {
     return wallet;
   }
 
+  /**
+   * The customer's non-zero balance lines, grouped by token. Each chain entry keeps `name` (the stored slug, which the
+   * app sends back as the withdrawal's chain) and, B2.3 F4 (additive), `chainName`: OpenXSwitch's display name for it,
+   * or the slug when the list is unavailable or does not resolve it (chainDisplayNames never fails).
+   */
   async getWithdrawableAssets(req: AuthRequest) {
     const user = req.user;
 
-    const assets = await this.prisma.cryptoWalletAsset.findMany({
-      where: {
-        userId: user.id,
-        balance: { not: 0 },
-      },
-    });
+    const [assets, chainName] = await Promise.all([
+      this.prisma.cryptoWalletAsset.findMany({
+        where: {
+          userId: user.id,
+          balance: { not: 0 },
+        },
+      }),
+      this.chainDisplayNames(),
+    ]);
 
     // Group by symbol to extract distinct tokens and their blockchains
     const tokensMap = new Map<
@@ -417,7 +425,7 @@ export class CryptoService {
         symbol: string;
         name: string;
         decimals: number;
-        blockchains: { name: string; balance: string }[];
+        blockchains: { name: string; chainName: string; balance: string }[];
       }
     >();
     for (const asset of assets) {
@@ -436,6 +444,7 @@ export class CryptoService {
       if (!isBlockchainAlreadyAdded) {
         token?.blockchains.push({
           name: asset.chain,
+          chainName: chainName(asset.chain),
           balance: decimalString(asset.balance),
         });
       }
@@ -630,14 +639,15 @@ export class CryptoService {
   }
 
   /**
-   * Whether a chain stored on a row is `chainKey` (a canonical slug). Rows written since M-2 hold the slug; an older row
-   * (upper-case text, or a display name) is resolved through the list. O(1) after the list is cached.
+   * Whether a chain stored on a row is `chainKey` (a canonical slug). Rows written since M-2 hold exactly that key; an
+   * older row (upper-case text, or a display name) is resolved through the list. B2.3 F1: no case-insensitive shortcut,
+   * so an old "BSC" is looked up, and is not "bsc" when it also names another chain. O(1) after the list is cached.
    */
   private async isStoredChain(
     stored: string,
     chainKey: string,
   ): Promise<boolean> {
-    if (canonicalChain(stored) === chainKey) return true;
+    if (stored === chainKey) return true;
     const found = await this.chains.resolve(stored);
     return (
       found.kind === 'found' && canonicalChain(found.chain.slug) === chainKey

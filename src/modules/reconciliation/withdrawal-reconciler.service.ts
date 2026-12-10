@@ -30,8 +30,10 @@ import {
   lockCryptoWallet,
 } from '../crypto/lib/crypto-wallet-lock';
 import { applyWalletEvent } from '../crypto/lib/openxswitch-webhook';
-import { compareWalletChain } from '../crypto/lib/wallet-chain';
-import { OpenXSwitchChains } from '../../services/openxswitch/openxswitch-chains';
+import {
+  OpenXSwitchChains,
+  type ChainComparison,
+} from '../../services/openxswitch/openxswitch-chains';
 import {
   walletEventFromApi,
   type KnownApiTransaction,
@@ -854,8 +856,8 @@ export class WithdrawalReconcilerService {
    * transaction whose chain is not the wallet's is never applied:
    * - a chain the list does not know (`unknown`) asks for a fresh list and is looked at again later (retry with backoff),
    *   since a newly listed chain is not a mismatch;
-   * - a chain that resolves elsewhere (`different`) or names more than one chain (`ambiguous`) goes to a person, and the
-   *   withdrawal keeps its hold.
+   * - a chain that resolves elsewhere (`different`, I2: also when the wallet's own chain has left the list) or that names
+   *   more than one chain (`ambiguous`) goes to a person, and the withdrawal keeps its hold.
    */
   private async applyCryptoOutcome(
     row: CryptoRow,
@@ -867,10 +869,10 @@ export class WithdrawalReconcilerService {
       detail: `reason=${reason}:${redactForLog(error).replace(/\s+/g, '-')}`,
     });
     if (tx.blockchain) {
-      let comparison: Awaited<ReturnType<typeof compareWalletChain>>;
+      let comparison: ChainComparison;
       try {
-        comparison = await compareWalletChain(
-          this.chains,
+        // B2.3 F1: no text shortcut; both texts are looked up, ambiguity first (compareChains).
+        comparison = await this.chains.compare(
           row.cryptoWallet.chain,
           tx.blockchain,
         );
@@ -919,7 +921,7 @@ export class WithdrawalReconcilerService {
         noBalance: true,
       };
     }
-    const moved = await applyWalletEvent(
+    const outcome = await applyWalletEvent(
       {
         prisma: this.prisma,
         logger: this.logger,
@@ -928,12 +930,32 @@ export class WithdrawalReconcilerService {
       row.cryptoWallet,
       event,
     );
-    if (!moved) return { kind: 'closed', action: 'already-closed' };
-    return {
-      kind: 'closed',
-      action: tx.status === CRYPTO_TX_STATUS.SUCCESS ? 'completed' : 'failed',
-      detail: `provider=${tx.id}`,
-    };
+    switch (outcome.kind) {
+      case 'moved':
+        return {
+          kind: 'closed',
+          action:
+            tx.status === CRYPTO_TX_STATUS.SUCCESS ? 'completed' : 'failed',
+          detail: `provider=${tx.id}`,
+        };
+      case 'unchanged':
+        return { kind: 'closed', action: 'already-closed' };
+      // Deposit outcomes: this path only applies our own withdrawals (lookupCrypto keeps outgoing transactions). Should
+      // one ever come back, the row goes to a person rather than be treated as closed.
+      case 'record-conflict':
+      case 'held-for-review':
+        return {
+          kind: 'review',
+          reason: 'record-conflict',
+          detail: `outcome=${outcome.kind}`,
+        };
+      default: {
+        const unreachable: never = outcome;
+        throw new Error(
+          `Unhandled wallet event outcome ${JSON.stringify(unreachable)}`,
+        );
+      }
+    }
   }
 
   /**

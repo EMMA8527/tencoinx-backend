@@ -3806,6 +3806,300 @@ async function main() {
     for (let i = oxs.balances.length - 1; i >= 0; i--) if (ownWallets.has(oxs.balances[i].walletId)) oxs.balances.splice(i, 1);
   });
 
+  await section('B2.3: chain texts are looked up before they are compared (F1), precise classes (I2), mismatch flags under the deposit lock (F2), record conflicts parked (F3), settled deposits not retried (I1), review decisions stand (I6), chain names for withdrawals (F4)', async () => {
+    await resetLimits();
+    const { handleOpenXSwitchWebhook } = dist('modules/crypto/lib/openxswitch-webhook');
+    const { refreshDepositBalance, BalanceNotListedYet } = dist('modules/crypto/lib/crypto-balance-refresh');
+    const { buildChainIndex, compareChains } = dist('services/openxswitch/openxswitch-chains');
+    const quiet = { log() {}, warn() {}, error() {} };
+    // The L-3 shape: chain "bsc" is named "BNB Smart Chain", chain "bep20" is named "BSC" (the reviewer's probes).
+    const L3_LIST = [{ symbol: 'USDT', blockchains: [{ slug: 'bsc', name: 'BNB Smart Chain' }, { slug: 'bep20', name: 'BSC' }] }];
+    // OpenXSwitch's own docs shape: a testnet sharing the mainnet's display name.
+    const ETH_LIST = [{ symbol: 'ETH', blockchains: [{ slug: 'ethereum', name: 'Ethereum' }, { slug: 'ethereum-sepolia', name: 'Ethereum' }] }];
+    const TRON_LIST = [{ symbol: 'USDT', blockchains: [{ slug: 'tron', name: 'Tron' }, { slug: 'bitcoin', name: 'Bitcoin' }] }];
+    const EVM_LIST = [{ symbol: 'USDT', blockchains: [{ slug: 'probe-eth', name: 'Ethereum' }, { slug: 'probe-bsc', name: 'BNB Smart Chain' }] }];
+    const chainsOf = (list) => {
+      const chains = new OpenXSwitchChains({ getSupportTokensWithBlockchain: async () => list });
+      chains.logger = quiet;
+      return chains;
+    };
+    const tag = () => randomUUID().slice(0, 8);
+    const incoming = (walletId, blockchain, overrides = {}) => ({
+      id: `oxs-b23-${randomUUID()}`, refId: 'ref-b23', idempotencyKey: null, walletId, txType: 'incoming', status: 'success',
+      tokenSymbol: 'USDT', tokenName: 'Tether', isNative: false, decimals: 6, blockchain,
+      amount: { formatted: '77', raw: '77000000' }, totalAmount: null, totalFee: null, txHash: `0x${randomUUID().replace(/-/g, '')}`,
+      confirmation: '12', confirmed: true, confirmedAt: '2026-07-02T10:00:00.000Z', ...overrides,
+    });
+    const balanceLine = (walletId, blockchain, formatted, updatedAt, symbol = 'USDT') => ({ walletId, token: { symbol, blockchain, decimals: 6 }, amount: { formatted, raw: '1' }, environment: 'test', createdAt: updatedAt, updatedAt });
+    // One provider view per scenario: OpenXSwitch's transactions by id and its balance lines, with what our side did.
+    const scenario = (list) => {
+      const s = { chains: chainsOf(list), txs: new Map(), lines: [], notes: [], refreshes: [], logs: [] };
+      s.deps = (db = prisma) => ({
+        prisma: db,
+        logger: { log() {}, warn: (m) => s.logs.push(String(m)), error: (m) => s.logs.push(String(m)) },
+        notifications: { notify: async (event) => { s.notes.push(event); } },
+        balanceRefresh: { request: async (id) => { s.refreshes.push(id); } },
+        chains: s.chains,
+        openXSwitch: { getTransaction: async (id) => s.txs.get(id), getWalletTokenBalances: async () => s.lines },
+      });
+      s.deliver = (tx, db = prisma, method = 'wallets:deposit.success') => {
+        s.txs.set(tx.id, { ...tx });
+        return handleOpenXSwitchWebhook(s.deps(db), { method, params: { id: tx.id } }).then((ok) => ({ status: 200, message: ok.message }), (error) => ({ status: error?.status ?? 500, message: error?.message }));
+      };
+      return s;
+    };
+    const customer = async (name) => {
+      const user = await signUpAndIn(name, 'ng_ngn');
+      return { ...user, walletId: `oxs-wallet-b23-${tag()}` };
+    };
+    const walletOn = (user, chain, protocol = 'EVM') => prisma.cryptoWallet.create({ data: { userId: user.userId, refId: `ref-${user.walletId}`, walletId: user.walletId, chain, protocol, address: `0x${user.walletId}` } });
+    const rowsOf = (tx) => prisma.cryptoTransaction.findMany({ where: { providerTransactionId: tx.id } });
+    const parkedOf = (tx) => prisma.unmatchedDeposit.findMany({ where: { providerTransactionId: tx.id } });
+    const linesOf = (user) => prisma.cryptoWalletAsset.findMany({ where: { userId: user.userId } });
+
+    // ---- F1, the reviewer's l3-shortcut probe: the comparison itself.
+    const l3Index = buildChainIndex(L3_LIST);
+    const pure = {
+      bscVsBSC: compareChains(l3Index, 'bsc', 'BSC'),
+      bep20VsBSC: compareChains(l3Index, 'bep20', 'BSC'),
+      bscVsName: compareChains(l3Index, 'bsc', 'BNB Smart Chain'),
+      bscVsBep20: compareChains(l3Index, 'bsc', 'bep20'),
+    };
+    check('F1: where "BSC" is chain bsc\'s slug in another case AND chain bep20\'s display name, compareChains answers ambiguous for both wallets, never same; the exact slug and the display name of bsc are still same, bep20 different',
+      pure.bscVsBSC === 'ambiguous' && pure.bep20VsBSC === 'ambiguous' && pure.bscVsName === 'same' && pure.bscVsBep20 === 'different', pure);
+    const classes = {
+      unlistedWalletListedEvent: compareChains(l3Index, 'gone-chain', 'bsc'),
+      listedWalletUnlistedEvent: compareChains(l3Index, 'bsc', 'BNB Smart Chain (BEP20)'),
+      sameUnlistedText: compareChains(l3Index, 'gone-chain', ' GONE-CHAIN '),
+      twoUnlistedTexts: compareChains(l3Index, 'gone-chain', 'other-chain'),
+      ambiguousBeatsUnlisted: compareChains(l3Index, 'gone-chain', 'BSC'),
+    };
+    check('I2: classification is precise: a listed event chain against a wallet whose chain left the list is different (not unknown); an unlisted event chain is unknown; the same unlisted text is same; an ambiguous text is ambiguous whatever the other side',
+      classes.unlistedWalletListedEvent === 'different' && classes.listedWalletUnlistedEvent === 'unknown' && classes.sameUnlistedText === 'same' && classes.twoUnlistedTexts === 'unknown' && classes.ambiguousBeatsUnlisted === 'ambiguous', classes);
+
+    // ---- F1, the reviewer's wrong-chain-settle probe: wallets on bsc and bep20 under one EVM wallet id, a deposit on "BSC".
+    const wc = scenario(L3_LIST);
+    const wcUser = await customer('wc23_e2e');
+    await walletOn(wcUser, 'bsc');
+    await walletOn(wcUser, 'bep20');
+    const wcTx = incoming(wcUser.walletId, 'BSC');
+    wc.lines = [balanceLine(wcUser.walletId, 'BSC', '77', '2026-07-02T10:00:00.000Z')];
+    const wcRes = await wc.deliver(wcTx);
+    const wcRows = await rowsOf(wcTx);
+    const wcParked = await parkedOf(wcTx);
+    const wcLines = await linesOf(wcUser);
+    check('F1: a deposit reported on "BSC" with wallets on bsc and bep20 is parked once (CHAIN_AMBIGUOUS, 200): no crypto transaction on either wallet, no balance line, no notification',
+      wcRes.status === 200 && wcRes.message === 'Event flagged for review' && wcRows.length === 0 && wcLines.length === 0 && wc.notes.length === 0
+        && wcParked.length === 1 && wcParked[0].reason === 'CHAIN_AMBIGUOUS' && wcParked[0].status === 'NEEDS_REVIEW' && wcParked[0].userId === wcUser.userId && wcParked[0].amount.equals(77),
+      { wcRes, rows: wcRows.map((r) => r.blockchain), parked: wcParked.map((p) => p.reason), lines: wcLines.map((l) => `${l.chain}=${l.balance}`) });
+    const wo = scenario(L3_LIST);
+    const woUser = await customer('wo23_e2e');
+    await walletOn(woUser, 'bsc');
+    const woTx = incoming(woUser.walletId, 'BSC');
+    wo.lines = [balanceLine(woUser.walletId, 'BSC', '77', '2026-07-02T10:00:00.000Z')];
+    const woRes = await wo.deliver(woTx);
+    const woRows = await rowsOf(woTx);
+    const woParked = await parkedOf(woTx);
+    check('F1: with only a bsc wallet, a deposit on "BSC" is still parked CHAIN_AMBIGUOUS, never settled on bsc by a text match',
+      woRes.status === 200 && woRows.length === 0 && woParked.length === 1 && woParked[0].reason === 'CHAIN_AMBIGUOUS' && (await linesOf(woUser)).length === 0,
+      { woRes, rows: woRows.map((r) => r.blockchain), parked: woParked.map((p) => p.reason) });
+
+    // F1: the Ethereum / ethereum-sepolia shape.
+    const et = scenario(ETH_LIST);
+    const etUser = await customer('et23_e2e');
+    await walletOn(etUser, 'ethereum');
+    const etByName = incoming(etUser.walletId, 'Ethereum', { tokenSymbol: 'ETH', tokenName: 'Ether', isNative: true, decimals: 18 });
+    const etBySlug = incoming(etUser.walletId, 'ethereum', { tokenSymbol: 'ETH', tokenName: 'Ether', isNative: true, decimals: 18 });
+    et.lines = [balanceLine(etUser.walletId, 'ethereum', '77', '2026-07-02T10:00:00.000Z', 'ETH')];
+    const etNameRes = await et.deliver(etByName);
+    const etSlugRes = await et.deliver(etBySlug);
+    const etNameRows = await rowsOf(etByName);
+    const etNameParked = await parkedOf(etByName);
+    const etSlugRows = await rowsOf(etBySlug);
+    check('F1: the Ethereum / ethereum-sepolia shape: a deposit on "Ethereum" (both chains\' display name) is parked CHAIN_AMBIGUOUS on an ethereum wallet; one on the exact slug "ethereum" settles',
+      etNameRes.status === 200 && etNameRows.length === 0 && etNameParked.length === 1 && etNameParked[0].reason === 'CHAIN_AMBIGUOUS'
+        && etSlugRes.message === 'Webhook processed successfully' && etSlugRows.length === 1 && etSlugRows[0].status === 'success' && etSlugRows[0].blockchain === 'ethereum',
+      { etNameRes, etSlugRes, nameParked: etNameParked.map((p) => p.reason), slugRows: etSlugRows.map((r) => r.status) });
+
+    // F1: balance-line selection. A deposit on the exact slug "bsc" settles, but a balance line spelled "BSC" is not bsc's.
+    const bl = scenario(L3_LIST);
+    const blUser = await customer('bl23_e2e');
+    const blWallet = await walletOn(blUser, 'bsc');
+    await prisma.cryptoWalletAsset.create({ data: { userId: blUser.userId, cryptoWalletId: blWallet.id, ticker: 'USDT-bsc', tokenName: 'Tether', tokenSymbol: 'USDT', chain: 'bsc', decimals: 6, balance: '5', balanceAsOf: new Date('2026-07-01T00:00:00.000Z') } });
+    const blTx = incoming(blUser.walletId, 'bsc', { amount: { formatted: '10', raw: '10000000' } });
+    bl.lines = [balanceLine(blUser.walletId, 'BSC', '999', '2026-07-02T12:00:00.000Z')];
+    const blRes = await bl.deliver(blTx);
+    const blRows = await rowsOf(blTx);
+    const blLines = await linesOf(blUser);
+    check('F1: a balance line spelled "BSC" never settles a bsc wallet: the deposit on "bsc" is recorded (success), its balance line stays 5 (not 999), and a balance refresh is queued for it',
+      blRes.status === 200 && blRows.length === 1 && blRows[0].status === 'success' && blRows[0].cryptoWalletId === blWallet.id
+        && blLines.length === 1 && blLines[0].balance.equals(5) && bl.refreshes.length === 1 && bl.refreshes[0] === blRows[0]?.id,
+      { blRes, rows: blRows.map((r) => r.status), lines: blLines.map((l) => `${l.chain}=${l.balance}`), refreshes: bl.refreshes.length });
+    let refreshOutcome;
+    try {
+      refreshOutcome = await refreshDepositBalance({ prisma, chains: bl.chains, openXSwitch: { getWalletTokenBalances: async () => bl.lines } }, blRows[0].id);
+    } catch (error) {
+      refreshOutcome = error instanceof BalanceNotListedYet ? 'not-listed-yet' : `error: ${error?.message}`;
+    }
+    const blLinesAfter = await linesOf(blUser);
+    check('F1: the balance refresh job refuses the "BSC" line for a bsc wallet too (not listed yet, retried), and the line stays 5',
+      refreshOutcome === 'not-listed-yet' && blLinesAfter.length === 1 && blLinesAfter[0].balance.equals(5), { refreshOutcome, lines: blLinesAfter.map((l) => `${l.chain}=${l.balance}`) });
+
+    // ---- I2: a wallet whose chain has left OpenXSwitch's list, and a deposit on a chain the list has.
+    const gn = scenario(TRON_LIST);
+    const gnUser = await customer('gn23_e2e');
+    await walletOn(gnUser, 'gone-chain');
+    const gnTx = incoming(gnUser.walletId, 'tron');
+    const gnRes = await gn.deliver(gnTx);
+    const gnParked = await parkedOf(gnTx);
+    check('I2: a wallet whose chain left the list and a deposit on a listed chain ("tron") are different: parked CHAIN_MISMATCH and answered 200, not retried for 12 hours as unknown',
+      gnRes.status === 200 && gnRes.message === 'Event flagged for review' && gnParked.length === 1 && gnParked[0].reason === 'CHAIN_MISMATCH' && (await rowsOf(gnTx)).length === 0,
+      { gnRes, parked: gnParked.map((p) => p.reason) });
+
+    // ---- F2, the reviewer's flag-race probe: a mismatch delivery pauses right after reading the deposit (pending), and a
+    // delivery on the right chain settles it meanwhile.
+    const fr = scenario(TRON_LIST);
+    const frUser = await customer('fr23_e2e');
+    await walletOn(frUser, 'tron', 'TRC20');
+    const frTx = incoming(frUser.walletId, 'tron', { status: 'pending', amount: { formatted: '9', raw: '9000000' } });
+    fr.lines = [balanceLine(frUser.walletId, 'tron', '9', '2026-07-02T10:00:00.000Z')];
+    const frPending = await fr.deliver(frTx, prisma, 'wallets:deposit.pending');
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    let reached;
+    const atGate = new Promise((resolve) => { reached = resolve; });
+    let pausedOnce = false;
+    // Pauses the first crypto transaction read, wherever it runs: on the client or inside a transaction.
+    const pausing = (db) => new Proxy(db, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop);
+        if (prop === 'cryptoTransaction') {
+          return new Proxy(value, {
+            get(model, name) {
+              const fn = Reflect.get(model, name);
+              if (name !== 'findFirst') return typeof fn === 'function' ? fn.bind(model) : fn;
+              return async (...args) => {
+                const found = await fn.apply(model, args);
+                if (!pausedOnce) { pausedOnce = true; reached(); await gate; }
+                return found;
+              };
+            },
+          });
+        }
+        if (prop === '$transaction') return (run, ...rest) => value.call(target, (inner) => run(pausing(inner)), ...rest);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const frWrong = fr.deliver({ ...frTx, status: 'success', blockchain: 'bitcoin' }, pausing(prisma));
+    await atGate;
+    const frRight = fr.deliver({ ...frTx, status: 'success', blockchain: 'tron' });
+    // Without the deposit lock the right delivery settles at once; with it, it waits for the paused one.
+    const settledWhilePaused = await Promise.race([frRight.then(() => true), sleep(500).then(() => false)]);
+    release();
+    const [frWrongRes, frRightRes] = await Promise.all([frWrong, frRight]);
+    const frRow = (await rowsOf(frTx))[0];
+    const frParked = await parkedOf(frTx);
+    const frHistory = await api('GET', '/crypto/transactions?limit=100', { token: frUser.token });
+    check('F2: a mismatch delivery that read the deposit while pending cannot flag it after another delivery settled it (that delivery waits on the deposit lock): the deposit ends success, not flagged, in the customer\'s history, with its balance, and no open suspense row',
+      !settledWhilePaused && frPending.status === 200 && frWrongRes.status === 200 && frRightRes.status === 200 && frRow?.status === 'success' && !frRow.needsReview && frRow.reviewReason === null
+        && frHistory.body?.data?.total === 1 && frParked.every((p) => p.status === 'RESOLVED') && (await linesOf(frUser))[0]?.balance.equals(9),
+      { settledWhilePaused, frWrongRes, frRightRes, row: frRow && { status: frRow.status, needsReview: frRow.needsReview, reason: frRow.reviewReason }, parked: frParked.map((p) => `${p.reason}/${p.status}`), history: frHistory.body?.data?.total });
+    const sw = scenario(TRON_LIST);
+    const swUser = await customer('sw23_e2e');
+    const swWallet = await walletOn(swUser, 'tron', 'TRC20');
+    const swOut = { ...incoming(swUser.walletId, 'bitcoin'), txType: 'outgoing' };
+    const swRow = await prisma.cryptoTransaction.create({ data: { reference: `B23-SW-${tag()}`, providerTransactionId: swOut.id, tokenName: 'Tether', tokenSymbol: 'USDT', tokenTicker: 'Tether_tron', blockchain: 'tron', protocol: 'TRC20', amount: '3', totalAmount: '3', type: 'WITHDRAW', status: 'success', confirmed: true, userId: swUser.userId, cryptoWalletId: swWallet.id } });
+    const swRes = await sw.deliver({ ...swOut, idempotencyKey: swRow.id }, prisma, 'wallets:withdraw.success');
+    const swAfter = await prisma.cryptoTransaction.findUniqueOrThrow({ where: { id: swRow.id } });
+    check('F2: a settled withdrawal is never flagged by a later delivery on another chain; it is logged for a person instead',
+      swRes.status === 200 && swAfter.status === 'success' && !swAfter.needsReview && sw.logs.some((m) => m.includes(swOut.id) && m.includes('already settled')),
+      { swRes, needsReview: swAfter.needsReview, reason: swAfter.reviewReason });
+
+    // ---- F3: the transaction we hold for a deposit is on another wallet, or in another token.
+    const rc = scenario(EVM_LIST);
+    const rcUser = await customer('rx23_e2e');
+    const rcEth = await walletOn(rcUser, 'probe-eth');
+    const rcBsc = await walletOn(rcUser, 'probe-bsc');
+    const rcTx = incoming(rcUser.walletId, 'probe-eth', { status: 'pending', amount: { formatted: '40', raw: '40000000' } });
+    rc.lines = [balanceLine(rcUser.walletId, 'probe-bsc', '40', '2026-07-02T10:00:00.000Z')];
+    const rcPending = await rc.deliver(rcTx, prisma, 'wallets:deposit.pending');
+    const rcOther = await rc.deliver({ ...rcTx, status: 'success', blockchain: 'probe-bsc' });
+    const rcAgain = await rc.deliver({ ...rcTx, status: 'success', blockchain: 'probe-bsc' });
+    const rcRows = await rowsOf(rcTx);
+    const rcParked = await parkedOf(rcTx);
+    check('F3: a successful deposit that matches the bsc wallet while we hold it (pending) on the eth wallet is answered 200 (not 400, which lost it after 12 hours): parked once (RECORD_CONFLICT, the customer, 40 USDT), the eth row flagged record-conflict and left pending, nothing applied',
+      rcPending.status === 200 && rcOther.status === 200 && rcOther.message === 'Event flagged for review' && rcAgain.status === 200
+        && rcRows.length === 1 && rcRows[0].cryptoWalletId === rcEth.id && rcRows[0].status === 'pending' && rcRows[0].needsReview && rcRows[0].reviewReason === 'record-conflict'
+        && rcParked.length === 1 && rcParked[0].reason === 'RECORD_CONFLICT' && rcParked[0].status === 'NEEDS_REVIEW' && rcParked[0].userId === rcUser.userId && rcParked[0].amount.equals(40)
+        && (await prisma.cryptoWalletAsset.count({ where: { cryptoWalletId: { in: [rcEth.id, rcBsc.id] } } })) === 0 && rc.notes.length === 0,
+      { rcOther, rcAgain, rows: rcRows.map((r) => ({ wallet: r.cryptoWalletId === rcEth.id ? 'eth' : 'bsc', status: r.status, reason: r.reviewReason })), parked: rcParked.map((p) => `${p.reason}/${p.status}`) });
+    const tk = scenario(TRON_LIST);
+    const tkUser = await customer('tk23_e2e');
+    await walletOn(tkUser, 'tron', 'TRC20');
+    const tkTx = incoming(tkUser.walletId, 'tron', { status: 'pending' });
+    const tkPending = await tk.deliver(tkTx, prisma, 'wallets:deposit.pending');
+    const tkOther = await tk.deliver({ ...tkTx, status: 'success', tokenSymbol: 'USDC', tokenName: 'USD Coin' });
+    const tkRows = await rowsOf(tkTx);
+    const tkParked = await parkedOf(tkTx);
+    check('F3: a successful deposit reported in another token (USDC) than the row we hold (USDT, pending) is answered 200, parked RECORD_CONFLICT in USDC, the row flagged record-conflict; nothing applied',
+      tkPending.status === 200 && tkOther.status === 200 && tkRows.length === 1 && tkRows[0].tokenSymbol === 'USDT' && tkRows[0].status === 'pending' && tkRows[0].reviewReason === 'record-conflict'
+        && tkParked.length === 1 && tkParked[0].reason === 'RECORD_CONFLICT' && tkParked[0].currency === 'USDC' && (await linesOf(tkUser)).length === 0,
+      { tkOther, rows: tkRows.map((r) => `${r.tokenSymbol}/${r.status}/${r.reviewReason}`), parked: tkParked.map((p) => `${p.reason}/${p.currency}`) });
+    const rs = scenario(EVM_LIST);
+    const rsUser = await customer('rs23_e2e');
+    const rsEth = await walletOn(rsUser, 'probe-eth');
+    await walletOn(rsUser, 'probe-bsc');
+    const rsTx = incoming(rsUser.walletId, 'probe-eth');
+    rs.lines = [balanceLine(rsUser.walletId, 'probe-eth', '77', '2026-07-02T10:00:00.000Z')];
+    const rsSettled = await rs.deliver(rsTx);
+    const rsOther = await rs.deliver({ ...rsTx, blockchain: 'probe-bsc' });
+    const rsRows = await rowsOf(rsTx);
+    const rsHistory = await api('GET', '/crypto/transactions?limit=100', { token: rsUser.token });
+    check('F3: when the row we hold is already settled, a conflicting delivery is answered 200 and logged for a person: the row is not flagged (it stays in the customer\'s history) and nothing is parked (resolving it could credit twice)',
+      rsSettled.message === 'Webhook processed successfully' && rsOther.status === 200 && rsRows.length === 1 && rsRows[0].cryptoWalletId === rsEth.id && rsRows[0].status === 'success' && !rsRows[0].needsReview
+        && (await parkedOf(rsTx)).length === 0 && rsHistory.body?.data?.total === 1 && rs.logs.some((m) => m.includes(rsTx.id) && m.includes('another wallet or token')),
+      { rsSettled, rsOther, rows: rsRows.map((r) => `${r.status}/${r.needsReview}`), history: rsHistory.body?.data?.total });
+
+    // ---- I1: a deposit already settled, delivered again on a chain text the list does not know.
+    const st = scenario(TRON_LIST);
+    const stUser = await customer('st23_e2e');
+    await walletOn(stUser, 'tron', 'TRC20');
+    const stTx = incoming(stUser.walletId, 'tron');
+    st.lines = [balanceLine(stUser.walletId, 'tron', '77', '2026-07-02T10:00:00.000Z')];
+    const stFirst = await st.deliver(stTx);
+    const stLate = await st.deliver({ ...stTx, blockchain: 'Tron Mainnet (TRC20)' });
+    check('I1: a settled deposit redelivered on a chain text the list does not know is answered 200 (already processed), not 502 and 12 hours of retries; nothing is parked',
+      stFirst.message === 'Webhook processed successfully' && stLate.status === 200 && stLate.message === 'Webhook already processed' && (await parkedOf(stTx)).length === 0 && (await rowsOf(stTx))[0]?.status === 'success',
+      { stFirst, stLate });
+
+    // ---- I6: a person resolved the suspense row; a later delivery on the right chain must not settle it as well.
+    const pr = scenario(TRON_LIST);
+    const prUser = await customer('pr23_e2e');
+    await walletOn(prUser, 'tron', 'TRC20');
+    const prTx = incoming(prUser.walletId, 'bitcoin');
+    pr.lines = [balanceLine(prUser.walletId, 'tron', '77', '2026-07-02T10:00:00.000Z')];
+    const prParkRes = await pr.deliver(prTx);
+    await prisma.unmatchedDeposit.updateMany({ where: { providerTransactionId: prTx.id, status: 'NEEDS_REVIEW' }, data: { status: 'RESOLVED', resolvedBy: 'ops-e2e', resolvedAt: new Date(), resolutionNote: 'credited by hand' } });
+    const prRight = await pr.deliver({ ...prTx, blockchain: 'tron' });
+    const prParked = await parkedOf(prTx);
+    check('I6: once a person has resolved a parked deposit, a later delivery on the right chain is not settled automatically (no crypto transaction, no balance, no notification), and the person\'s resolution stands',
+      prParkRes.status === 200 && prRight.status === 200 && prRight.message === 'Event flagged for review' && (await rowsOf(prTx)).length === 0 && (await linesOf(prUser)).length === 0 && pr.notes.length === 0
+        && prParked.length === 1 && prParked[0].status === 'RESOLVED' && prParked[0].resolvedBy === 'ops-e2e',
+      { prParkRes, prRight, parked: prParked.map((p) => `${p.status}/${p.resolvedBy}`) });
+
+    // ---- F4: the withdrawable assets list names each chain for display, next to the slug it already returned.
+    const fn = await signUpAndIn('fn23_e2e', 'ng_ngn');
+    const fnWalletRes = await api('GET', '/crypto/wallets?chain=bsc', { token: fn.token });
+    const fnWallet = await prisma.cryptoWallet.findFirstOrThrow({ where: { userId: fn.userId } });
+    await prisma.cryptoWalletAsset.create({ data: { userId: fn.userId, cryptoWalletId: fnWallet.id, ticker: 'USDT-bsc', tokenName: 'Tether', tokenSymbol: 'USDT', chain: 'bsc', decimals: 6, balance: '12.5', balanceAsOf: new Date() } });
+    const fnAssets = await api('GET', '/crypto/withdraw/assets', { token: fn.token });
+    const fnUsdt = fnAssets.body?.data?.find((t) => t.symbol === 'USDT');
+    check('F4: withdrawable assets keep each chain\'s "name" (the slug, "bsc") and "balance", and add "chainName" ("BNB Smart Chain") for display',
+      fnWalletRes.status === 201 && fnAssets.status === 201 && fnUsdt?.blockchains?.length === 1 && fnUsdt.blockchains[0].name === 'bsc' && fnUsdt.blockchains[0].balance === '12.5' && fnUsdt.blockchains[0].chainName === 'BNB Smart Chain'
+        && Object.keys(fnUsdt.blockchains[0]).sort().join(',') === 'balance,chainName,name',
+      { status: fnAssets.status, usdt: fnUsdt });
+  });
+
   await section('Settings and integrations: push opt-in, country config refresh (B44), CoinMarketCap keyed (B21), exact trade limits and currencies (B68, B75, B31)', async () => {
     await resetLimits();
     // Push opt-in: registering a token turns push on until the customer chooses for themselves.

@@ -8,7 +8,8 @@ import { canonicalTokenSymbol } from './chains';
 import { lockCryptoWallet } from './crypto-wallet-lock';
 import { saveTokenBalance } from './openxswitch-webhook';
 import type { OpenXSwitchLib } from './openxswitchlib';
-import { compareWalletChain, type ChainDirectory } from './wallet-chain';
+import { lookupChain } from '../../../services/openxswitch/openxswitch-chains';
+import { balanceLineOnWalletChain, type ChainDirectory } from './wallet-chain';
 
 /**
  * M4: a successful deposit recorded while OpenXSwitch's balance list had no line for its token. The webhook answers 200
@@ -40,15 +41,16 @@ export type BalanceRefreshOutcome = 'saved' | 'newer-kept' | 'deposit-gone';
 /**
  * Fetches the deposit's token balance and stores it under the wallet lock, the same write the webhook makes
  * (saveTokenBalance keeps a newer balance already stored). M-2 / B88: the line is the token's on the wallet's chain under
- * the canonical identity (a line spelled by display name counts), and it is stored under the wallet's slug. OpenXSwitch
- * is asked with the slug as its own list spells it when the list has it. One provider call, O(lines) to find the line.
- * Throws when the chain list is needed and unavailable (the queue retries).
+ * the canonical identity (a line spelled by display name counts; B2.3 F1: one whose text names more than one chain does
+ * not), and it is stored under the wallet's slug. OpenXSwitch is asked with the slug as its own list spells it when the
+ * list has it. One list snapshot and one provider call, O(lines) to find the line. Throws when the chain list is needed
+ * and unavailable (the queue retries).
  */
 export async function refreshDepositBalance(
   deps: {
     prisma: PrismaService;
     openXSwitch: Pick<OpenXSwitchLib, 'getWalletTokenBalances'>;
-    chains: Pick<ChainDirectory, 'compare' | 'resolve'>;
+    chains: Pick<ChainDirectory, 'snapshot'>;
   },
   cryptoTransactionId: string,
 ): Promise<BalanceRefreshOutcome> {
@@ -60,7 +62,8 @@ export async function refreshDepositBalance(
   if (!deposit) return 'deposit-gone';
   const wallet = deposit.cryptoWallet;
 
-  const listed = await chains.resolve(wallet.chain);
+  const index = await chains.snapshot();
+  const listed = lookupChain(index, wallet.chain);
   const symbol = canonicalTokenSymbol(deposit.tokenSymbol);
   let line: ApiTokenBalance | null = null;
   for (const item of parseApiTokenBalances(
@@ -71,12 +74,8 @@ export async function refreshDepositBalance(
     }),
   )) {
     if (canonicalTokenSymbol(item.symbol) !== symbol) continue;
-    if (
-      (await compareWalletChain(chains, wallet.chain, item.blockchain)) !==
-      'same'
-    ) {
+    if (!balanceLineOnWalletChain(index, wallet.chain, item.blockchain))
       continue;
-    }
     if (!line || item.updatedAt > line.updatedAt) line = item;
   }
   if (!line) {

@@ -40,9 +40,10 @@ export type ChainLookup =
   | { kind: 'unknown' };
 
 /**
- * Whether two chain texts name the same chain.
- * - `unknown`: at least one is not in OpenXSwitch's list and the texts differ: a fresher list may settle it.
- * - `ambiguous`: at least one names more than one chain: no list will settle it; a person must.
+ * Whether a chain text OpenXSwitch reported names the chain one of our wallets is on (compareChains has the exact rules).
+ * - `unknown`: the reported text is not in OpenXSwitch's list (and is not the wallet's own unlisted text): a fresher
+ *   list may settle it.
+ * - `ambiguous`: either text names more than one chain: no list will settle it; a person must.
  */
 export type ChainComparison = 'same' | 'different' | 'ambiguous' | 'unknown';
 
@@ -142,25 +143,41 @@ export function lookupChain(index: ChainIndex, input: string): ChainLookup {
 }
 
 /**
- * Same chain or not, under the canonical identity. Two texts that resolve compare by slug. Otherwise the same text (up to
- * case and spaces at the ends) is `same`; anything else is `ambiguous` or `unknown` (ChainComparison), which callers must
- * never act on automatically. Pure; O(1).
+ * Whether `reported` (a chain text from OpenXSwitch: a transaction's or a balance line's) names the chain `stored` (our
+ * wallet's chain) is on, under the canonical identity. Pure; O(1).
+ *
+ * B2.3 F1: both texts are looked up before anything else, so the only shortcut is lookupChain's exact listed slug. Text
+ * equality is never trusted first: "BSC" is the slug "bsc" in another case AND, say, chain "bep20"'s display name, so it
+ * is `ambiguous`, never `same` as a "bsc" wallet.
+ * - either text names more than one chain: `ambiguous`, whatever the other is;
+ * - both resolve: `same` or `different` by slug;
+ * - neither is in the list: `same` only for the same text up to case and end spaces (a chain the list has dropped),
+ *   else `unknown`;
+ * - only `reported` is in the list (I2): `different`. `stored` was resolved through the list when the wallet was made,
+ *   and is not a spelling of the reported chain now (that spelling would resolve), so a fresher list cannot make them
+ *   one chain;
+ * - only `stored` is in the list: `unknown`. The reported text may be a spelling a fresher list adds (M-1(a)).
+ * Callers act automatically on `same` only.
  */
 export function compareChains(
   index: ChainIndex,
-  a: string,
-  b: string,
+  stored: string,
+  reported: string,
 ): ChainComparison {
-  const left = lookupChain(index, a);
-  const right = lookupChain(index, b);
-  if (left.kind === 'found' && right.kind === 'found') {
-    return left.chain.slug === right.chain.slug ? 'same' : 'different';
-  }
-  if (canonicalChain(a) === canonicalChain(b)) return 'same';
-  if (left.kind === 'ambiguous' || right.kind === 'ambiguous') {
+  const ours = lookupChain(index, stored);
+  const theirs = lookupChain(index, reported);
+  if (ours.kind === 'ambiguous' || theirs.kind === 'ambiguous') {
     return 'ambiguous';
   }
-  return 'unknown';
+  if (ours.kind === 'found' && theirs.kind === 'found') {
+    return ours.chain.slug === theirs.chain.slug ? 'same' : 'different';
+  }
+  if (ours.kind === 'unknown' && theirs.kind === 'unknown') {
+    return canonicalChain(stored) === canonicalChain(reported)
+      ? 'same'
+      : 'unknown';
+  }
+  return theirs.kind === 'found' ? 'different' : 'unknown';
 }
 
 type Loaded = { tokens: unknown[]; index: ChainIndex; loadedAt: number };
@@ -217,11 +234,12 @@ export class OpenXSwitchChains {
     return lookupChain((await this.load()).index, input);
   }
 
-  async compare(a: string, b: string): Promise<ChainComparison> {
-    return compareChains((await this.load()).index, a, b);
+  /** compareChains under the current list: `stored` is our wallet's chain, `reported` OpenXSwitch's text. */
+  async compare(stored: string, reported: string): Promise<ChainComparison> {
+    return compareChains((await this.load()).index, stored, reported);
   }
 
-  /** The whole index, for many lookups against one list (history pages). */
+  /** The whole index, for many lookups against one list (history pages, a set of wallets or balance lines). */
   async snapshot(): Promise<ChainIndex> {
     return (await this.load()).index;
   }
