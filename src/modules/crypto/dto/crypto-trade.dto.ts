@@ -1,5 +1,13 @@
 import { ApiProperty } from '@nestjs/swagger';
-import { IsNotEmpty, IsNumber, IsString, IsOptional, IsIn } from 'class-validator';
+import {
+  IsNotEmpty,
+  IsNumber,
+  IsString,
+  IsOptional,
+  IsIn,
+  IsUUID,
+  MaxLength,
+} from 'class-validator';
 import { Type } from 'class-transformer';
 
 export class BuyCryptoDto {
@@ -22,7 +30,10 @@ export class BuyCryptoDto {
   @IsNotEmpty()
   network: string;
 
-  @ApiProperty({ required: false, description: 'Defaults to the user\'s wallet on the selected network' })
+  @ApiProperty({
+    required: false,
+    description: "Defaults to the user's wallet on the selected network",
+  })
   @IsString()
   @IsOptional()
   walletAddress?: string;
@@ -33,30 +44,60 @@ export class BuyCryptoDto {
   pin: string;
 }
 
+/**
+ * B26 (D-011): sell crypto for a bank payout through Quidax. The crypto amount is what Quidax receives; the network fee
+ * is added on top and held with it. Quidax pays the payout account directly; the fiat wallet is never credited.
+ */
 export class SellCryptoDto {
+  @ApiProperty({
+    description: 'One per sale; the same key again replays the first answer.',
+  })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(128)
   idempotencyKey: string;
 
-  @ApiProperty()
+  @ApiProperty({
+    description:
+      'The crypto amount Quidax receives. The network fee is added to what leaves the wallet.',
+  })
   @IsNumber()
   @IsNotEmpty()
   amount: number;
 
-  @ApiProperty()
+  @ApiProperty({ example: 'USDT' })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(64)
   token: string;
 
-  @ApiProperty()
+  @ApiProperty({
+    description:
+      "The network's OpenXSwitch slug (preferred) or a name only one network answers to.",
+    example: 'tron',
+  })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(100)
   network: string;
 
-  @ApiProperty()
+  @ApiProperty({
+    required: false,
+    description:
+      'Ignored: Quidax documents no refund address; a refund returns to the sending wallet.',
+  })
   @IsString()
   @IsOptional()
   refundAddress?: string;
+
+  @ApiProperty({
+    required: false,
+    description:
+      "B26 (additive): the payout account to pay. Must be the caller's own active, verified bank account in the wallet currency, in the caller's verified name. Defaults to the default account.",
+  })
+  @IsUUID()
+  @IsOptional()
+  payoutAccountId?: string;
 
   @ApiProperty()
   @IsString()

@@ -162,12 +162,33 @@ export class CryptoController {
     return this.cryptoService.buyCrypto(req, dto);
   }
 
+  /**
+   * B26 (D-011): the customer's crypto leaves through the locked withdrawal path, so a sale takes every gate a crypto
+   * withdrawal takes: phone, PIN, new device, the crypto-withdrawal switches and the 2-minute withdrawal slot.
+   */
   @Post('sell')
   @HttpCode(HttpStatus.CREATED)
-  @UseGuards(UserPhoneVerificationGuard, UserPinGuard)
-  @RequirePlatformFeature('tradingEnabled')
-  @ApiOperation({ summary: 'Sell Crypto' })
+  @UseGuards(UserPhoneVerificationGuard, UserPinGuard, NewDeviceGuard)
+  @RequirePlatformFeature('tradingEnabled', 'cryptoWithdrawalsEnabled')
+  @WithdrawalRateLimit('crypto')
+  @ApiOperation({
+    summary: 'Sell crypto for a bank payout (Quidax off-ramp)',
+    description:
+      'Sends amount + network fee from the wallet to Quidax, which pays the payout account directly; the fiat wallet is never credited. ' +
+      'The answer carries saleState (SENDING, CRYPTO_SENT, QUIDAX_RECEIVED, NEEDS_ATTENTION, PAID_OUT, FAILED, REFUNDED), sendAmount and networkFee (additive). ' +
+      'Refused (400) when the balance cannot cover the amount and the fee, or when the payout account is not in the verified name.',
+  })
   sellCrypto(@Req() req: AuthRequest, @Body() dto: SellCryptoDto) {
     return this.cryptoService.sellCrypto(req, dto);
+  }
+
+  @Get('sell/:reference')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      "One of the caller's sales by reference, with its saleState (B26, additive)",
+  })
+  getSale(@Req() req: AuthRequest, @Param('reference') reference: string) {
+    return this.cryptoService.getSale(req, reference);
   }
 }

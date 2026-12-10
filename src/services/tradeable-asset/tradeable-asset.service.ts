@@ -7,13 +7,18 @@ export type TradeAction = 'buy' | 'sell';
 /** Read-only: tradeable assets are managed from the admin dashboard. */
 @Injectable()
 export class TradeableAssetService {
-  constructor(private readonly prisma: PrismaService) { }
+  constructor(private readonly prisma: PrismaService) {}
 
   async getTradeAssets(action: TradeAction) {
     const assets = await this.prisma.tradeableAsset.findMany({
       where: action === 'buy' ? { buyEnabled: true } : { sellEnabled: true },
       orderBy: [{ sortOrder: 'asc' }, { symbol: 'asc' }],
-      include: { blockchains: { where: { isActive: true }, orderBy: { sortOrder: 'asc' } } },
+      include: {
+        blockchains: {
+          where: { isActive: true },
+          orderBy: { sortOrder: 'asc' },
+        },
+      },
     });
 
     const data = assets
@@ -32,10 +37,35 @@ export class TradeableAssetService {
     return { data };
   }
 
-  async assertTradeable(symbol: string, blockchain: string, action: TradeAction) {
+  /**
+   * B26/B95: an asset with its active networks, by symbol, whatever its switches. A sale matches its network through the
+   * OpenXSwitch chain rules (crypto-sale.ts resolveSaleChain), not by text, so it reads the configured networks itself.
+   */
+  findAsset(symbol: string) {
+    return this.prisma.tradeableAsset.findFirst({
+      where: { symbol: equalsIgnoreCase(symbol) },
+      include: {
+        blockchains: {
+          where: { isActive: true },
+          orderBy: { sortOrder: 'asc' },
+        },
+      },
+    });
+  }
+
+  async assertTradeable(
+    symbol: string,
+    blockchain: string,
+    action: TradeAction,
+  ) {
     const asset = await this.prisma.tradeableAsset.findFirst({
       where: { symbol: equalsIgnoreCase(symbol) },
-      include: { blockchains: { where: { isActive: true }, orderBy: { sortOrder: 'asc' } } },
+      include: {
+        blockchains: {
+          where: { isActive: true },
+          orderBy: { sortOrder: 'asc' },
+        },
+      },
     });
 
     const enabled = action === 'buy' ? asset?.buyEnabled : asset?.sellEnabled;

@@ -120,3 +120,40 @@ export type QuidaxOnRampLookup =
   | { kind: 'found'; record: QuidaxOnRampRecord }
   | { kind: 'not-found' }
   | { kind: 'unclear'; reason: string };
+
+/**
+ * B26: an off-ramp (sell) order as Quidax's API reports it (GET /api/v1/merchants/off_ramp_transaction/{merchant
+ * reference}), with every field we act on checked. Built only from that response, never from a webhook body.
+ */
+export interface QuidaxOffRampRecord {
+  publicId: string;
+  merchantReference: string;
+  /** Lower-case, as Quidax sends it: pending, processing, completed, needs_attention, ... (crypto-sale.ts). */
+  status: string;
+  /** "sell" for an off-ramp order. */
+  mode: string;
+  /** The token, lower-case (usdt). */
+  fromCurrency: string;
+  /** The fiat, lower-case (ngn). */
+  toCurrency: string;
+  /** The exact crypto amount Quidax expects at the deposit address. */
+  fromAmount: string;
+  toAmount: string;
+  errorMessage: string | null;
+  cryptoDeposit: {
+    status: string | null;
+    amount: string | null;
+    txid: string | null;
+  } | null;
+  fiatPayout: {
+    status: string | null;
+    amount: string | null;
+    currency: string | null;
+  } | null;
+}
+
+/** What the sell requery learnt: the order, a definite "Quidax has no such order", or nothing usable. */
+export type QuidaxOffRampLookup =
+  | { kind: 'found'; record: QuidaxOffRampRecord }
+  | { kind: 'not-found' }
+  | { kind: 'unclear'; reason: string };

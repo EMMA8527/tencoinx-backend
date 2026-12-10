@@ -34,7 +34,14 @@ export type ReviewReason =
    * B2.3 F3: OpenXSwitch now reports a deposit we already hold on another of the customer's wallets, or in another
    * token. Never lifted automatically (unlike chain-mismatch): two verified answers disagree, so a person decides.
    */
-  | 'record-conflict';
+  | 'record-conflict'
+  /**
+   * B26: Quidax ended a sale without paying out (failed, abandoned, cancelled, expired) after the customer's crypto left
+   * for its deposit address. A person makes sure Quidax returns the crypto.
+   */
+  | 'sale-failed-after-send'
+  /** B26: OpenXSwitch says the sale's send failed, but Quidax already reported the crypto as received. */
+  | 'sale-send-conflict';
 
 type ReviewDb = Pick<
   Prisma.TransactionClient,

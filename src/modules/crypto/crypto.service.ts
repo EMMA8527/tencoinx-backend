@@ -28,11 +28,13 @@ import { CryptoTransactionHistoryQueryDto } from './dto/crypto-transaction.dto';
 import { formatCryptoTransactionHistoryItem } from './utils/crypto-transaction-history.util';
 import { applyPlatformFeeToRate } from './utils/trade-rate.util';
 import {
+  CryptoSaleState,
   CryptoTradeTransaction,
   CryptoTransaction,
   CryptoWallet,
   GenericStatus,
   PaymentMethodType,
+  PayoutAccount,
   Prisma,
   QuidaxRampQuote,
   TransactionStatus,
@@ -45,7 +47,10 @@ import { TradeableAssetService } from 'src/services/tradeable-asset/tradeable-as
 import { logUserActivity, USER_ACTIVITY } from 'src/utils/user-activity.util';
 import { ExchangeRateService } from 'src/services/exchange-rate/exchange-rate.service';
 import { NotificationService } from 'src/services/notification/notification.service';
-import { QuidaxService } from 'src/services/quidax/quidax.service';
+import {
+  QuidaxService,
+  quidaxCustomerFromUser,
+} from 'src/services/quidax/quidax.service';
 import {
   QuidaxOffRampConfirmation,
   QuidaxOnRampConfirmation,
@@ -79,6 +84,14 @@ import {
   ProviderRejectedException,
 } from 'src/common/errors/provider-rejected.exception';
 import { CRYPTO_TX_STATUS, lockCryptoWallet } from './lib/crypto-wallet-lock';
+import {
+  applySaleSendOutcome,
+  grossUpForNetworkFee,
+  namesMatch,
+  notifySaleSendOutcome,
+  resolveSaleChain,
+  splitVerifiedName,
+} from './lib/crypto-sale';
 
 export interface CryptoPortfolioAsset {
   tokenName: string;
@@ -490,12 +503,17 @@ export class CryptoService {
     const providerAccount = await this.openXSwitchAccount();
     let withdrawal: CryptoTransaction;
     try {
-      withdrawal = await this.recordWithdrawal(
+      ({ withdrawal } = await this.recordWithdrawal(
         wallet,
-        payload,
+        {
+          idempotencyKey: payload.idempotencyKey,
+          token: payload.token,
+          address,
+          note: payload.note,
+        },
         amount,
         providerAccount,
-      );
+      ));
     } catch (error) {
       // Another request with this key recorded it first (seen under the lock, or by the unique index): only that one
       // sends; this one answers as it did.
@@ -514,6 +532,55 @@ export class CryptoService {
     }
     const { reference } = withdrawal;
 
+    await this.sendRecordedWithdrawal({
+      withdrawal,
+      wallet,
+      providerAccount,
+      address,
+      amount,
+      tokenSymbol,
+      blockchain: chain.slug,
+    });
+
+    // The 2-minute limit was claimed by WithdrawalRateLimitInterceptor before this ran; nothing to record here.
+    await bestEffort(
+      this.logger,
+      `Withdrawal notification for ${reference}`,
+      () =>
+        this.notifications.notify({
+          kind: 'crypto.withdraw.initiated',
+          userId: user.id,
+          cryptoTransactionId: withdrawal.id,
+        }),
+    );
+
+    return CRYPTO_WITHDRAWAL_ACCEPTED;
+  }
+
+  /**
+   * Sends a withdrawal recordWithdrawal has recorded (and so holds), to OpenXSwitch. The one send path for withdrawals and
+   * sales (B26). Resolves when OpenXSwitch accepted it, or when the outcome is unclear: the row then stays pending and
+   * keeps its hold until the webhook or the reconciler closes it. A definite refusal fails the row (releasing the hold and
+   * the key) and, for a sale's send, the sale with it, in one transaction; then it throws the refusal.
+   */
+  private async sendRecordedWithdrawal({
+    withdrawal,
+    wallet,
+    providerAccount,
+    address,
+    amount,
+    tokenSymbol,
+    blockchain,
+  }: {
+    withdrawal: CryptoTransaction;
+    wallet: CryptoWallet;
+    providerAccount: string;
+    address: string;
+    amount: Prisma.Decimal;
+    tokenSymbol: string;
+    blockchain: string;
+  }): Promise<void> {
+    const { reference } = withdrawal;
     try {
       const txData = await this.openXSwitchLib.withdrawCrypto({
         // Ours, not the app's: two customers could send the same key. The webhook returns it, and finds the row by it.
@@ -526,7 +593,7 @@ export class CryptoService {
         address,
         amount: decimalString(amount),
         tokenSymbol,
-        blockchain: chain.slug,
+        blockchain,
       });
 
       await bestEffort(
@@ -554,19 +621,29 @@ export class CryptoService {
         this.logger.warn(
           `Crypto withdrawal ${reference} refused: ${redactForLog(error)}`,
         );
-        await this.prisma.cryptoTransaction.updateMany({
-          where: {
-            id: withdrawal.id,
-            status: CRYPTO_TX_STATUS.PENDING,
-            providerTransactionId: null,
-          },
-          // Nothing was sent, so the key is released: the app reuses it when the customer tries again.
-          data: {
-            status: CRYPTO_TX_STATUS.FAILED,
-            confirmed: false,
-            idempotencyKey: null,
-          },
+        const sale = await this.prisma.$transaction(async (tx) => {
+          const { count } = await tx.cryptoTransaction.updateMany({
+            where: {
+              id: withdrawal.id,
+              status: CRYPTO_TX_STATUS.PENDING,
+              providerTransactionId: null,
+            },
+            // Nothing was sent, so the key is released: the app reuses it when the customer tries again.
+            data: {
+              status: CRYPTO_TX_STATUS.FAILED,
+              confirmed: false,
+              idempotencyKey: null,
+            },
+          });
+          // B26: the sale this send belongs to fails with it (its hold is released by the FAILED row).
+          return count === 1
+            ? applySaleSendOutcome(tx, withdrawal.id, 'failed')
+            : null;
         });
+        await notifySaleSendOutcome(
+          { notifications: this.notifications, logger: this.logger },
+          sale,
+        );
         throw refusal;
       }
       // It may still go through. The row stays pending and keeps the amount on hold until the webhook closes it.
@@ -574,20 +651,6 @@ export class CryptoService {
         `Crypto withdrawal ${reference} has no clear result, left pending: ${redactForLog(error)}`,
       );
     }
-
-    // The 2-minute limit was claimed by WithdrawalRateLimitInterceptor before this ran; nothing to record here.
-    await bestEffort(
-      this.logger,
-      `Withdrawal notification for ${reference}`,
-      () =>
-        this.notifications.notify({
-          kind: 'crypto.withdraw.initiated',
-          userId: user.id,
-          cryptoTransactionId: withdrawal.id,
-        }),
-    );
-
-    return CRYPTO_WITHDRAWAL_ACCEPTED;
   }
 
   /**
@@ -658,16 +721,25 @@ export class CryptoService {
    * requests wait for each other, and withdrawals still pending count as spent. M-2: the balance line is found, and the
    * row stored, under the wallet's own canonical chain (its slug), never the request's spelling.
    */
-  private async recordWithdrawal(
+  private async recordWithdrawal<After = undefined>(
     wallet: CryptoWallet,
-    payload: GetWithdrawAssetsDto,
+    input: WithdrawalInput,
     amount: Prisma.Decimal,
     providerAccount: string,
-  ): Promise<CryptoTransaction> {
+    /**
+     * B26: runs in the same transaction, under the same wallet lock, after the row is written: a sale writes its trade
+     * row here, so the send and the sale exist together or not at all. A throw rolls both back.
+     */
+    afterRecord?: (
+      tx: Prisma.TransactionClient,
+      withdrawal: CryptoTransaction,
+    ) => Promise<After>,
+  ): Promise<{ withdrawal: CryptoTransaction; after: After | undefined }> {
     const { userId } = wallet;
-    const { idempotencyKey, address, note } = payload;
-    const tokenSymbol = canonicalTokenSymbol(payload.token);
+    const { idempotencyKey, address, note } = input;
+    const tokenSymbol = canonicalTokenSymbol(input.token);
     const blockchain = canonicalChain(wallet.chain);
+    const insufficient = input.insufficientMessage ?? 'Insufficient balance';
 
     try {
       return await this.prisma.$transaction(async (tx) => {
@@ -688,7 +760,7 @@ export class CryptoService {
             },
           },
         });
-        if (!asset) throw new BadRequestException('Insufficient balance');
+        if (!asset) throw new BadRequestException(insufficient);
 
         const available = await this.availableBalance(
           tx,
@@ -697,7 +769,7 @@ export class CryptoService {
           tokenSymbol,
         );
         if (available.lessThan(amount)) {
-          throw new BadRequestException('Insufficient balance');
+          throw new BadRequestException(insufficient);
         }
 
         if (amount.decimalPlaces() > asset.decimals) {
@@ -741,7 +813,10 @@ export class CryptoService {
           },
         });
 
-        return withdrawal;
+        const after = afterRecord
+          ? await afterRecord(tx, withdrawal)
+          : undefined;
+        return { withdrawal, after };
       });
     } catch (error) {
       // Same key at the same moment from another of the customer's wallets, which the wallet lock does not cover: the
@@ -987,16 +1062,15 @@ export class CryptoService {
           user,
         );
       } else {
-        quidaxResponse = await this.quidaxService.initiateSell(
-          {
-            amount: amount.toNumber(),
-            currency,
-            token,
-            network,
-            merchantReference,
-          },
-          user,
-        );
+        // A display quote only: a sale places its own order (sellCrypto), with the customer's verified name.
+        quidaxResponse = await this.quidaxService.initiateSell({
+          amount: amountKey,
+          currency,
+          token,
+          network,
+          merchantReference,
+          customer: quidaxCustomerFromUser(user),
+        });
       }
 
       quote = await this.storeQuidaxQuote({
@@ -1324,37 +1398,67 @@ export class CryptoService {
     };
   }
 
+  /**
+   * B26 (D-011, option a): sells crypto through Quidax's off-ramp, which pays the customer's own bank account. TENCOINX
+   * never credits the fiat wallet for a sale (that would pay twice): nothing here touches the fiat ledger.
+   *
+   * 1. Refusals that need no provider: the asset and its network (B95: the B2.x chain rules, one list snapshot), the USD
+   *    limits, a verified identity, a payout account in the customer's own name (namesMatch against the KYC name, before
+   *    Quidax is asked), a wallet and a balance that at least covers the amount.
+   * 2. The Quidax order, by a merchant reference derived from the customer's key: placed with the KYC name, the payout
+   *    account attached (Quidax's resolved name checked again), the deposit address confirmed. Every answer is checked
+   *    against what we asked; a memo-tagged address is refused (OpenXSwitch cannot send a memo).
+   * 3. The gross-up (grossUpForNetworkFee): OpenXSwitch's fee for exactly the amount sent, quoted twice and required to
+   *    agree, so Quidax receives exactly the amount it expects.
+   * 4. The send through the locked withdrawal path: recordWithdrawal holds the gross amount (balance, pending holds,
+   *    precision, idempotency) and writes the sale in the same transaction; sendRecordedWithdrawal sends it. A refusal
+   *    fails the send and the sale together, releasing the hold.
+   * From then on only OpenXSwitch's verified outcome and Quidax's re-fetched order move the sale (crypto-sale.ts).
+   */
   async sellCrypto(req: AuthRequest, payload: SellCryptoDto) {
     const user = req.user;
     const userId = user.id;
-    const userProfile = user.profile;
+    const profile = user.profile;
+    if (!profile) throw new BadRequestException('User not found');
 
-    if (!userProfile) throw new BadRequestException('User not found');
-
-    const { asset, chain } = await this.tradeableAssetService.assertTradeable(
-      payload.token,
-      payload.network,
-      'sell',
-    );
-    const token = asset.symbol;
-
-    const network = chain.blockchain;
-    // B75 / L5: the wallet currency, as for buys; defaultCurrency is a display preference.
-    const currency = userProfile.currencyCode.toUpperCase();
-
-    const { cryptoSellMin, cryptoSellMax } = req.platformSettings;
-
+    const currency = profile.currencyCode.toUpperCase();
     const sellAmount = this.tradeAmount(payload.amount, false, 'Amount');
-    // The sell limits are in USD. No price means no check, so no sell: never priced at a guess (the old `|| 1` let any
-    // amount of an unpriced token through). Stablecoins fall back to 1 inside usdPrices.
-    const tokenUsdPrice = (await this.usdPrices(token)).get(
-      token.toUpperCase(),
+    const merchantReference = this.getMerchantReference(
+      userId,
+      'sell',
+      payload.idempotencyKey,
     );
+
+    const asset = await this.tradeableAssetService.findAsset(payload.token);
+    if (!asset?.sellEnabled) {
+      throw new BadRequestException(
+        `${payload.token.toUpperCase()} is not available to sell.`,
+      );
+    }
+    const token = canonicalTokenSymbol(asset.symbol);
+    const chain = this.saleChain(
+      await this.chains.snapshot(),
+      asset.blockchains.map((configured) => configured.blockchain),
+      payload.network,
+      token,
+    );
+    const chainKey = canonicalChain(chain.slug);
+
+    // B66 / B69: the same key again answers as the first time did; nothing is placed or sent twice.
+    const prior = await this.prisma.cryptoTradeTransaction.findUnique({
+      where: { transactionGroupReference: merchantReference },
+    });
+    if (prior) return this.replaySale(prior, sellAmount, token, chainKey);
+    if (req.withdrawalReplayOnly) throw withdrawalReplayGone();
+
+    // The sell limits are in USD. No price means no check, so no sell: never priced at a guess.
+    const tokenUsdPrice = (await this.usdPrices(token)).get(token);
     if (!tokenUsdPrice) {
       throw new ServiceUnavailableException(
         `We cannot price ${token} right now. Please try again shortly.`,
       );
     }
+    const { cryptoSellMin, cryptoSellMax } = req.platformSettings;
     this.assertWithinLimit(
       sellAmount.times(tokenUsdPrice),
       cryptoSellMin,
@@ -1362,66 +1466,268 @@ export class CryptoService {
       'USD',
     );
 
-    // M-2 / B88: the wallet and its balance line are stored under the chain's slug; the network may be named either way.
-    const walletChain = canonicalChain(
-      (await this.requireChain(payload.network)).slug,
+    const verifiedName = await this.verifiedNameForSale(userId);
+    const payoutAccount = await this.salePayoutAccount(
+      userId,
+      currency,
+      payload.payoutAccountId,
     );
+    if (!namesMatch(verifiedName.full, payoutAccount.accountName)) {
+      throw new BadRequestException(SALE_NAME_MISMATCH);
+    }
+
     const wallet = await this.prisma.cryptoWallet.findUnique({
-      where: { userId_chain: { userId: user.id, chain: walletChain } },
+      where: { userId_chain: { userId, chain: chainKey } },
     });
-
-    if (!wallet)
-      throw new BadRequestException(
-        'User does not have a wallet for this network',
-      );
-
+    if (!wallet) {
+      throw new BadRequestException('You have no wallet on this network');
+    }
     const heldAsset = await this.prisma.cryptoWalletAsset.findUnique({
       where: {
         cryptoWalletId_tokenSymbol_chain: {
           cryptoWalletId: wallet.id,
-          tokenSymbol: canonicalTokenSymbol(token),
-          chain: walletChain,
+          tokenSymbol: token,
+          chain: chainKey,
         },
       },
     });
-
-    // A pre-check only: placing the order moves no crypto. Whatever later sends it to Quidax must go through the
-    // locked withdrawal path, which checks the balance again.
-    const available = heldAsset
-      ? await this.availableBalance(
-          this.prisma,
-          wallet.id,
-          heldAsset.balance,
-          token,
-        )
-      : new Prisma.Decimal(0);
+    if (!heldAsset) throw new BadRequestException('Insufficient balance');
+    if (sellAmount.decimalPlaces() > heldAsset.decimals) {
+      throw new BadRequestException(
+        `Amount can have at most ${heldAsset.decimals} decimal places`,
+      );
+    }
+    // A pre-check before any order is placed; recordWithdrawal checks again, under the lock, with the fee added.
+    const available = await this.availableBalance(
+      this.prisma,
+      wallet.id,
+      heldAsset.balance,
+      token,
+    );
     if (available.lessThan(sellAmount)) {
       throw new BadRequestException('Insufficient balance');
     }
+    // B62: before anything is placed or held. With no key configured this refuses (503).
+    const providerAccount = await this.openXSwitchAccount();
 
-    const walletAddress = wallet.address;
-    const idempotencyReference = this.getMerchantReference(
-      userId,
-      'sell',
-      payload.idempotencyKey,
+    const order = await this.placeSaleOrder({
+      merchantReference,
+      sellAmount,
+      token,
+      currency,
+      chain,
+      payoutAccount,
+      verifiedName,
+      email: user.email,
+    });
+
+    const gross = await this.grossUpSale(
+      wallet,
+      sellAmount,
+      token,
+      chain.slug,
+      order.deposit.address,
+      heldAsset.decimals,
     );
-    const existingTrade = await this.prisma.cryptoTradeTransaction.findFirst({
+
+    let recorded: {
+      withdrawal: CryptoTransaction;
+      trade: CryptoTradeTransaction;
+    };
+    try {
+      const { withdrawal, after } = await this.recordWithdrawal(
+        wallet,
+        {
+          idempotencyKey: payload.idempotencyKey,
+          token,
+          address: order.deposit.address,
+          note: `Crypto sale ${order.transaction.reference}`,
+          insufficientMessage: `Insufficient balance to cover ${decimalString(sellAmount)} ${token} and the ${decimalString(gross.fee)} ${token} network fee`,
+        },
+        gross.send,
+        providerAccount,
+        (tx, withdrawal) =>
+          tx.cryptoTradeTransaction.create({
+            data: this.saleTradeData({
+              userId,
+              merchantReference,
+              order,
+              withdrawal,
+              wallet,
+              chainKey,
+              token,
+              currency,
+              sellAmount,
+              gross,
+              tokenUsdPrice,
+              payoutAccount,
+            }),
+          }),
+      );
+      if (!after) throw new Error('The sale was recorded without its trade');
+      recorded = { withdrawal, trade: after };
+    } catch (error) {
+      // Another request with this key recorded first (under the lock, or by a unique index): it alone sends.
+      if (
+        error instanceof IdempotencyTwinRecorded ||
+        (error instanceof Prisma.PrismaClientKnownRequestError &&
+          error.code === 'P2002')
+      ) {
+        const twin = await this.prisma.cryptoTradeTransaction.findUnique({
+          where: { transactionGroupReference: merchantReference },
+        });
+        if (twin) return this.replaySale(twin, sellAmount, token, chainKey);
+        throw new ConflictException(
+          'This request key was already used for a different transaction',
+        );
+      }
+      throw error;
+    }
+    const { withdrawal, trade } = recorded;
+
+    await this.sendRecordedWithdrawal({
+      withdrawal,
+      wallet,
+      providerAccount,
+      address: order.deposit.address,
+      amount: gross.send,
+      tokenSymbol: token,
+      blockchain: chain.slug,
+    });
+
+    await logUserActivity(this.prisma, {
+      userId,
+      action: USER_ACTIVITY.CRYPTO_SELL_PLACED,
+      description: `Sale of ${decimalString(sellAmount)} ${token} on ${chainKey} (${decimalString(trade.fiatAmount, 2)} ${trade.fiatCurrency} to ${payoutAccount.bankName} ${maskAccountNumber(payoutAccount.accountNumber)})`,
+      meta: { reference: trade.reference, transactionId: withdrawal.id },
+    });
+    await bestEffort(
+      this.logger,
+      `Sale notification for ${trade.reference}`,
+      () =>
+        this.notifications.notify({
+          kind: 'crypto.sell.initiated',
+          userId,
+          tradeId: trade.id,
+        }),
+    );
+
+    return {
+      message: 'Sell crypto initiated successfully',
+      data: this.toSaleResponse(trade),
+    };
+  }
+
+  /** B26: one sale of the caller's, by reference (the app's status screen). Owner-scoped: another's is a 404. */
+  async getSale(req: AuthRequest, reference: string) {
+    const trade = await this.prisma.cryptoTradeTransaction.findFirst({
       where: {
-        userId,
+        userId: req.user.id,
+        reference,
         type: TransactionType.SELL_CRYPTO,
-        transactionGroupReference: idempotencyReference,
       },
     });
-    if (existingTrade) {
-      return {
-        message: 'Sell crypto initiated successfully',
-        data: this.toTradeResponse(existingTrade),
-      };
-    }
+    if (!trade) throw new NotFoundException('Sale not found');
+    return { data: this.toSaleResponse(trade) };
+  }
 
-    const payoutAccount = await this.prisma.payoutAccount.findFirst({
+  /** B95: the chain a sale is on, or a clean 400 saying why not (resolveSaleChain). */
+  private saleChain(
+    index: ChainIndex,
+    configured: readonly string[],
+    requested: string,
+    token: string,
+  ): ChainIdentity {
+    const found = resolveSaleChain(index, configured, requested);
+    switch (found.kind) {
+      case 'found':
+        return found.chain;
+      case 'ambiguous':
+        throw new BadRequestException(
+          `Network "${requested}" matches more than one network. Send the network's slug instead.`,
+        );
+      case 'unknown':
+        throw new BadRequestException(`Unsupported network: ${requested}`);
+      case 'not-tradeable':
+        throw new BadRequestException(
+          `${token} on ${requested} is not available to sell.`,
+        );
+      default: {
+        const unreachable: never = found;
+        throw new Error(`Unhandled sale chain ${JSON.stringify(unreachable)}`);
+      }
+    }
+  }
+
+  /**
+   * A replayed sale (same customer key). The same request answers as the first did; a different one with the key is a
+   * 409; a sale that failed answers that it did not go through, never "initiated" (as a failed withdrawal's replay, L1).
+   */
+  private replaySale(
+    prior: CryptoTradeTransaction,
+    sellAmount: Prisma.Decimal,
+    token: string,
+    chainKey: string,
+  ) {
+    if (
+      prior.type !== TransactionType.SELL_CRYPTO ||
+      !prior.cryptoAmount.equals(sellAmount) ||
+      canonicalTokenSymbol(prior.cryptoCurrency) !== token ||
+      canonicalChain(prior.cryptoNetwork) !== chainKey
+    ) {
+      throw new ConflictException(
+        'This request key was already used for a different transaction',
+      );
+    }
+    if (prior.saleState === CryptoSaleState.FAILED) {
+      throw new ConflictException(
+        'This sale did not go through. Please start a new sale.',
+      );
+    }
+    return {
+      message: 'Sell crypto initiated successfully',
+      data: this.toSaleResponse(prior),
+    };
+  }
+
+  /** The customer's verified (KYC) name, which every payout account name is checked against. Never a client's text. */
+  private async verifiedNameForSale(
+    userId: string,
+  ): Promise<{ full: string; firstName: string; lastName: string }> {
+    const kyc = await this.prisma.userProfile.findUnique({
+      where: { userId },
+      select: { identityVerified: true, identityVerifiedName: true },
+    });
+    if (!kyc?.identityVerified || !kyc.identityVerifiedName) {
+      throw new BadRequestException(
+        'Verify your identity before selling crypto',
+      );
+    }
+    const split = splitVerifiedName(kyc.identityVerifiedName);
+    if (!split) {
+      this.logger.error(
+        `Sale refused for user ${userId}: the verified name has fewer than two words`,
+      );
+      throw new BadRequestException(
+        'We could not read your verified name. Please contact support.',
+      );
+    }
+    return { full: kyc.identityVerifiedName, ...split };
+  }
+
+  /**
+   * The bank account the sale pays: the one the customer chose (theirs, active, a verified bank account in the wallet
+   * currency; anything else is a 404, never another customer's), or their default. O(1) queries.
+   */
+  private async salePayoutAccount(
+    userId: string,
+    currency: string,
+    payoutAccountId: string | undefined,
+  ): Promise<PayoutAccount> {
+    const account = await this.prisma.payoutAccount.findFirst({
       where: {
         userId,
+        ...(payoutAccountId ? { id: payoutAccountId } : {}),
         status: GenericStatus.ACTIVE,
         methodType: PaymentMethodType.BANK_TRANSFER,
         isVerified: true,
@@ -1432,128 +1738,270 @@ export class CryptoService {
       },
       orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }],
     });
-    if (!payoutAccount?.bankName || !payoutAccount.accountNumber) {
+    if (!account?.bankName || !account.accountNumber || !account.accountName) {
+      if (payoutAccountId)
+        throw new NotFoundException('Payout account not found');
       throw new BadRequestException(
-        'Add a Nigerian bank payout account before selling crypto',
+        'Add a bank payout account in your own name before selling crypto',
       );
     }
+    return account;
+  }
+
+  /**
+   * Places the Quidax off-ramp order and gets its deposit address, checking every answer against what was asked. Any
+   * answer that is not ours is a 502 and nothing is sent: an unconfirmed or unpaid Quidax order lapses on its own.
+   */
+  private async placeSaleOrder(input: {
+    merchantReference: string;
+    sellAmount: Prisma.Decimal;
+    token: string;
+    currency: string;
+    chain: ChainIdentity;
+    payoutAccount: PayoutAccount;
+    verifiedName: { full: string; firstName: string; lastName: string };
+    email: string;
+  }): Promise<SaleOrder> {
+    const { merchantReference, sellAmount, token, currency, chain } = input;
+    const { payoutAccount, verifiedName } = input;
+    const network = this.quidaxService.resolveNetwork(chain.slug);
+    const refuse = (why: string): never => {
+      this.logger.error(`Sale ${merchantReference}: ${why}; nothing sent`);
+      throw new BadGatewayException(
+        'Unable to place this sale right now. Please try again later.',
+      );
+    };
 
     const bankCode = await this.quidaxService.resolveBankCode(
       payoutAccount.bankName,
       payoutAccount.bankCode,
     );
-    let quote = await this.claimQuote(
-      await this.findRecentQuidaxQuote(
-        userId,
-        TransactionType.SELL_CRYPTO,
-        token,
-        network,
-        currency,
-        decimalString(sellAmount),
-        null,
-      ),
-    );
-    let quidaxResponse: QuidaxRampResponse;
-    if (quote) {
-      quidaxResponse = this.toQuidaxRampResponse(quote);
-    } else {
-      quidaxResponse = await this.quidaxService.initiateSell(
-        {
-          amount: sellAmount.toNumber(),
-          currency,
-          token,
-          network,
-          merchantReference: idempotencyReference,
-        },
-        user,
-      );
-      quote = await this.storeQuidaxQuote({
-        userId,
-        action: TransactionType.SELL_CRYPTO,
-        token,
-        network,
-        currency,
+    const transaction = (
+      await this.quidaxService.initiateSell({
         amount: decimalString(sellAmount),
-        walletAddress: null,
-        response: quidaxResponse,
-        used: true,
-      });
-    }
-    const transaction = quidaxResponse.data;
-    const payoutResponse = await this.quidaxService.addOffRampBankAccount(
-      transaction.merchant_reference,
-      bankCode,
-      payoutAccount.accountNumber,
-    );
-    const confirmation = await this.quidaxService.confirmSell(
-      transaction.merchant_reference,
-    );
-    const confirmationJson = this.toOffRampConfirmationJson(confirmation.data);
+        currency,
+        token,
+        network: chain.slug,
+        merchantReference,
+        customer: {
+          email: input.email,
+          first_name: verifiedName.firstName,
+          last_name: verifiedName.lastName,
+        },
+      })
+    ).data;
+    const fiatAmount = parseDecimal(transaction.to_amount);
+    if (transaction.merchant_reference !== merchantReference)
+      refuse('Quidax answered for another merchant reference');
+    if (transaction.from_currency.toLowerCase() !== token.toLowerCase())
+      refuse(`Quidax priced ${transaction.from_currency}, not ${token}`);
+    if (transaction.to_currency.toLowerCase() !== currency.toLowerCase())
+      refuse(`Quidax pays ${transaction.to_currency}, not ${currency}`);
+    if (!parseDecimal(transaction.from_amount)?.equals(sellAmount))
+      refuse(
+        `Quidax expects ${transaction.from_amount}, not ${decimalString(sellAmount)}`,
+      );
+    if (!fiatAmount?.greaterThan(0) || fiatAmount.decimalPlaces() > 8)
+      refuse('Quidax returned no usable payout amount');
 
-    const newTradeData: Prisma.CryptoTradeTransactionCreateInput = {
+    const attached = (
+      await this.quidaxService.addOffRampBankAccount(
+        merchantReference,
+        bankCode,
+        payoutAccount.accountNumber,
+        currency,
+      )
+    ).data;
+    if (attached.metadata.account_number !== payoutAccount.accountNumber)
+      refuse('Quidax attached another account number');
+    // Quidax's own resolution of the account's name, checked against the KYC name again: the stored name was resolved
+    // by another provider when the account was added.
+    if (!namesMatch(verifiedName.full, attached.metadata.account_name)) {
+      this.logger.warn(
+        `Sale ${merchantReference}: Quidax's resolved account name does not match the verified name; refused, nothing sent`,
+      );
+      throw new BadRequestException(SALE_NAME_MISMATCH);
+    }
+
+    const deposit = (await this.quidaxService.confirmSell(merchantReference))
+      .data;
+    if (deposit.tag)
+      refuse('the deposit address needs a memo/tag, which a send cannot carry');
+    if (deposit.currency.toLowerCase() !== token.toLowerCase())
+      refuse(`the deposit address is for ${deposit.currency}, not ${token}`);
+    // QuidaxNetwork's values are Quidax's own lower-case network names.
+    if (deposit.network.toLowerCase() !== String(network))
+      refuse(`the deposit address is on ${deposit.network}, not ${network}`);
+    const address = deposit.address.trim();
+    if (!/^[A-Za-z0-9:_-]{10,256}$/.test(address))
+      refuse('the deposit address is malformed');
+
+    return {
+      transaction,
+      fiatAmount: fiatAmount as Prisma.Decimal,
+      attached,
+      deposit: { ...deposit, address },
+    };
+  }
+
+  /**
+   * The amount to send so that Quidax receives exactly `sellAmount` (grossUpForNetworkFee). OpenXSwitch is asked for the
+   * fee twice: for the amount, then for the grossed-up amount actually sent; the two must agree, so the fee added is the
+   * fee charged on exactly what is sent. Any refusal is before anything is held or sent.
+   */
+  private async grossUpSale(
+    wallet: CryptoWallet,
+    sellAmount: Prisma.Decimal,
+    token: string,
+    blockchain: string,
+    address: string,
+    decimals: number,
+  ): Promise<{ send: Prisma.Decimal; fee: Prisma.Decimal }> {
+    const quote = async (amount: Prisma.Decimal) => {
+      let estimate: OpenXSwitchFeeEstimate;
+      try {
+        estimate = await this.openXSwitchLib.estimateWithdrawFee({
+          walletId: wallet.walletId,
+          amount: decimalString(amount),
+          address,
+          tokenSymbol: token,
+          blockchain,
+        });
+      } catch (error) {
+        this.logger.warn(
+          `Sale fee estimate unavailable: ${redactForLog(error)}`,
+        );
+        throw new ServiceUnavailableException(
+          'We cannot get the network fee right now. Please try again shortly.',
+        );
+      }
+      const grossed = grossUpForNetworkFee({
+        amount: sellAmount,
+        fee: estimate?.fee,
+        feeToken: estimate?.token,
+        token,
+        decimals,
+      });
+      if (grossed.kind === 'refused') {
+        this.logger.error(
+          `Sale refused: network fee ${grossed.reason} (fee=${String(estimate?.fee)} token=${String(estimate?.token)})`,
+        );
+        throw new BadRequestException(
+          grossed.reason === 'fee-token-differs'
+            ? `This network charges its fee in another token. Selling ${token} on it is not available yet.`
+            : 'We cannot price the network fee for this sale. Please try again shortly.',
+        );
+      }
+      return grossed;
+    };
+    const first = await quote(sellAmount);
+    const second = await quote(first.send);
+    if (!second.fee.equals(first.fee)) {
+      this.logger.warn(
+        `Sale refused: the network fee moved between quotes (${decimalString(first.fee)} then ${decimalString(second.fee)} ${token})`,
+      );
+      throw new ServiceUnavailableException(
+        'The network fee is changing. Please try again.',
+      );
+    }
+    return first;
+  }
+
+  /** The sale's trade row: what Quidax confirmed, what is sent, and where Quidax pays (account number masked). */
+  private saleTradeData(input: {
+    userId: string;
+    merchantReference: string;
+    order: SaleOrder;
+    withdrawal: CryptoTransaction;
+    wallet: CryptoWallet;
+    chainKey: string;
+    token: string;
+    currency: string;
+    sellAmount: Prisma.Decimal;
+    gross: { send: Prisma.Decimal; fee: Prisma.Decimal };
+    tokenUsdPrice: Prisma.Decimal;
+    payoutAccount: PayoutAccount;
+  }): Prisma.CryptoTradeTransactionCreateInput {
+    const { order, gross, payoutAccount } = input;
+    const { transaction, deposit, attached } = order;
+    const bankAccount: Prisma.InputJsonObject = {
+      public_id: attached.public_id,
+      metadata: {
+        account_number: maskAccountNumber(attached.metadata.account_number),
+        bank_code: attached.metadata.bank_code,
+        account_name: attached.metadata.account_name,
+      },
+      status: attached.status,
+      bank_name: payoutAccount.bankName,
+    };
+    const confirmation = this.toOffRampConfirmationJson(deposit);
+    return {
       reference: transaction.reference,
-      transactionGroupReference: idempotencyReference,
+      transactionGroupReference: input.merchantReference,
       sequenceId: transaction.merchant_reference,
       transactionId: transaction.public_id,
       provider: 'QUIDAX',
       type: TransactionType.SELL_CRYPTO,
-      status: 'PENDING',
-      fiatAmount: transaction.to_amount,
-      fiatCurrency: transaction.to_currency.toUpperCase(),
+      status: TransactionStatus.PENDING,
+      saleState: CryptoSaleState.SENDING,
+      fiatAmount: order.fiatAmount,
+      fiatCurrency: input.currency,
       fee: '0',
       totalFeeUSD: '0',
-      networkFee: '0',
-      networkFeeUSD: '0',
+      networkFee: gross.fee,
+      networkFeeUSD: gross.fee.times(input.tokenUsdPrice).toDecimalPlaces(8),
       platformFee: '0',
       platformFeeUSD: '0',
-      cryptoAmount: transaction.from_amount,
-      cryptoCurrency: transaction.from_currency.toUpperCase(),
-      cryptoNetwork: network?.toUpperCase(),
-      walletAddress,
-      settlementAddress: confirmation.data.address,
+      cryptoAmount: input.sellAmount,
+      cryptoSendAmount: gross.send,
+      cryptoCurrency: input.token,
+      cryptoNetwork: input.chainKey.toUpperCase(),
+      cryptoUsdPrice: input.tokenUsdPrice.toDecimalPlaces(8),
+      walletAddress: input.wallet.address,
+      settlementAddress: deposit.address,
       paymentMethod: PaymentMethodType.BANK_TRANSFER,
-      bankInfo: this.toPayoutAccountJson(payoutResponse.data),
+      bankInfo: bankAccount,
       settlementInfo: {
         ...this.toQuidaxTransactionJson(transaction),
-        address: confirmation.data.address,
-        network: confirmation.data.network,
-        tag: confirmation.data.tag,
-        currency: confirmation.data.currency,
-        addressStatus: confirmation.data.status,
+        address: deposit.address,
+        network: deposit.network,
+        tag: deposit.tag,
+        currency: deposit.currency,
+        addressStatus: deposit.status,
       },
-      cryptoResponse: confirmationJson,
+      cryptoResponse: confirmation,
       tradeResponse: {
-        initiate: this.toQuidaxResponseJson(quidaxResponse),
-        bankAccount: this.toPayoutAccountJson(payoutResponse.data),
-        confirm: confirmationJson,
+        initiate: this.toQuidaxTransactionJson(transaction),
+        bankAccount,
+        confirm: confirmation,
       },
-      user: { connect: { id: userId } },
+      user: { connect: { id: input.userId } },
+      cryptoTransaction: { connect: { id: input.withdrawal.id } },
+      payoutAccount: { connect: { id: payoutAccount.id } },
     };
+  }
 
-    const { trade, created } = await this.createTrade(newTradeData);
-    if (!created) {
-      return {
-        message: 'Sell crypto initiated successfully',
-        data: this.toTradeResponse(trade),
-      };
-    }
-
-    await logUserActivity(this.prisma, {
-      userId,
-      action: USER_ACTIVITY.CRYPTO_SELL_PLACED,
-      description: `Sell order for ${decimalString(trade.cryptoAmount)} ${token} on ${trade.cryptoNetwork} (${decimalString(trade.fiatAmount, 2)} ${trade.fiatCurrency})`,
-      meta: { reference: trade.reference },
-    });
-
+  /**
+   * A sale for the app: the trade fields every trade answer has, plus (additive, B26) where it stands and what was sent.
+   * The legacy settlement fields are kept for shipped builds.
+   */
+  private toSaleResponse(trade: CryptoTradeTransaction) {
+    const settlement =
+      trade.settlementInfo &&
+      typeof trade.settlementInfo === 'object' &&
+      !Array.isArray(trade.settlementInfo)
+        ? trade.settlementInfo
+        : {};
     return {
-      message: 'Sell crypto initiated successfully',
-      data: {
-        ...this.toTradeResponse(trade),
-        settlementAddress: confirmation.data.address,
-        settlementNetwork: confirmation.data.network,
-        destinationTag: confirmation.data.tag,
-        cryptoCurrency: confirmation.data.currency.toUpperCase(),
-      },
+      ...this.toTradeResponse(trade),
+      settlementNetwork:
+        typeof settlement.network === 'string' ? settlement.network : null,
+      destinationTag:
+        typeof settlement.tag === 'string' ? settlement.tag : null,
+      sendAmount:
+        trade.cryptoSendAmount && decimalString(trade.cryptoSendAmount),
+      networkFee: decimalString(trade.networkFee),
+      needsReview: trade.needsReview,
     };
   }
 
@@ -1750,26 +2198,6 @@ export class CryptoService {
     };
   }
 
-  private toPayoutAccountJson(
-    account: QuidaxPayoutAccount,
-  ): Prisma.InputJsonObject {
-    return {
-      public_id: account.public_id,
-      metadata: {
-        account_number: account.metadata.account_number,
-        bank_code: account.metadata.bank_code,
-        account_name: account.metadata.account_name,
-      },
-      status: account.status,
-      ...(account.created_at === undefined
-        ? {}
-        : { created_at: account.created_at }),
-      ...(account.updated_at === undefined
-        ? {}
-        : { updated_at: account.updated_at }),
-    };
-  }
-
   private toOffRampConfirmationJson(
     confirmation: QuidaxOffRampConfirmation,
   ): Prisma.InputJsonObject {
@@ -1833,6 +2261,8 @@ export class CryptoService {
       bankInfo: trade.bankInfo,
       settlementAddress: trade.settlementAddress,
       settlementInfo: trade.settlementInfo,
+      // B26 (additive): a sale's state (crypto-sale.ts); null for buys.
+      saleState: trade.saleState,
     };
   }
 
@@ -2159,6 +2589,8 @@ export class CryptoService {
         fiatAmount,
         cryptoAmount,
         cryptoCurrency: trade.cryptoCurrency,
+        // B26 (additive): a sale's state; null for buys.
+        saleState: trade.saleState,
       };
     });
 
@@ -2260,3 +2692,31 @@ const CRYPTO_WITHDRAWAL_ACCEPTED = { data: {} } as const;
 
 /** Another request with the same idempotency key recorded its withdrawal first. */
 class IdempotencyTwinRecorded extends Error {}
+
+/** The error when a payout account's name is not the customer's verified name (Quidax would refuse it too). */
+const SALE_NAME_MISMATCH =
+  'The name on this bank account does not match your verified name. Choose an account in your own name.';
+
+/** Bank account numbers are never stored on a trade or logged in full (AGENTS.md §4): the last 4 digits only. */
+function maskAccountNumber(accountNumber: string): string {
+  const digits = accountNumber.trim();
+  return digits.length <= 4 ? '****' : `******${digits.slice(-4)}`;
+}
+
+/** A Quidax sell order, checked: the order, its payout amount, the attached account and the deposit address. */
+type SaleOrder = {
+  transaction: QuidaxRampTransaction;
+  fiatAmount: Prisma.Decimal;
+  attached: QuidaxPayoutAccount;
+  deposit: QuidaxOffRampConfirmation;
+};
+
+/** What recordWithdrawal needs to hold and record a withdrawal (a customer's, or a sale's send). */
+type WithdrawalInput = {
+  idempotencyKey: string;
+  token: string;
+  address: string;
+  note?: string;
+  /** The 400 when the balance cannot cover the amount (a sale names the network fee). */
+  insufficientMessage?: string;
+};

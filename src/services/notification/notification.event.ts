@@ -37,6 +37,12 @@ export const TRADE_NOTIFICATION_KINDS = [
   'crypto.buy.completed',
   'crypto.buy.cancelled',
   'crypto.buy.failed',
+  // B26 (D-011): a sale's verified progress (crypto-sale.ts), once per kind and trade. Quidax pays the bank directly.
+  'crypto.sell.initiated',
+  'crypto.sell.processing',
+  'crypto.sell.completed',
+  'crypto.sell.failed',
+  'crypto.sell.refunded',
 ] as const;
 
 export type FiatNotificationKind = (typeof FIAT_NOTIFICATION_KINDS)[number];

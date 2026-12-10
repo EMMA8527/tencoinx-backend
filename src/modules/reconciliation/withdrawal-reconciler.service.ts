@@ -1,6 +1,7 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import {
   type CryptoTradeTransaction,
+  CryptoSaleState,
   type CryptoTransaction,
   type CryptoWallet,
   type FiatTransaction,
@@ -41,6 +42,12 @@ import {
 } from '../crypto/lib/openxswitch-verified';
 import type { OpenXSwitchLib } from '../crypto/lib/openxswitchlib';
 import { isFinalTradeStatus, syncQuidaxBuy } from '../crypto/lib/quidax-buy';
+import {
+  applySaleSendOutcome,
+  isFinalSaleState,
+  notifySaleSendOutcome,
+  syncQuidaxSale,
+} from '../crypto/lib/crypto-sale';
 import {
   closePendingCharge,
   creditVerifiedCharge,
@@ -134,6 +141,8 @@ export type ReconcileSummary =
       crypto: Counts;
       /** Quidax buys (B70). */
       buy: Counts;
+      /** Quidax sales (B26). */
+      sale: Counts;
       /** Flutterwave charges seen but not final (B73/B78). */
       charge: Counts;
       /** Set when the run stopped early because it could no longer hold the run lock. */
@@ -151,7 +160,7 @@ type ScanRow = {
   reconcileNoBalanceLooks?: number;
 };
 type Cursor = { nextReconcileAt: Date; id: string } | null;
-type Kind = 'fiat' | 'crypto' | 'buy' | 'charge';
+type Kind = 'fiat' | 'crypto' | 'buy' | 'sale' | 'charge';
 type ScanResult = { counts: Counts; stopped: 'lease-lost' | null };
 const NOT_RUN: ScanResult = { counts: {}, stopped: null };
 type ReconcileSettings = ReturnType<typeof reconcileConfig>;
@@ -191,9 +200,14 @@ export function reconcileBackoffMs(
  *    success event still completes the row.
  *
  *
- * The same run also settles two things that are not withdrawals, with the same scan, backoff and review machinery:
+ * The same run also settles three things that are not withdrawals, with the same scan, backoff and review machinery:
  *  - Quidax buys (B70) still PENDING or PROCESSING are re-fetched from Quidax and moved by syncQuidaxBuy, the webhook's
  *    own path. A buy still open after RECONCILE_MAX_ATTEMPTS looks goes to a person (it keeps counting toward limits).
+ *  - Quidax sales (B26, D-011) still PENDING or PROCESSING are re-fetched (GET off_ramp_transaction) and moved by
+ *    syncQuidaxSale, the sell webhook's own path; the state only moves forward (crypto-sale.ts). A sale Quidax has not
+ *    finished after RECONCILE_MAX_ATTEMPTS looks goes to a person, never dropped. The sale's crypto send is an ordinary
+ *    WITHDRAW row, settled above with the other withdrawals; failing it fails the sale in the same transaction. A sale
+ *    never touches the fiat ledger: Quidax pays the customer's bank account directly.
  *  - Flutterwave charges recorded as not final (B73/B78, pending_charges) are verified again; a successful one is credited
  *    through creditVerifiedCharge, the webhook's own claim-once path; a final failure closes the record; one still open
  *    after RECONCILE_MAX_ATTEMPTS looks goes to a person.
@@ -312,8 +326,36 @@ export class WithdrawalReconcilerService {
             (row) => this.reconcileBuyRow(row, now),
           )
         : NOT_RUN;
-    const charge =
+    // B26: sales not final and not with a person are re-fetched from Quidax (syncQuidaxSale, the webhook's own path).
+    // Their status is derived from the sale state: PENDING while the crypto is on its way, PROCESSING once Quidax has it.
+    const sale =
       buy.stopped === null && crypto.stopped === null
+        ? await this.scan<CryptoTradeTransaction>(
+            'sale',
+            now,
+            config,
+            keepAlive,
+            (cursor, take) =>
+              this.prisma.cryptoTradeTransaction.findMany({
+                where: {
+                  type: TransactionType.SELL_CRYPTO,
+                  provider: 'QUIDAX',
+                  status: {
+                    in: [
+                      TransactionStatus.PENDING,
+                      TransactionStatus.PROCESSING,
+                    ],
+                  },
+                  ...this.dueWhere(now, config, cursor),
+                },
+                orderBy: [{ nextReconcileAt: 'asc' }, { id: 'asc' }],
+                take,
+              }),
+            (row) => this.reconcileSaleRow(row, now),
+          )
+        : NOT_RUN;
+    const charge =
+      sale.stopped === null && buy.stopped === null && crypto.stopped === null
         ? await this.scan<PendingCharge>(
             'charge',
             now,
@@ -334,14 +376,19 @@ export class WithdrawalReconcilerService {
           )
         : NOT_RUN;
     const stopped =
-      fiat.stopped ?? crypto.stopped ?? buy.stopped ?? charge.stopped;
+      fiat.stopped ??
+      crypto.stopped ??
+      buy.stopped ??
+      sale.stopped ??
+      charge.stopped;
     this.logger.log(
-      `reconcile done fiat=${JSON.stringify(fiat.counts)} crypto=${JSON.stringify(crypto.counts)} buy=${JSON.stringify(buy.counts)} charge=${JSON.stringify(charge.counts)}${stopped ? ` stopped=${stopped}` : ''}`,
+      `reconcile done fiat=${JSON.stringify(fiat.counts)} crypto=${JSON.stringify(crypto.counts)} buy=${JSON.stringify(buy.counts)} sale=${JSON.stringify(sale.counts)} charge=${JSON.stringify(charge.counts)}${stopped ? ` stopped=${stopped}` : ''}`,
     );
     return {
       fiat: fiat.counts,
       crypto: crypto.counts,
       buy: buy.counts,
+      sale: sale.counts,
       charge: charge.counts,
       stopped,
     };
@@ -503,6 +550,7 @@ export class WithdrawalReconcilerService {
   ): ReviewReason | null {
     switch (kind) {
       case 'buy':
+      case 'sale':
       case 'charge':
         return attempt >= config.maxAttempts
           ? 'still-open-after-max-attempts'
@@ -542,6 +590,7 @@ export class WithdrawalReconcilerService {
         });
         return;
       case 'buy':
+      case 'sale':
         await this.prisma.cryptoTradeTransaction.updateMany({ where, data });
         return;
       case 'charge':
@@ -569,6 +618,7 @@ export class WithdrawalReconcilerService {
       case 'crypto':
         return flagCryptoForReview(this.prisma, id, reviewReason);
       case 'buy':
+      case 'sale':
         return flagTradeForReview(this.prisma, id, reviewReason);
       case 'charge': {
         const { count } = await this.prisma.pendingCharge.updateMany({
@@ -1020,7 +1070,7 @@ export class WithdrawalReconcilerService {
    * row still pending with no provider id, so a webhook that lands first wins. Notifies after the commit.
    */
   private async failUnsentCryptoWithdrawal(row: CryptoRow): Promise<boolean> {
-    const claimed = await this.prisma.$transaction(async (tx) => {
+    const { claimed, sale } = await this.prisma.$transaction(async (tx) => {
       await lockCryptoWallet(tx, row.cryptoWalletId);
       const { count } = await tx.cryptoTransaction.updateMany({
         where: {
@@ -1035,9 +1085,17 @@ export class WithdrawalReconcilerService {
           idempotencyKey: null,
         },
       });
-      return count === 1;
+      // B26: a sale whose send never reached OpenXSwitch fails with it, in this transaction.
+      const sale =
+        count === 1 ? await applySaleSendOutcome(tx, row.id, 'failed') : null;
+      return { claimed: count === 1, sale };
     });
-    if (claimed) {
+    if (sale) {
+      await notifySaleSendOutcome(
+        { notifications: this.notifications, logger: this.logger },
+        sale,
+      );
+    } else if (claimed) {
       await bestEffort(
         this.logger,
         `Crypto withdrawal failure notification for ${row.id}`,
@@ -1089,6 +1147,47 @@ export class WithdrawalReconcilerService {
       };
     }
     return { kind: 'retry', action: 'left-open', detail: `status=${status}` };
+  }
+
+  // -------------------------------------------------------------------------------------------------------------------
+  // Quidax sales (B26)
+  // -------------------------------------------------------------------------------------------------------------------
+
+  /**
+   * Re-fetches the sell order and applies it through syncQuidaxSale, the webhook's own path. A sale Quidax has not
+   * finished after RECONCILE_MAX_ATTEMPTS looks goes to a person (never silently dropped): the crypto has left.
+   */
+  private async reconcileSaleRow(
+    row: CryptoTradeTransaction,
+    now: Date,
+  ): Promise<Verdict> {
+    const synced = await syncQuidaxSale(
+      {
+        prisma: this.prisma,
+        notifications: this.notifications,
+        logger: this.logger,
+        quidax: this.quidax,
+      },
+      row,
+      now,
+    );
+    if (synced.kind === 'unclear') {
+      return {
+        kind: 'retry',
+        action: 'left-unclear',
+        detail: `reason=${synced.reason}`,
+      };
+    }
+    const { state, moved, review } = synced.result;
+    if (review) return { kind: 'review', reason: review };
+    if (isFinalSaleState(state)) {
+      return {
+        kind: 'closed',
+        action: !moved ? 'already-closed' : finalSaleAction(state),
+        detail: `state=${state}`,
+      };
+    }
+    return { kind: 'retry', action: 'left-open', detail: `state=${state}` };
   }
 
   // -------------------------------------------------------------------------------------------------------------------
@@ -1196,6 +1295,29 @@ function finalBuyAction(
     default: {
       const unreachable: never = status;
       throw new Error(`Unhandled buy status ${String(unreachable)}`);
+    }
+  }
+}
+
+/** The run summary's word for a sale that just reached a final state. */
+function finalSaleAction(
+  state: CryptoSaleState,
+): 'completed' | 'failed' | 'refunded' {
+  switch (state) {
+    case CryptoSaleState.PAID_OUT:
+      return 'completed';
+    case CryptoSaleState.FAILED:
+      return 'failed';
+    case CryptoSaleState.REFUNDED:
+      return 'refunded';
+    case CryptoSaleState.SENDING:
+    case CryptoSaleState.CRYPTO_SENT:
+    case CryptoSaleState.QUIDAX_RECEIVED:
+    case CryptoSaleState.NEEDS_ATTENTION:
+      throw new Error(`Sale state ${state} is not final`);
+    default: {
+      const unreachable: never = state;
+      throw new Error(`Unhandled sale state ${String(unreachable)}`);
     }
   }
 }

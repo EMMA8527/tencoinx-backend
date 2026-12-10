@@ -44,6 +44,11 @@ import {
 } from './openxswitch-verified';
 import type { OpenXSwitchLib } from './openxswitchlib';
 import { walletForChain, type ChainDirectory } from './wallet-chain';
+import {
+  applySaleSendOutcome,
+  notifySaleSendOutcome,
+  type SaleSendResult,
+} from './crypto-sale';
 
 export type WebhookDeps = {
   prisma: PrismaService;
@@ -963,11 +968,37 @@ export async function applyWalletEvent(
       );
     }
 
-    return { kind: 'moved', transaction, ours: Boolean(existing) } as const;
+    // B26: a withdrawal that is a sale's send moves its sale in this transaction, under this wallet lock. Pending says
+    // nothing new (the sale is SENDING from the moment it is recorded).
+    let sale: SaleSendResult | null = null;
+    if (
+      existing &&
+      event.type === TransactionType.WITHDRAW &&
+      event.status !== CRYPTO_TX_STATUS.PENDING
+    ) {
+      sale = await applySaleSendOutcome(
+        tx,
+        transaction.id,
+        event.status === CRYPTO_TX_STATUS.SUCCESS ? 'succeeded' : 'failed',
+      );
+    }
+
+    return {
+      kind: 'moved',
+      transaction,
+      ours: Boolean(existing),
+      sale,
+    } as const;
   });
 
   if (result.kind !== 'moved') return result;
   const { transaction } = result;
+
+  // B26: a sale's send is told as the sale (crypto.sell.*), never as a withdrawal the customer did not ask for.
+  if (result.sale) {
+    await notifySaleSendOutcome({ notifications, logger }, result.sale);
+    return { kind: 'moved', transaction };
+  }
 
   const kind = notificationKind(event, result.ours);
   if (kind) {

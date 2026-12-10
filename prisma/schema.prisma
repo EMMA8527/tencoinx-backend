@@ -93,6 +93,20 @@ enum TransactionStatus {
   CANCELLED
 }
 
+/// B26 (D-011): where a crypto sale stands. Moves only forward (crypto-sale.ts has the transition table):
+/// SENDING (crypto recorded and sent to OpenXSwitch, not confirmed) -> CRYPTO_SENT (OpenXSwitch confirmed the send)
+/// -> QUIDAX_RECEIVED (Quidax has the crypto) -> NEEDS_ATTENTION (Quidax flagged it; a person chases it), and from any of
+/// those to one final state: PAID_OUT (Quidax paid the customer's bank), FAILED or REFUNDED.
+enum CryptoSaleState {
+  SENDING
+  CRYPTO_SENT
+  QUIDAX_RECEIVED
+  NEEDS_ATTENTION
+  PAID_OUT
+  FAILED
+  REFUNDED
+}
+
 enum TransactionMethod {
   BANK_TRANSFER
   MOBILE_MONEY
@@ -479,6 +493,8 @@ model PayoutAccount {
   user             User              @relation(fields: [userId], references: [id], onDelete: Restrict)
   paymentMethod    PaymentMethod     @relation(fields: [paymentMethodId], references: [id], onDelete: Restrict)
   fiatTransactions FiatTransaction[]
+  // B26: the sales paid out to this account (Quidax pays it directly; no ledger row).
+  cryptoSales      CryptoTradeTransaction[]
 
   @@index([userId, status])
   @@index([paymentMethodId])
@@ -702,6 +718,9 @@ model CryptoTransaction {
 
   cryptoWalletId String       @map("crypto_wallet_id") @db.Uuid
   cryptoWallet   CryptoWallet @relation(fields: [cryptoWalletId], references: [id], onDelete: Restrict)
+
+  // B26: set when this withdrawal is the send of a crypto sale (to Quidax's deposit address).
+  saleTrade CryptoTradeTransaction?
 
   @@unique([userId, idempotencyKey])
   @@index([userId, createdAt])
@@ -1321,6 +1340,17 @@ model CryptoTradeTransaction {
   userId String @map("user_id") @db.Uuid
   user   User   @relation(fields: [userId], references: [id], onDelete: Restrict)
 
+  // B26 (D-011): sales only (a hand-written CHECK keeps sale_state set exactly on SELL_CRYPTO rows). Quidax pays the
+  // customer's bank, so a sale never writes the fiat ledger; its crypto leaves through the locked withdrawal path, as the
+  // WITHDRAW row cryptoTransactionId names, written in the same transaction as this row. cryptoAmount is what Quidax must
+  // receive; cryptoSendAmount is what is sent and held (cryptoAmount + networkFee, OpenXSwitch takes the fee out of it).
+  saleState           CryptoSaleState?   @map("sale_state")
+  cryptoSendAmount    Decimal?           @map("crypto_send_amount") @db.Decimal(38, 18)
+  cryptoTransactionId String?            @unique @map("crypto_transaction_id") @db.Uuid
+  cryptoTransaction   CryptoTransaction? @relation(fields: [cryptoTransactionId], references: [id], onDelete: Restrict)
+  payoutAccountId     String?            @map("payout_account_id") @db.Uuid
+  payoutAccount       PayoutAccount?     @relation(fields: [payoutAccountId], references: [id], onDelete: Restrict)
+
   // Quidax's merchant_reference for the order. One order per reference: the webhook and the requery find the trade by it.
   @@unique([sequenceId])
   @@index([userId, createdAt])
@@ -1329,6 +1359,7 @@ model CryptoTradeTransaction {
   @@index([createdAt])
   // The requery's scan of open buys that are due (B70).
   @@index([type, status, needsReview, nextReconcileAt, id])
+  @@index([payoutAccountId])
   @@map("crypto_trade_transactions")
 }
 

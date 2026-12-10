@@ -16,6 +16,7 @@ import { OpenXSwitchChains } from '../../services/openxswitch/openxswitch-chains
 import { redactForLog } from '../../utils/text.util';
 import { handleOpenXSwitchWebhook } from '../crypto/lib/openxswitch-webhook';
 import { syncQuidaxBuy } from '../crypto/lib/quidax-buy';
+import { syncQuidaxSale } from '../crypto/lib/crypto-sale';
 import { CryptoBalanceRefreshProducer } from '../../queue/crypto-balance.producer';
 import type { OpenXSwitchLib } from '../crypto/lib/openxswitchlib';
 import { PayTxType } from '../pay/constants/pay.enums';
@@ -276,13 +277,25 @@ export class WebhookService {
    *
    * Answers: 200 once handled, already handled (event + public_id seen, per Quidax's guidance), not ours, or flagged for a
    * person; 503 when the re-fetch is unclear, so Quidax retries (5 attempts over about 15 minutes) and the requery keeps
-   * looking after that. Sell events are acknowledged and logged: the sell flow is not built (B26).
+   * looking after that.
+   *
+   * B26: sell_transaction.* events (processing, successful, failed) take the same path for sales: the order is
+   * re-fetched from GET off_ramp_transaction/{merchant reference} and applied by syncQuidaxSale, the sale requery's own
+   * path. The owner, amount, status and reference all come from that record and from OUR trade row, never the body.
    */
   async handleQuidaxWebhook(event: QuidaxWebhook) {
-    if (!event.event.startsWith('buy_transaction.')) {
+    const side: TransactionType | null = event.event.startsWith(
+      'buy_transaction.',
+    )
+      ? TransactionType.BUY_CRYPTO
+      : event.event.startsWith('sell_transaction.')
+        ? TransactionType.SELL_CRYPTO
+        : null;
+    if (!side) {
       this.logger.log(`[Quidax Webhook] ignored event=${event.event}`);
       return { message: 'Event ignored', event: event.event };
     }
+    const noun = side === TransactionType.BUY_CRYPTO ? 'buy' : 'sale';
 
     const subjectId =
       event.publicId ?? event.refundReference ?? event.merchantReference;
@@ -318,7 +331,7 @@ export class WebhookService {
       or.push({ sequenceId: event.merchantReference });
     if (event.publicId) or.push({ transactionId: event.publicId });
     const trade = await this.prisma.cryptoTradeTransaction.findFirst({
-      where: { OR: or, type: TransactionType.BUY_CRYPTO, provider: 'QUIDAX' },
+      where: { OR: or, type: side, provider: 'QUIDAX' },
     });
 
     if (!trade) {
@@ -326,23 +339,24 @@ export class WebhookService {
       // a person must match the money. Logged at error with the reference, then acknowledged. No receipt is written:
       // the trade row is committed after Quidax confirms the order, so an early event's retry must be handled in full.
       this.logger.error(
-        `[Quidax Webhook] ${event.event} for merchant_reference=${event.merchantReference ?? 'none'} public_id=${event.publicId ?? 'none'}: no buy of ours`,
+        `[Quidax Webhook] ${event.event} for merchant_reference=${event.merchantReference ?? 'none'} public_id=${event.publicId ?? 'none'}: no ${noun} of ours`,
       );
       return { message: 'Event ignored: no matching order' };
     }
 
-    const synced = await syncQuidaxBuy(
-      {
-        prisma: this.prisma,
-        notifications: this.notifications,
-        logger: this.logger,
-        quidax: this.quidax,
-      },
-      trade,
-    );
+    const deps = {
+      prisma: this.prisma,
+      notifications: this.notifications,
+      logger: this.logger,
+      quidax: this.quidax,
+    };
+    const synced =
+      side === TransactionType.BUY_CRYPTO
+        ? await syncQuidaxBuy(deps, trade)
+        : await syncQuidaxSale(deps, trade);
     if (synced.kind === 'unclear') {
       this.logger.warn(
-        `[Quidax Webhook] ${event.event} for buy ${trade.reference}: re-fetch unclear (${synced.reason}); asking Quidax to retry`,
+        `[Quidax Webhook] ${event.event} for ${noun} ${trade.reference}: re-fetch unclear (${synced.reason}); asking Quidax to retry`,
       );
       throw new ServiceUnavailableException(
         'Could not confirm this order with Quidax yet; please retry',

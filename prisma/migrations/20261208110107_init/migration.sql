@@ -38,6 +38,9 @@ CREATE TYPE "TransactionType" AS ENUM ('DEPOSIT', 'WITHDRAW', 'SEND', 'RECEIVE',
 CREATE TYPE "TransactionStatus" AS ENUM ('PENDING', 'PROCESSING', 'COMPLETED', 'FAILED', 'CANCELLED');
 
 -- CreateEnum
+CREATE TYPE "CryptoSaleState" AS ENUM ('SENDING', 'CRYPTO_SENT', 'QUIDAX_RECEIVED', 'NEEDS_ATTENTION', 'PAID_OUT', 'FAILED', 'REFUNDED');
+
+-- CreateEnum
 CREATE TYPE "TransactionMethod" AS ENUM ('BANK_TRANSFER', 'MOBILE_MONEY', 'TCX_USER');
 
 -- CreateEnum
@@ -844,6 +847,10 @@ CREATE TABLE "crypto_trade_transactions" (
     "created_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updated_at" TIMESTAMPTZ,
     "user_id" UUID NOT NULL,
+    "sale_state" "CryptoSaleState",
+    "crypto_send_amount" DECIMAL(38,18),
+    "crypto_transaction_id" UUID,
+    "payout_account_id" UUID,
 
     CONSTRAINT "crypto_trade_transactions_pkey" PRIMARY KEY ("id")
 );
@@ -1147,6 +1154,12 @@ CREATE INDEX "crypto_trade_transactions_created_at_idx" ON "crypto_trade_transac
 CREATE INDEX "crypto_trade_transactions_type_status_needs_review_next_rec_idx" ON "crypto_trade_transactions"("type", "status", "needs_review", "next_reconcile_at", "id");
 
 -- CreateIndex
+CREATE INDEX "crypto_trade_transactions_payout_account_id_idx" ON "crypto_trade_transactions"("payout_account_id");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "crypto_trade_transactions_crypto_transaction_id_key" ON "crypto_trade_transactions"("crypto_transaction_id");
+
+-- CreateIndex
 CREATE UNIQUE INDEX "crypto_trade_transactions_sequence_id_key" ON "crypto_trade_transactions"("sequence_id");
 
 -- CreateIndex
@@ -1276,6 +1289,12 @@ ALTER TABLE "tradeable_asset_blockchains" ADD CONSTRAINT "tradeable_asset_blockc
 ALTER TABLE "crypto_trade_transactions" ADD CONSTRAINT "crypto_trade_transactions_user_id_fkey" FOREIGN KEY ("user_id") REFERENCES "users"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
 
 -- AddForeignKey
+ALTER TABLE "crypto_trade_transactions" ADD CONSTRAINT "crypto_trade_transactions_crypto_transaction_id_fkey" FOREIGN KEY ("crypto_transaction_id") REFERENCES "crypto_transactions"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+
+-- AddForeignKey
+ALTER TABLE "crypto_trade_transactions" ADD CONSTRAINT "crypto_trade_transactions_payout_account_id_fkey" FOREIGN KEY ("payout_account_id") REFERENCES "payout_accounts"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+
+-- AddForeignKey
 ALTER TABLE "quidax_ramp_quotes" ADD CONSTRAINT "quidax_ramp_quotes_user_id_fkey" FOREIGN KEY ("user_id") REFERENCES "users"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 
@@ -1297,3 +1316,10 @@ ALTER TABLE "crypto_wallet_balances" ADD CONSTRAINT "crypto_wallet_balances_cano
 -- Written by hand (B74, M-2): a wallet's chain is stored lower case and trimmed, which the unique (user_id, chain) index
 -- relies on to stop a second wallet for one chain (schema.prisma, CryptoWallet).
 ALTER TABLE "crypto_wallets" ADD CONSTRAINT "crypto_wallets_chain_canonical_check" CHECK ("chain" = lower(btrim("chain")));
+
+-- Written by hand (B26, D-011): a sale state exists exactly on sales, and a sale always names the crypto send and the
+-- amount sent, which covers what Quidax must receive (schema.prisma, CryptoTradeTransaction; crypto-sale.ts).
+ALTER TABLE "crypto_trade_transactions" ADD CONSTRAINT "crypto_trade_transactions_sale_shape_check" CHECK (
+  ("type" = 'SELL_CRYPTO') = ("sale_state" IS NOT NULL)
+  AND ("sale_state" IS NULL OR ("crypto_transaction_id" IS NOT NULL AND "crypto_send_amount" IS NOT NULL AND "crypto_send_amount" >= "crypto_amount"))
+);

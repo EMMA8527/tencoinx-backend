@@ -261,6 +261,41 @@ export function tradeNotificationContent(
         'Crypto purchase failed',
         `Your order for ${decimalString(trade.cryptoAmount)} ${trade.cryptoCurrency} could not be completed. If you paid, the payment will be returned.`,
       );
+    case 'crypto.sell.initiated':
+      return tradeUpdate(
+        kind,
+        trade,
+        'Crypto sale started',
+        `We are sending ${decimalString(trade.cryptoAmount)} ${trade.cryptoCurrency} to our payout partner. ${decimalString(trade.fiatAmount, 2)} ${trade.fiatCurrency} will be paid to your bank account once it arrives.`,
+      );
+    case 'crypto.sell.processing':
+      return tradeUpdate(
+        kind,
+        trade,
+        'Crypto received',
+        `Your ${decimalString(trade.cryptoAmount)} ${trade.cryptoCurrency} has arrived. Your ${trade.fiatCurrency} payout is on its way to your bank account.`,
+      );
+    case 'crypto.sell.completed':
+      return tradeUpdate(
+        kind,
+        trade,
+        'Crypto sale completed',
+        `${decimalString(trade.fiatAmount, 2)} ${trade.fiatCurrency} has been paid to your bank account.`,
+      );
+    case 'crypto.sell.failed':
+      return tradeUpdate(
+        kind,
+        trade,
+        'Crypto sale failed',
+        `Your sale of ${decimalString(trade.cryptoAmount)} ${trade.cryptoCurrency} could not be completed. Any crypto that left your wallet will be returned to it.`,
+      );
+    case 'crypto.sell.refunded':
+      return tradeUpdate(
+        kind,
+        trade,
+        'Crypto sale refunded',
+        `Your sale of ${decimalString(trade.cryptoAmount)} ${trade.cryptoCurrency} was refunded. The crypto is being returned to your wallet.`,
+      );
     default: {
       const unreachable: never = kind;
       throw new Error(`Unhandled trade notification ${String(unreachable)}`);

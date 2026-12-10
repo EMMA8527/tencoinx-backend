@@ -14,6 +14,8 @@ import {
   QuidaxCustomer,
   QuidaxNetwork,
   QuidaxOffRampConfirmation,
+  QuidaxOffRampLookup,
+  QuidaxOffRampRecord,
   QuidaxOnRampConfirmation,
   QuidaxOnRampLookup,
   QuidaxOnRampRecord,
@@ -53,6 +55,40 @@ interface QuidaxConfig {
  * webhooks). Bounded below that, so a slow lookup ends as "unclear" (503, Quidax retries) rather than a timed-out delivery.
  */
 const ON_RAMP_LOOKUP_TIMEOUT_MS = 7_000;
+
+/**
+ * A Quidax call that failed. `providerStatus` is Quidax's HTTP status when it answered (undefined for a network error or
+ * a timeout), so a caller can tell a definite refusal from an unclear outcome. Still a 502 to the client by default.
+ */
+export class QuidaxRequestError extends BadGatewayException {
+  constructor(
+    message: string,
+    readonly providerStatus: number | undefined,
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * B26: Quidax refused to attach the payout account because its resolved name is not the customer's name
+ * (POST .../bank_account answers 400 "Name does not match"). The customer's to fix, so a 400 with a clear message.
+ */
+export class QuidaxNameMismatchException extends BadRequestException {
+  constructor() {
+    super(
+      'The name on this bank account does not match your verified name. Choose an account in your own name.',
+    );
+  }
+}
+
+/** The customer details Quidax takes with an order. Quidax compares the payout account's name against them. */
+export function quidaxCustomerFromUser(user: User): QuidaxCustomer {
+  return {
+    email: user.email,
+    first_name: user.firstName,
+    last_name: user.lastName,
+  };
+}
 
 @Injectable()
 export class QuidaxService {
@@ -99,25 +135,28 @@ export class QuidaxService {
     );
   }
 
-  async initiateSell(
-    input: {
-      amount: number;
-      token: string;
-      currency: string;
-      network: string;
-      merchantReference: string;
-    },
-    user: User,
-  ): Promise<QuidaxRampResponse> {
+  /**
+   * Places an off-ramp (sell) order. `amount` is the exact crypto amount as a plain decimal string (never a float): Quidax
+   * expects exactly this amount at the deposit address. `customer` is whom Quidax compares the payout account's name
+   * against: a sale passes the customer's verified (KYC) name, never one the client typed.
+   */
+  async initiateSell(input: {
+    amount: string;
+    token: string;
+    currency: string;
+    network: string;
+    merchantReference: string;
+    customer: QuidaxCustomer;
+  }): Promise<QuidaxRampResponse> {
     this.assertNgnCurrency(input.currency);
     return this.initiate(
       '/api/v1/merchants/custodial/off_ramp_transactions/initiate',
       {
         from_currency: input.token.toLowerCase(),
         to_currency: input.currency.toLowerCase(),
-        from_amount: String(input.amount),
+        from_amount: input.amount,
         network: this.resolveNetwork(input.network),
-        customer: this.customerDetails(user),
+        customer: input.customer,
         merchant_reference: input.merchantReference,
       },
     );
@@ -154,9 +193,39 @@ export class QuidaxService {
    * Never throws: a 404 with Quidax's own `not_found` body is "not-found"; any other failure, or an answer missing a field
    * we act on, is "unclear" and is looked at again later. O(1) beyond the one call.
    */
-  async getOnRampTransaction(
+  getOnRampTransaction(merchantReference: string): Promise<QuidaxOnRampLookup> {
+    return this.fetchRampOrder(
+      `/api/v1/merchants/on_ramp_transaction/${encodeURIComponent(merchantReference)}`,
+      merchantReference,
+      parseOnRampRecord,
+    );
+  }
+
+  /**
+   * B26: re-fetches a sell order by our merchant reference. The documented requery path is
+   * GET /api/v1/merchants/off_ramp_transaction/{merchant_reference} (singular, no `custodial` segment, like the on-ramp
+   * one): docs.quidax.io/reference/fetch-off-ramp-transaction and the NGN sell guide. Same contract as the buy lookup.
+   */
+  getOffRampTransaction(
     merchantReference: string,
-  ): Promise<QuidaxOnRampLookup> {
+  ): Promise<QuidaxOffRampLookup> {
+    return this.fetchRampOrder(
+      `/api/v1/merchants/off_ramp_transaction/${encodeURIComponent(merchantReference)}`,
+      merchantReference,
+      parseOffRampRecord,
+    );
+  }
+
+  /** One Ramp order by merchant reference, parsed by `parse`. Never throws. O(1) beyond the one call. */
+  private async fetchRampOrder<R extends { merchantReference: string }>(
+    path: string,
+    merchantReference: string,
+    parse: (value: unknown) => R | null,
+  ): Promise<
+    | { kind: 'found'; record: R }
+    | { kind: 'not-found' }
+    | { kind: 'unclear'; reason: string }
+  > {
     let config: QuidaxConfig;
     try {
       config = await this.getConfig();
@@ -165,10 +234,10 @@ export class QuidaxService {
     }
     let payload: unknown;
     try {
-      payload = await this.client.get<unknown>(
-        `/api/v1/merchants/on_ramp_transaction/${encodeURIComponent(merchantReference)}`,
-        { headers: this.headers(config), timeout: ON_RAMP_LOOKUP_TIMEOUT_MS },
-      );
+      payload = await this.client.get<unknown>(path, {
+        headers: this.headers(config),
+        timeout: ON_RAMP_LOOKUP_TIMEOUT_MS,
+      });
     } catch (error: unknown) {
       // HttpClient rejects with { status, message }, where message is the response body.
       const status = isRecord(error) ? error.status : undefined;
@@ -186,9 +255,7 @@ export class QuidaxService {
       };
     }
     const record =
-      isRecord(payload) && payload.status === 'ok'
-        ? parseOnRampRecord(payload.data)
-        : null;
+      isRecord(payload) && payload.status === 'ok' ? parse(payload.data) : null;
     if (!record) return { kind: 'unclear', reason: 'unreadable-order' };
     if (record.merchantReference !== merchantReference) {
       // The path names the order; any other answer is not this order's.
@@ -231,22 +298,39 @@ export class QuidaxService {
     return bank.code;
   }
 
+  /**
+   * Attaches the payout bank account to a sell order. Quidax resolves the account's name and refuses (400 "Name does not
+   * match") when it is not the customer's name given at initiate: that refusal is a QuidaxNameMismatchException.
+   */
   async addOffRampBankAccount(
     merchantReference: string,
     bankCode: string,
     accountNumber: string,
+    currency = 'ngn',
   ): Promise<QuidaxResourceResponse<QuidaxPayoutAccount>> {
-    const response = await this.request<
-      QuidaxResourceResponse<QuidaxPayoutAccount>
-    >(
-      'POST',
-      `/api/v1/merchants/custodial/off_ramp_transactions/${encodeURIComponent(merchantReference)}/bank_account`,
-      {
-        currency_code: 'ngn',
-        bank_code: bankCode,
-        account_number: accountNumber,
-      },
-    );
+    let response: QuidaxResourceResponse<QuidaxPayoutAccount>;
+    try {
+      response = await this.request<
+        QuidaxResourceResponse<QuidaxPayoutAccount>
+      >(
+        'POST',
+        `/api/v1/merchants/custodial/off_ramp_transactions/${encodeURIComponent(merchantReference)}/bank_account`,
+        {
+          currency_code: currency.toLowerCase(),
+          bank_code: bankCode,
+          account_number: accountNumber,
+        },
+      );
+    } catch (error) {
+      if (
+        error instanceof QuidaxRequestError &&
+        error.providerStatus === 400 &&
+        /name does not match/i.test(error.message)
+      ) {
+        throw new QuidaxNameMismatchException();
+      }
+      throw error;
+    }
     this.assertSuccess(response);
     if (
       !response.data.metadata?.account_name ||
@@ -283,11 +367,7 @@ export class QuidaxService {
   }
 
   private customerDetails(user: User): QuidaxCustomer {
-    return {
-      email: user.email,
-      first_name: user.firstName,
-      last_name: user.lastName,
-    };
+    return quidaxCustomerFromUser(user);
   }
 
   private assertNgnCurrency(currency: string): void {
@@ -332,10 +412,14 @@ export class QuidaxService {
         : await this.client.post<T>(path, body, requestConfig);
     } catch (error: unknown) {
       const message = this.getErrorMessage(error) || 'Quidax request failed';
+      const status =
+        isRecord(error) && typeof error.status === 'number'
+          ? error.status
+          : undefined;
       this.logger.error(
-        `Quidax ${method} request failed: ${redactForLog(message)}`,
+        `Quidax ${method} request failed (${status ?? 'no answer'}): ${redactForLog(message)}`,
       );
-      throw new BadGatewayException(message);
+      throw new QuidaxRequestError(message, status);
     }
   }
 
@@ -461,6 +545,58 @@ export function parseOnRampRecord(value: unknown): QuidaxOnRampRecord | null {
     fiatDeposit: deposit && {
       status: text(deposit.status)?.toLowerCase() ?? null,
       amount: amount(deposit.amount),
+    },
+  };
+}
+
+/**
+ * B26: the fields of an off-ramp order we act on, checked; null when any required one is missing or malformed. Pure,
+ * O(1). Statuses and currencies are lower-cased, as for buys. Field names from the fetch-off-ramp-transaction reference
+ * and the sell webhook samples (crypto_deposit { status, amount, txid }, fiat_payout { status, amount, currency }).
+ */
+export function parseOffRampRecord(value: unknown): QuidaxOffRampRecord | null {
+  if (!isRecord(value)) return null;
+  const publicId = text(value.public_id);
+  const merchantReference = text(value.merchant_reference);
+  const status = text(value.status)?.toLowerCase() ?? null;
+  const mode = text(value.mode)?.toLowerCase() ?? null;
+  const fromCurrency = text(value.from_currency)?.toLowerCase() ?? null;
+  const toCurrency = text(value.to_currency)?.toLowerCase() ?? null;
+  const fromAmount = amount(value.from_amount);
+  const toAmount = amount(value.to_amount);
+  if (
+    !publicId ||
+    !merchantReference ||
+    !status ||
+    !mode ||
+    !fromCurrency ||
+    !toCurrency ||
+    !fromAmount ||
+    !toAmount
+  ) {
+    return null;
+  }
+  const deposit = isRecord(value.crypto_deposit) ? value.crypto_deposit : null;
+  const payout = isRecord(value.fiat_payout) ? value.fiat_payout : null;
+  return {
+    publicId,
+    merchantReference,
+    status,
+    mode,
+    fromCurrency,
+    toCurrency,
+    fromAmount,
+    toAmount,
+    errorMessage: text(value.error_message),
+    cryptoDeposit: deposit && {
+      status: text(deposit.status)?.toLowerCase() ?? null,
+      amount: amount(deposit.amount),
+      txid: text(deposit.txid),
+    },
+    fiatPayout: payout && {
+      status: text(payout.status)?.toLowerCase() ?? null,
+      amount: amount(payout.amount),
+      currency: text(payout.currency)?.toLowerCase() ?? null,
     },
   };
 }

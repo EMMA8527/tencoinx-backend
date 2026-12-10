@@ -295,7 +295,10 @@ let baseUrl;
 const signInCodes = new Map(); // email -> code
 const smsCodes = new Map(); // phone -> code
 const oxs = { withdrawCalls: [], withdrawMode: 'accept', withdrawDelayMs: 0, ledger: [], balances: [], listCalls: [], listMode: 'normal', apiKey: null, getFails: new Map(), getAnswers: new Map() };
-const quidax = { initiateCalls: 0, confirmedRefs: [], buyCurrencies: [], buyCurrencyOverride: null, orders: new Map(), getCalls: [], getFails: null };
+const quidax = { initiateCalls: 0, confirmedRefs: [], buyCurrencies: [], buyCurrencyOverride: null, orders: new Map(), getCalls: [], getFails: null,
+  // B26 sales: every initiateSell input, every bank-account attach, the name Quidax resolves per account number (default
+  // 'E2E Tester'), the deposit address answer, and Quidax's sell orders (merchant reference -> GET off_ramp_transaction).
+  sellInits: [], bankAttaches: [], accountNames: new Map(), sellConfirm: null, sellOrders: new Map() };
 const notifyEvents = []; // every NotificationService.notify event, in order
 const fcm = { sent: [], deadTokens: new Set(), failAll: false }; // the FCM stub (PushService.messaging)
 let dojahEntity = null;
@@ -510,23 +513,27 @@ async function boot() {
     blockchain_fee: '0.000000000000000001',
   });
   qdx.initiateBuy = async (input) => { quidax.initiateCalls++; quidax.buyCurrencies.push(input.currency); return { status: 'ok', message: 'ok', data: rampTransaction(input, 'buy') }; };
-  qdx.initiateSell = async (input) => { quidax.initiateCalls++; return { status: 'ok', message: 'ok', data: rampTransaction(input, 'sell') }; };
+  qdx.initiateSell = async (input) => { quidax.initiateCalls++; quidax.sellInits.push(input); return { status: 'ok', message: 'ok', data: rampTransaction(input, 'sell') }; };
   qdx.confirmBuy = async (ref) => (quidax.confirmedRefs.push(ref), { status: 'ok', message: 'ok', data: { public_id: ref, account_name: 'Quidax Collections', account_number: '9900112233', bank_name: 'Test Bank', reference: `PAY-${ref.slice(-8)}`, amount: '16000', amount_expected: '16050', processor_fee: '50' } });
   qdx.resolveBankCode = async () => '058';
   // B70 requery: GET /api/v1/merchants/on_ramp_transaction/{merchant_reference}, at the HTTP client, so the app's parsing
   // and checks run. quidax.orders: merchant reference -> Quidax's record; quidax.getFails: the error to throw instead.
   qdx.client.get = async (urlPath, config) => {
-    const match = /^\/api\/v1\/merchants\/on_ramp_transaction\/(.+)$/.exec(urlPath);
+    // B26: GET /api/v1/merchants/off_ramp_transaction/{merchant_reference} answers from quidax.sellOrders.
+    const match = /^\/api\/v1\/merchants\/(on|off)_ramp_transaction\/(.+)$/.exec(urlPath);
     if (!match) throw { status: 404, message: { status: 'not_found', message: 'Not found', data: null } };
-    const ref = decodeURIComponent(match[1]);
-    quidax.getCalls.push({ ref, privateKey: config?.headers?.['x-private-key'] });
+    const ref = decodeURIComponent(match[2]);
+    quidax.getCalls.push({ ref, side: match[1] === 'on' ? 'buy' : 'sell', privateKey: config?.headers?.['x-private-key'] });
     if (quidax.getFails) throw quidax.getFails;
-    const order = quidax.orders.get(ref);
+    const order = (match[1] === 'on' ? quidax.orders : quidax.sellOrders).get(ref);
     if (!order) throw { status: 404, message: { status: 'not_found', message: 'Transaction not found', data: null } };
     return { status: 'ok', message: 'Transaction found', data: order };
   };
-  qdx.addOffRampBankAccount = async (ref, bankCode, accountNumber) => ({ status: 'ok', message: 'ok', data: { public_id: `acct-${ref}`, metadata: { account_number: accountNumber, bank_code: bankCode, account_name: 'Test Customer' }, status: 'active' } });
-  qdx.confirmSell = async (ref) => ({ status: 'ok', message: 'ok', data: { id: ref, address: 'TQuidaxSettlementAddr', tag: null, network: 'trc20', currency: 'usdt', status: 'assigned' } });
+  qdx.addOffRampBankAccount = async (ref, bankCode, accountNumber, currency) => {
+    quidax.bankAttaches.push({ ref, bankCode, accountNumber, currency });
+    return { status: 'ok', message: 'ok', data: { public_id: `acct-${ref}`, metadata: { account_number: accountNumber, bank_code: bankCode, account_name: quidax.accountNames.get(accountNumber) ?? 'E2E Tester' }, status: 'active' } };
+  };
+  qdx.confirmSell = async (ref) => ({ status: 'ok', message: 'ok', data: { id: ref, address: 'TQuidaxSettlementAddr', tag: null, network: 'trc20', currency: 'usdt', status: 'assigned', ...(quidax.sellConfirm ?? {}) } });
 
   await app.listen(0, '127.0.0.1');
   baseUrl = `http://127.0.0.1:${app.getHttpServer().address().port}/api`;
@@ -1663,11 +1670,16 @@ async function main() {
     { statuses: racing.map((r) => r.status), confirmed, raceQuote: raceQuote?.merchantReference, initiated: quidax.initiateCalls - initiateBefore });
 
     await prisma.cryptoWalletAsset.updateMany({ where: { cryptoWalletId: wallet.id }, data: { balance: '30' } });
+    // B26: a sale needs a verified identity whose name the payout account carries (addPayoutAccount: 'E2E Tester'), and
+    // takes the crypto withdrawal slot like any withdrawal.
+    await prisma.userProfile.update({ where: { userId: alice.userId }, data: { identityVerified: true, identityVerifiedName: 'E2E Tester' } });
+    await addPayoutAccount(alice.userId);
+    await resetLimits();
     const pendingHeld = await prisma.cryptoTransaction.aggregate({ where: { cryptoWalletId: wallet.id, type: 'WITHDRAW', status: 'pending' }, _sum: { amount: true } });
     const sellTooMuch = await api('POST', '/crypto/sell', { token: alice.token, body: { idempotencyKey: randomUUID(), amount: 30, token: 'USDT', network: 'tron', pin: PIN } });
-    check('a sell counts pending withdrawals against the balance', pendingHeld._sum.amount?.greaterThan(0) && sellTooMuch.status === 400, { held: String(pendingHeld._sum.amount), sellTooMuch });
-    await addPayoutAccount(alice.userId);
+    check('a sell counts pending withdrawals against the balance', pendingHeld._sum.amount?.greaterThan(0) && sellTooMuch.status === 400 && /Insufficient balance/.test(sellTooMuch.body.message), { held: String(pendingHeld._sum.amount), sellTooMuch });
     await prisma.cryptoWalletAsset.updateMany({ where: { cryptoWalletId: wallet.id }, data: { balance: '500' } });
+    await resetLimits();
     const sell = await api('POST', '/crypto/sell', { token: alice.token, body: { idempotencyKey: randomUUID(), amount: 15, token: 'USDT', network: 'tron', pin: PIN } });
     check('a sell order is placed', sell.status === 201 || sell.status === 200, sell);
     const history = await api('GET', '/crypto/trade-transactions?limit=abc', { token: alice.token });
@@ -4525,6 +4537,8 @@ async function main() {
     const limWallet = await prisma.cryptoWallet.findFirstOrThrow({ where: { userId: lim.userId, chain: 'tron' } });
     await prisma.cryptoWalletAsset.create({ data: { userId: lim.userId, cryptoWalletId: limWallet.id, ticker: 'USDT-tron', tokenName: 'Tether', tokenSymbol: 'USDT', chain: 'tron', decimals: 6, balance: '100', balanceAsOf: new Date() } });
     await addPayoutAccount(lim.userId);
+    await prisma.userProfile.update({ where: { userId: lim.userId }, data: { identityVerified: true, identityVerifiedName: 'Tester E2E' } });
+    await resetLimits();
     const sold = await api('POST', '/crypto/sell', { token: lim.token, body: { idempotencyKey: randomUUID(), amount: 15, token: 'USDT', network: 'tron', pin: PIN } });
     const soldTrade = await prisma.cryptoTradeTransaction.findFirst({ where: { userId: lim.userId, type: 'SELL_CRYPTO' } });
     check('B75: a sell is placed in the wallet currency (NGN) though the display currency is GHS', sold.status === 201 && soldTrade?.fiatCurrency === 'NGN', { sold: sold.body, fiatCurrency: soldTrade?.fiatCurrency });
@@ -4540,6 +4554,402 @@ async function main() {
     const ngnBought = (await prisma.cryptoTradeTransaction.aggregate({ where: { userId: lim.userId, type: 'BUY_CRYPTO', fiatCurrency: 'NGN', status: { notIn: ['FAILED', 'CANCELLED'] } }, _sum: { fiatAmount: true } }))._sum.fiatAmount ?? new Prisma.Decimal(0);
     check('B31: the trade summary keeps NGN and GHS apart: totalSent is the NGN buys only, byCurrency carries each currency exactly; failed and cancelled trades are left out', summary.status === 200 && analytics.currency === 'NGN' && analytics.totalSent === ngnBought.toNumber() && analytics.byCurrency.GHS?.sent === '777' && analytics.byCurrency.NGN.received === soldTrade.fiatAmount.toString(), analytics);
     await prisma.userProfile.update({ where: { userId: lim.userId }, data: { defaultCurrency: 'NGN' } });
+  });
+
+  await section('B26: crypto sale through Quidax (D-011): gross-up, no ledger, name rule, chain rules (B95), signed sell webhooks, monotonic state, requery, failed sends, idempotency', async () => {
+    const sale = dist('modules/crypto/lib/crypto-sale');
+    const { buildChainIndex } = dist('services/openxswitch/openxswitch-chains');
+    const { QuidaxService: RealQuidax } = dist('services/quidax/quidax.service');
+    const reconciler = app.get(WithdrawalReconcilerService, { strict: false });
+    const chainsService = app.get(OpenXSwitchChains);
+    const qdx = app.get(QuidaxService);
+    const D = (v) => new Prisma.Decimal(v);
+    // Exact reference arithmetic for the properties: Prisma.Decimal itself rounds to 20 significant digits.
+    const X = Prisma.Decimal.clone({ precision: 100 });
+    const finer = (value, places) => (places === 0 ? `${value.toFixed(0)}.1` : `${value.toFixed(places)}1`);
+
+    // ---- Properties of the pure rules (seeded, so a failure reproduces) ----
+    let seed = 0x2b26;
+    const rnd = () => { seed |= 0; seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+    const int = (n) => Math.floor(rnd() * n);
+    const decimalOf = (places) => { const units = `${1 + int(1e9)}${int(1e6)}`; const raw = units.padStart(places + 1, '0'); return D(places ? `${raw.slice(0, -places)}.${raw.slice(-places)}` : raw); };
+    let grossBad = []; let refusedBad = [];
+    for (let i = 0; i < 4000; i++) {
+      const decimals = int(19);
+      const amount = decimalOf(int(decimals + 1));
+      const fee = int(10) === 0 ? D(0) : decimalOf(int(decimals + 1));
+      const g = sale.grossUpForNetworkFee({ amount, fee: fee.toFixed(), feeToken: int(2) ? 'usdt' : null, token: 'USDT', decimals });
+      const exactSum = new X(amount.toFixed()).plus(fee.toFixed());
+      if (g.kind !== 'ok' || g.send.toFixed() !== exactSum.toFixed() || new X(g.send.toFixed()).minus(g.fee.toFixed()).toFixed() !== amount.toFixed() || g.send.decimalPlaces() > decimals || g.send.lessThan(amount) || !g.fee.equals(fee)) grossBad.push({ amount: amount.toFixed(), fee: fee.toFixed(), decimals, g });
+      // Refusals: a fee finer than the token, in another token, unreadable, or an amount finer than the token.
+      const fine = sale.grossUpForNetworkFee({ amount, fee: finer(fee, decimals), feeToken: 'USDT', token: 'USDT', decimals });
+      const other = sale.grossUpForNetworkFee({ amount, fee: fee.toFixed(), feeToken: 'TRX', token: 'USDT', decimals });
+      const junk = sale.grossUpForNetworkFee({ amount, fee: ['-1', '1e3', '0x10', 'NaN', '', ' '][int(6)], feeToken: 'USDT', token: 'USDT', decimals });
+      const finerAmount = sale.grossUpForNetworkFee({ amount: D(finer(amount, decimals)), fee: fee.toFixed(), feeToken: 'USDT', token: 'USDT', decimals });
+      if (fine.reason !== 'fee-not-representable' || other.reason !== 'fee-token-differs' || junk.reason !== 'fee-unreadable' || finerAmount.reason !== 'amount-precision') refusedBad.push({ fine, other, junk, finerAmount, decimals });
+    }
+    check('B26 property (4000 cases): gross-up sends exactly amount + fee at token precision; send - fee = amount; the fee is the quoted fee', grossBad.length === 0, grossBad.slice(0, 3));
+    check('B26 property (4000 cases): gross-up refuses a fee finer than the token, a fee in another token, an unreadable fee, an amount finer than the token', refusedBad.length === 0, refusedBad.slice(0, 3));
+
+    const WORDS = ['ada', 'obi', 'chukwuemeka', 'ngozi', 'oluwaseun', 'adebayo', 'fatima', 'bello', 'john', 'doe', 'ifeoma', 'okafor'];
+    const shuffle = (xs) => { const a = [...xs]; for (let i = a.length - 1; i > 0; i--) { const j = int(i + 1); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+    const styled = (tokens) => shuffle(tokens).map((t) => (int(2) ? t.toUpperCase() : t[0].toUpperCase() + t.slice(1))).join(int(2) ? ' ' : ',  ');
+    let nameBad = [];
+    for (let i = 0; i < 3000; i++) {
+      const base = shuffle(WORDS).slice(0, 2 + int(2));
+      const extra = WORDS.filter((w) => !base.includes(w));
+      const one = [...base, extra[0]];
+      const two = [...base, extra[0], extra[1]];
+      const disjoint = extra.slice(2, 2 + base.length);
+      const cases = [
+        [styled(base), styled(base), true], // reorder, case, separators
+        [styled(base), styled(one), true], // one middle name more
+        [styled(one), styled(base), true], // symmetric
+        [styled(base), styled(two), false], // two names more: a business name around it
+        [styled(base), styled(disjoint), false],
+        [styled(base), styled([base[0]]), false], // a lone first name
+        [styled(base), '', false],
+        ['', '', false],
+      ];
+      for (const [a, b, want] of cases) if (sale.namesMatch(a, b) !== want) nameBad.push({ a, b, want });
+    }
+    check('B26 property (3000 cases): the name rule ignores order, case and punctuation, allows one middle name, refuses two extra names, a lone first name, disjoint and empty names', nameBad.length === 0, nameBad.slice(0, 5));
+    check('B26: the name rule folds accents (Adébáyọ̀ Ọ̀kàfọ̀ = ADEBAYO OKAFO) and treats one-word names as exact only', sale.namesMatch('Adébáyọ̀ Ọ̀kàfọ̀', 'OKAFO ADEBAYO') && sale.namesMatch('Madonna', 'MADONNA') && !sale.namesMatch('Madonna', 'Madonna Ciccone'));
+
+    const STATES = ['SENDING', 'CRYPTO_SENT', 'QUIDAX_RECEIVED', 'NEEDS_ATTENTION', 'PAID_OUT', 'FAILED', 'REFUNDED'];
+    let machineBad = [];
+    for (let i = 0; i < 3000; i++) {
+      let state = 'SENDING';
+      for (let step = 0; step < 8; step++) {
+        const cause = ['quidax', 'send-succeeded', 'send-failed'][int(3)];
+        const target = STATES[int(STATES.length)];
+        const next = sale.saleStatesMovableTo(target, cause).includes(state) ? target : state;
+        if (sale.SALE_RANK[next] < sale.SALE_RANK[state] || (sale.isFinalSaleState(state) && next !== state)
+          || (cause === 'send-succeeded' && next !== state && !(state === 'SENDING' && next === 'CRYPTO_SENT'))
+          || (cause === 'send-failed' && next !== state && !(next === 'FAILED' && ['SENDING', 'CRYPTO_SENT'].includes(state)))) {
+          machineBad.push({ state, cause, target, next });
+        }
+        state = next;
+      }
+    }
+    check('B26 property (3000 random event sequences): a sale state never moves back, a final state never changes, a send outcome moves only SENDING (success) or SENDING/CRYPTO_SENT (failure)', machineBad.length === 0, machineBad.slice(0, 3));
+
+    // ---- The API ----
+    await resetLimits();
+    // Everything already open stays out of this section's reconciler runs.
+    await prisma.cryptoTransaction.updateMany({ where: { type: 'WITHDRAW', status: 'pending', needsReview: false }, data: { needsReview: true, reviewReason: 'e2e-parked' } });
+    await prisma.cryptoTradeTransaction.updateMany({ where: { status: { in: ['PENDING', 'PROCESSING'] }, needsReview: false }, data: { needsReview: true, reviewReason: 'e2e-parked' } });
+    const fiatRowsBefore = await prisma.fiatTransaction.count();
+    const ledgerRowsBefore = await prisma.fiatBalanceHistory.count();
+    const ledgerBefore = await ledgerViolations();
+
+    let accountCounter = 0;
+    const seller = async (name, { kycName = 'Ada Obi', accountName = 'OBI ADA', balance = '1000' } = {}) => {
+      const who = await signUpAndIn(name, 'ng_ngn');
+      await prisma.userProfile.update({ where: { userId: who.userId }, data: { identityVerified: true, identityVerifiedName: kycName } });
+      const walletId = `oxs-wallet-b26-${randomUUID().slice(0, 8)}`;
+      const w = await prisma.cryptoWallet.create({ data: { userId: who.userId, refId: `ref-${walletId}`, walletId, chain: 'tron', protocol: 'TRC20', address: `T${walletId.replace(/-/g, '')}` } });
+      await prisma.cryptoWalletAsset.create({ data: { userId: who.userId, cryptoWalletId: w.id, ticker: 'USDT-tron', tokenName: 'Tether', tokenSymbol: 'USDT', chain: 'tron', decimals: 6, balance, balanceAsOf: new Date('2026-01-01T00:00:00Z') } });
+      const method = await prisma.paymentMethod.findFirstOrThrow();
+      accountCounter += 1;
+      const accountNumber = `20${String(26_000_000 + accountCounter).padStart(8, '0')}`;
+      const account = await prisma.payoutAccount.create({ data: { userId: who.userId, paymentMethodId: method.id, accountName, accountNumber, bankName: 'Test Bank', bankCode: '058', currencyCode: 'NGN', countryCode: 'NG', isVerified: true, isDefault: true } });
+      quidax.accountNames.set(accountNumber, accountName);
+      return { ...who, wallet: w, account };
+    };
+    const sell = (who, body = {}) => api('POST', '/crypto/sell', { token: who.token, body: { idempotencyKey: randomUUID(), amount: 15, token: 'USDT', network: 'tron', pin: PIN, ...body } });
+    const tradeOf = (response) => prisma.cryptoTradeTransaction.findFirst({ where: { reference: response.body?.data?.reference ?? '-' }, include: { cryptoTransaction: true } });
+    const fresh = (trade) => prisma.cryptoTradeTransaction.findUniqueOrThrow({ where: { id: trade.id }, include: { cryptoTransaction: true } });
+    const held = async (who) => (await prisma.cryptoTransaction.aggregate({ where: { cryptoWalletId: who.wallet.id, type: 'WITHDRAW', status: 'pending' }, _sum: { amount: true } }))._sum.amount ?? D(0);
+    const sellOrder = (trade, status, extra = {}) => quidax.sellOrders.set(trade.sequenceId, {
+      public_id: trade.transactionId, merchant_reference: trade.sequenceId, mode: 'sell', status, from_currency: 'usdt', to_currency: 'ngn',
+      from_amount: trade.cryptoAmount.toFixed(), to_amount: trade.fiatAmount.toFixed(), network: 'trc20', error_message: null,
+      crypto_deposit: null, fiat_payout: null, created_at: trade.createdAt.toISOString(), updated_at: new Date().toISOString(), ...extra,
+    });
+    /** A sell webhook body naming the trade; its other facts are deliberately wrong (only the re-fetched order counts). */
+    const sellEvent = (trade, name, data = {}) => ({ event: name, data: { public_id: trade.transactionId, merchant_reference: trade.sequenceId, mode: 'sell', status: 'completed', from_amount: '0.0001', to_amount: '99999999', ...data } });
+    const notified = (from, kind, trade) => notifyEvents.slice(from).filter((e) => e.kind === kind && e.tradeId === trade.id).length;
+    /** OpenXSwitch's own record of a sale's send, and its signed webhook naming it. */
+    const sendOutcome = async (trade, status, balance) => {
+      const row = trade.cryptoTransaction;
+      const id = row.providerTransactionId;
+      const at = oxs.ledger.findIndex((t) => t.id === id); if (at >= 0) oxs.ledger.splice(at, 1);
+      oxs.ledger.push({ id, refId: row.reference, idempotencyKey: row.id, walletId: (await prisma.cryptoWallet.findUnique({ where: { id: row.cryptoWalletId } })).walletId, txType: 'outgoing', status,
+        tokenSymbol: 'USDT', tokenName: 'Tether', isNative: false, decimals: 6, blockchain: 'tron', amount: { formatted: row.amount.toFixed(), raw: '1' }, totalAmount: null,
+        totalFee: { formatted: '1', raw: '1000000' }, txHash: `0x${status}${randomUUID().slice(0, 6)}`, confirmation: '20', confirmed: status === 'success', confirmedAt: '2026-12-11T10:00:00.000Z' });
+      const walletId = oxs.ledger.at(-1).walletId;
+      for (let i = oxs.balances.length - 1; i >= 0; i--) if (oxs.balances[i].walletId === walletId) oxs.balances.splice(i, 1);
+      oxs.balances.push({ walletId, token: { symbol: 'USDT', blockchain: 'tron', decimals: 6 }, amount: { formatted: balance, raw: '1' }, environment: 'test', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+      return openxswitchWebhook({ requestId: '', method: status === 'success' ? 'wallets:withdraw.success' : 'wallets:withdraw.failed', params: { id, status: 'success', amount: { value: '999', rawValue: '1' } } });
+    };
+
+    // Happy path. The network is named by its display name ("Tron"): B95 resolves it to the slug.
+    const ada = await seller('b26_ada');
+    const initsBefore = quidax.sellInits.length;
+    const sendsBefore = oxs.withdrawCalls.length;
+    const evStart = notifyEvents.length;
+    const first = await sell(ada, { network: 'Tron', amount: 15 });
+    const t1 = await tradeOf(first);
+    const send1 = oxs.withdrawCalls.slice(sendsBefore);
+    const init1 = quidax.sellInits.slice(initsBefore);
+    check('B26 happy path: 201, SENDING, Quidax gets exactly 15 USDT, 16 (15 + the 1 USDT fee) leaves the wallet to Quidax\'s deposit address through the withdrawal path',
+      first.status === 201 && first.body.data.saleState === 'SENDING' && first.body.data.sendAmount === '16' && first.body.data.networkFee === '1' && first.body.data.cryptoAmount === '15'
+      && t1?.saleState === 'SENDING' && t1.cryptoAmount.equals(15) && t1.cryptoSendAmount.equals(16) && t1.networkFee.equals(1)
+      && t1.cryptoTransaction?.type === 'WITHDRAW' && t1.cryptoTransaction.amount.equals(16) && t1.cryptoTransaction.toAddress === 'TQuidaxSettlementAddr' && t1.cryptoTransaction.status === 'pending'
+      && send1.length === 1 && send1[0].amount === '16' && send1[0].withdrawalAddress === 'TQuidaxSettlementAddr' && send1[0].idempotencyKey === t1.cryptoTransaction.id
+      && init1.length === 1 && init1[0].amount === '15' && typeof init1[0].amount === 'string',
+      { first: first.body, send1, init1: init1.map((i) => i.amount) });
+    check('B26: Quidax is given the verified (KYC) name, never the sign-up name, and the account the customer owns; the stored account number is masked',
+      init1[0]?.customer.first_name === 'Ada' && init1[0].customer.last_name === 'Obi' && quidax.bankAttaches.at(-1)?.accountNumber === ada.account.accountNumber
+      && t1?.bankInfo?.metadata?.account_number === `******${ada.account.accountNumber.slice(-4)}` && !JSON.stringify(t1?.tradeResponse).includes(ada.account.accountNumber) && t1.payoutAccountId === ada.account.id,
+      { customer: init1[0]?.customer, bankInfo: t1?.bankInfo });
+    check('B26: the 16 USDT is held like any pending withdrawal, and the sale tells the customer once (crypto.sell.initiated), not as a withdrawal',
+      (await held(ada)).equals(16) && notified(evStart, 'crypto.sell.initiated', t1) === 1 && !notifyEvents.slice(evStart).some((e) => e.cryptoTransactionId === t1.cryptoTransaction.id),
+      { held: String(await held(ada)) });
+    const status1 = await api('GET', `/crypto/sell/${encodeURIComponent(t1.reference)}`, { token: ada.token });
+    const stranger = await seller('b26_stranger');
+    const statusOther = await api('GET', `/crypto/sell/${encodeURIComponent(t1.reference)}`, { token: stranger.token });
+    check('B26: GET /crypto/sell/:reference answers the owner (saleState) and 404s anyone else', status1.status === 200 && status1.body.data.saleState === 'SENDING' && statusOther.status === 404, { status1: status1.status, other: statusOther.status });
+
+    // Idempotency: the same request again replays; the same key for another amount is a 409; two at once send once.
+    await resetLimits();
+    const firstKey = (await prisma.cryptoTransaction.findUnique({ where: { id: t1.cryptoTransaction.id } })).idempotencyKey;
+    const sendsBeforeReplay = oxs.withdrawCalls.length;
+    const initsBeforeReplay = quidax.sellInits.length;
+    const replay = await sell(ada, { idempotencyKey: firstKey, network: 'tron' });
+    const other = await sell(ada, { idempotencyKey: firstKey, amount: 14 });
+    check('B26 idempotency: the same sale again replays the first answer (201, same reference) without a new order or send; the key for another amount is a 409',
+      replay.status === 201 && replay.body.data.reference === t1.reference && other.status === 409 && oxs.withdrawCalls.length === sendsBeforeReplay && quidax.sellInits.length === initsBeforeReplay,
+      { replay: replay.status, other: other.body });
+    await resetLimits();
+    const doubleKey = randomUUID();
+    const sendsBeforeDouble = oxs.withdrawCalls.length;
+    const twice = await Promise.all([1, 2].map(() => sell(ada, { idempotencyKey: doubleKey, amount: 10 })));
+    const after = await sell(ada, { idempotencyKey: doubleKey, amount: 10 });
+    const doubleTrades = await prisma.cryptoTradeTransaction.count({ where: { userId: ada.userId, transactionGroupReference: { not: null }, cryptoAmount: 10 } });
+    check('B26 idempotency: a double-submitted sale (same key, at once) places one order and one send; later replays answer with it',
+      twice.every((r) => r.status === 201 || r.status === 429) && twice.some((r) => r.status === 201) && after.status === 201 && doubleTrades === 1 && oxs.withdrawCalls.length === sendsBeforeDouble + 1
+      && (await prisma.cryptoTransaction.count({ where: { userId: ada.userId, idempotencyKey: doubleKey } })) === 1,
+      { statuses: twice.map((r) => r.status), after: after.status, doubleTrades, sends: oxs.withdrawCalls.length - sendsBeforeDouble });
+
+    // Insufficient balance including the fee: 15.5 covers 15 but not 15 + 1. Exactly 16 does.
+    const bea = await seller('b26_bea', { balance: '15.5' });
+    const sendsBeforeShort = oxs.withdrawCalls.length;
+    const short = await sell(bea);
+    check('B26: a balance that covers the amount but not the network fee is refused (400, names the fee); nothing is held or sent',
+      short.status === 400 && /network fee/.test(short.body.message) && (await held(bea)).equals(0) && oxs.withdrawCalls.length === sendsBeforeShort
+      && (await prisma.cryptoTradeTransaction.count({ where: { userId: bea.userId } })) === 0, short.body);
+    await prisma.cryptoWalletAsset.updateMany({ where: { cryptoWalletId: bea.wallet.id }, data: { balance: '16' } });
+    await resetLimits();
+    const exact = await sell(bea);
+    check('B26: a balance of exactly amount + fee (16) is enough', exact.status === 201 && (await held(bea)).equals(16), exact.body);
+
+    // The fee must be the fee for exactly what is sent: a fee that moves between the two quotes refuses the sale.
+    await resetLimits();
+    const lib = app.get(OpenXSwitchService).client;
+    let quotes = 0;
+    const moving = await withPatched(lib, 'estimateWithdrawFee', async () => ({ fee: quotes++ === 0 ? '1' : '1.2', token: 'USDT', feeInUSD: '1' }), () => sell(ada));
+    const otherToken = await withPatched(lib, 'estimateWithdrawFee', async () => ({ fee: '3', token: 'TRX', feeInUSD: '0.3' }), async () => { await resetLimits(); return sell(ada); });
+    check('B26: a fee that moves between the quote for the amount and the quote for the gross amount refuses the sale (503); a fee in another token is refused (400); nothing sent',
+      moving.status === 503 && otherToken.status === 400 && /another token/.test(otherToken.body.message) && oxs.withdrawCalls.length === sendsBeforeDouble + 1 + 1, { moving: moving.body, otherToken: otherToken.body });
+
+    // The name rule. A stored account in another name is refused before Quidax is asked; Quidax's own resolution is checked
+    // too; Quidax refusing the account ("Name does not match") is a clean 400.
+    const cal = await seller('b26_cal', { accountName: 'John Smith' });
+    const initsBeforeName = quidax.sellInits.length;
+    const wrongName = await sell(cal);
+    check('B26 name check: a payout account not in the verified name is refused (400) before any Quidax order or send',
+      wrongName.status === 400 && /does not match your verified name/.test(wrongName.body.message) && quidax.sellInits.length === initsBeforeName && (await held(cal)).equals(0), wrongName.body);
+    const dee = await seller('b26_dee');
+    quidax.accountNames.set(dee.account.accountNumber, 'Someone Else Entirely');
+    await resetLimits();
+    const resolvedOther = await sell(dee);
+    quidax.accountNames.set(dee.account.accountNumber, 'OBI ADA');
+    await resetLimits();
+    const quidaxRefuses = await withPatched(qdx, 'addOffRampBankAccount', RealQuidax.prototype.addOffRampBankAccount, () => withPatched(qdx.client, 'post', async () => { throw { status: 400, message: { status: 'bad_request', message: 'Name does not match', data: null } }; }, () => sell(dee)));
+    check('B26 name check: Quidax resolving the account to another name, or refusing it as "Name does not match", is a 400; nothing is sent or recorded',
+      resolvedOther.status === 400 && /verified name/.test(resolvedOther.body.message) && quidaxRefuses.status === 400 && /verified name/.test(quidaxRefuses.body.message)
+      && (await held(dee)).equals(0) && (await prisma.cryptoTradeTransaction.count({ where: { userId: dee.userId } })) === 0, { resolvedOther: resolvedOther.body, quidaxRefuses: quidaxRefuses.body });
+    const noKyc = await seller('b26_nokyc');
+    await prisma.userProfile.update({ where: { userId: noKyc.userId }, data: { identityVerified: false } });
+    await resetLimits();
+    const unverified = await sell(noKyc);
+    check('B26: a customer without a verified identity cannot sell (400)', unverified.status === 400 && /Verify your identity/.test(unverified.body.message), unverified.body);
+
+    // B95: the network resolves by the B2.x chain rules. The L-3 list: chain "bsc" is NAMED "BNB Smart Chain" and chain
+    // "bep20" is NAMED "BSC", so "BSC" names two chains. USDT is configured (only for this check) on "BSC" and "polygon".
+    const usdt = await prisma.tradeableAsset.findFirstOrThrow({ where: { symbol: 'USDT' } });
+    const extraChains = await Promise.all(['BSC', 'polygon'].map((blockchain) => prisma.tradeableAssetBlockchain.create({ data: { tradeableAssetId: usdt.id, blockchain, displayName: blockchain } })));
+    const l3 = buildChainIndex([{ symbol: 'USDT', blockchains: [{ slug: 'tron', name: 'Tron' }, { slug: 'bsc', name: 'BNB Smart Chain' }, { slug: 'bep20', name: 'BSC' }] }]);
+    const initsBeforeB95 = quidax.sellInits.length;
+    const sendsBeforeB95 = oxs.withdrawCalls.length;
+    const [ambiguous, unlisted, notConfigured] = await withPatched(chainsService, 'snapshot', async () => l3, async () => {
+      const out = [];
+      for (const network of ['BSC', 'polygon', 'bep20']) { await resetLimits(); out.push(await sell(ada, { network })); }
+      return out;
+    });
+    await prisma.tradeableAssetBlockchain.deleteMany({ where: { id: { in: extraChains.map((c) => c.id) } } });
+    check('B95: a sale on a network text that names two chains is a clean 400 asking for the slug, even when it is configured', ambiguous.status === 400 && /more than one network/.test(ambiguous.body.message), ambiguous.body);
+    check('B95: a sale on a network OpenXSwitch does not list is a clean 400, even when it is configured', unlisted.status === 400 && /Unsupported network/.test(unlisted.body.message), unlisted.body);
+    check('B95: a listed network the asset is not configured to sell on is a 400; none of the three reached Quidax or OpenXSwitch',
+      notConfigured.status === 400 && /not available to sell/.test(notConfigured.body.message) && quidax.sellInits.length === initsBeforeB95 && oxs.withdrawCalls.length === sendsBeforeB95, notConfigured.body);
+    await prisma.tradeableAsset.update({ where: { id: usdt.id }, data: { sellEnabled: false } });
+    await resetLimits();
+    const switchedOff = await sell(ada);
+    await prisma.tradeableAsset.update({ where: { id: usdt.id }, data: { sellEnabled: true } });
+    check('B26: with sellEnabled off the sale is refused (400) before any order', switchedOff.status === 400 && /not available to sell/.test(switchedOff.body.message) && quidax.sellInits.length === initsBeforeB95, switchedOff.body);
+
+    // A send OpenXSwitch refuses: the send and the sale fail together, the hold is released, the key's replay says so.
+    const eve = await seller('b26_eve', { balance: '20' });
+    await resetLimits();
+    oxs.withdrawMode = 'reject';
+    const refusedKey = randomUUID();
+    const evRefused = notifyEvents.length;
+    const refused = await sell(eve, { idempotencyKey: refusedKey });
+    oxs.withdrawMode = 'accept';
+    const tRefused = await prisma.cryptoTradeTransaction.findFirst({ where: { userId: eve.userId }, include: { cryptoTransaction: true } });
+    await resetLimits();
+    const refusedReplay = await sell(eve, { idempotencyKey: refusedKey });
+    await resetLimits();
+    const retried = await sell(eve);
+    check('B26 failed send: OpenXSwitch refusing the send fails the send and the sale together (FAILED), releases the hold, and tells the customer once',
+      refused.status === 400 && tRefused?.saleState === 'FAILED' && tRefused.status === 'FAILED' && tRefused.cryptoTransaction.status === 'failed' && tRefused.cryptoTransaction.idempotencyKey === null
+      && notified(evRefused, 'crypto.sell.failed', tRefused) === 1, { refused: refused.body, state: tRefused?.saleState });
+    check('B26 failed send: the failed sale\'s key replays as "did not go through" (409); with the hold released the same 16 can be sold again',
+      refusedReplay.status === 409 && /did not go through/.test(refusedReplay.body.message) && retried.status === 201, { refusedReplay: refusedReplay.body, retried: retried.body });
+
+    // A send OpenXSwitch accepted and later reports failed (signed webhook, verified by re-fetch): the sale fails, hold released.
+    const tEve = await tradeOf(retried);
+    const evHookFail = notifyEvents.length;
+    const failedHook = await sendOutcome(tEve, 'failed', '20');
+    const tEveAfter = await fresh(tEve);
+    check('B26 failed send: OpenXSwitch reporting the send failed moves the sale to FAILED and releases the hold; told once, as a sale',
+      failedHook.status === 200 && tEveAfter.saleState === 'FAILED' && tEveAfter.cryptoTransaction.status === 'failed' && (await held(eve)).equals(0)
+      && notified(evHookFail, 'crypto.sell.failed', tEve) === 1 && !notifyEvents.slice(evHookFail).some((e) => e.kind === 'crypto.withdraw.failed'), { failedHook, state: tEveAfter.saleState });
+
+    // Signed sell webhooks. A bad signature moves nothing and asks Quidax nothing.
+    sellOrder(t1, 'processing');
+    const getsBeforeSig = quidax.getCalls.length;
+    const unsigned = await quidaxWebhook(sellEvent(t1, 'sell_transaction.processing'), { secret: null });
+    const wrongKey = await quidaxWebhook(sellEvent(t1, 'sell_transaction.processing'), { secret: 'not-the-secret' });
+    const tampered = await quidaxWebhook(sellEvent(t1, 'sell_transaction.processing'), { tamper: (raw) => raw.replace('"sell"', '"sold"') });
+    check('B26: a sell webhook unsigned, signed with another key or over a changed body is refused (401); nothing moves and Quidax is not asked',
+      unsigned.status === 401 && wrongKey.status === 401 && tampered.status === 401 && (await fresh(t1)).saleState === 'SENDING' && quidax.getCalls.length === getsBeforeSig, { unsigned: unsigned.status, wrongKey: wrongKey.status, tampered: tampered.status });
+
+    // OpenXSwitch confirms the send, then Quidax receives and pays: CRYPTO_SENT -> QUIDAX_RECEIVED -> PAID_OUT, from records.
+    const evFlow = notifyEvents.length;
+    const sent = await sendOutcome(t1, 'success', '984');
+    const afterSent = await fresh(t1);
+    const processing = await quidaxWebhook(sellEvent(t1, 'sell_transaction.processing'));
+    const afterProcessing = await fresh(t1);
+    sellOrder(t1, 'completed', { fiat_payout: { public_id: 'fp-1', amount: t1.fiatAmount.toFixed(), status: 'completed', currency: 'ngn', processor_fee: '50' } });
+    const paid = await quidaxWebhook(sellEvent(t1, 'sell_transaction.successful', { status: 'failed' }));
+    const afterPaid = await fresh(t1);
+    const lastGet = quidax.getCalls.at(-1);
+    check('B26 lifecycle: the verified send moves SENDING -> CRYPTO_SENT; the re-fetched order moves it to QUIDAX_RECEIVED (PROCESSING) then PAID_OUT (COMPLETED), whatever the body says',
+      sent.status === 200 && afterSent.saleState === 'CRYPTO_SENT' && afterSent.status === 'PENDING' && afterSent.cryptoTransaction.status === 'success'
+      && processing.status === 200 && afterProcessing.saleState === 'QUIDAX_RECEIVED' && afterProcessing.status === 'PROCESSING'
+      && paid.status === 200 && afterPaid.saleState === 'PAID_OUT' && afterPaid.status === 'COMPLETED' && afterPaid.completed && afterPaid.providerStatus === 'completed'
+      && lastGet?.side === 'sell' && lastGet.ref === t1.sequenceId && lastGet.privateKey === SECRETS.quidaxPrivateKey,
+      { sent: sent.status, afterSent: afterSent.saleState, processing: afterProcessing.saleState, paid: afterPaid.saleState });
+    check('B26 lifecycle: the customer hears "received" and "completed" once each, and never a withdrawal notification for the sale\'s send',
+      notified(evFlow, 'crypto.sell.processing', t1) === 1 && notified(evFlow, 'crypto.sell.completed', t1) === 1 && !notifyEvents.slice(evFlow).some((e) => e.cryptoTransactionId === t1.cryptoTransaction.id));
+    const getsBeforeReplay = quidax.getCalls.length;
+    const replays = await Promise.all([1, 2, 3].map(() => quidaxWebhook(sellEvent(t1, 'sell_transaction.successful'))));
+    check('B26: replays of a handled sell event (same event and public_id) answer "already processed" without asking Quidax again',
+      replays.every((r) => r.status === 200 && /already processed/.test(r.body.message)) && quidax.getCalls.length === getsBeforeReplay, replays.map((r) => r.body.message));
+
+    // Out of order: the payout lands first; a late "processing" (Quidax's record still says processing on a lagging read)
+    // and a late send confirmation never move it back.
+    await resetLimits();
+    const outOfOrder = await sell(ada, { amount: 12 });
+    const t2 = await tradeOf(outOfOrder);
+    sellOrder(t2, 'completed');
+    const early = await quidaxWebhook(sellEvent(t2, 'sell_transaction.successful'));
+    sellOrder(t2, 'processing');
+    const late = await quidaxWebhook(sellEvent(t2, 'sell_transaction.processing'));
+    const lateSend = await sendOutcome(t2, 'success', '960');
+    const t2After = await fresh(t2);
+    check('B26 out of order: successful before processing and before the send confirmation: PAID_OUT stays PAID_OUT (monotonic), the withdrawal still settles',
+      early.status === 200 && late.status === 200 && lateSend.status === 200 && t2After.saleState === 'PAID_OUT' && t2After.status === 'COMPLETED' && t2After.cryptoTransaction.status === 'success' && !t2After.needsReview,
+      { state: t2After.saleState, review: t2After.reviewReason });
+    // Quidax then reporting another final state is flagged, never applied.
+    sellOrder(t2, 'failed');
+    const conflicting = await quidaxWebhook(sellEvent(t2, 'sell_transaction.failed'));
+    const t2Conflict = await fresh(t2);
+    check('B26: Quidax reporting failed after the payout is flagged for a person (conflicting-final-status), never applied', conflicting.status === 200 && t2Conflict.saleState === 'PAID_OUT' && t2Conflict.needsReview && t2Conflict.reviewReason === 'conflicting-final-status', { state: t2Conflict.saleState, reason: t2Conflict.reviewReason });
+
+    // needs_attention (the sell_transaction.failed sample), a send failing after Quidax has the crypto, a mismatched order.
+    await resetLimits();
+    const t3 = await tradeOf(await sell(ada, { amount: 11 }));
+    sellOrder(t3, 'needs_attention', { error_message: 'The received crypto amount does not match the expected amount.', crypto_deposit: { public_id: 'cd', txid: '0xabc', status: 'accepted', amount: '10.9', currency: 'usdt', network: 'trc20' } });
+    const attention = await quidaxWebhook(sellEvent(t3, 'sell_transaction.failed'));
+    const t3After = await fresh(t3);
+    check('B26: Quidax\'s needs_attention moves the sale to NEEDS_ATTENTION (PROCESSING) and flags it for a person (provider-needs-attention)',
+      attention.status === 200 && t3After.saleState === 'NEEDS_ATTENTION' && t3After.status === 'PROCESSING' && t3After.needsReview && t3After.reviewReason === 'provider-needs-attention', { state: t3After.saleState, reason: t3After.reviewReason });
+    await resetLimits();
+    const t4 = await tradeOf(await sell(ada, { amount: 13 }));
+    sellOrder(t4, 'processing');
+    await quidaxWebhook(sellEvent(t4, 'sell_transaction.processing'));
+    const conflictSend = await sendOutcome(t4, 'failed', '1000');
+    const t4After = await fresh(t4);
+    check('B26: OpenXSwitch reporting the send failed after Quidax reported the crypto received is flagged (sale-send-conflict), the sale is not failed',
+      conflictSend.status === 200 && t4After.saleState === 'QUIDAX_RECEIVED' && t4After.needsReview && t4After.reviewReason === 'sale-send-conflict', { state: t4After.saleState, reason: t4After.reviewReason });
+    await resetLimits();
+    const t5 = await tradeOf(await sell(ada, { amount: 14 }));
+    sellOrder(t5, 'completed', { from_amount: '13.5' });
+    const mismatch = await quidaxWebhook(sellEvent(t5, 'sell_transaction.successful'));
+    const t5After = await fresh(t5);
+    check('B26: an order whose amount is not the sale\'s is never applied: flagged provider-record-mismatch, state unchanged', mismatch.status === 200 && t5After.saleState === 'SENDING' && t5After.reviewReason === 'provider-record-mismatch', { state: t5After.saleState, reason: t5After.reviewReason });
+
+    // An unclear re-fetch: 503 and no receipt, so Quidax's retry is handled in full.
+    await resetLimits();
+    const t6 = await tradeOf(await sell(ada, { amount: 17 }));
+    sellOrder(t6, 'processing');
+    quidax.getFails = { status: 500, message: '<html>500</html>' };
+    const unclear = await quidaxWebhook(sellEvent(t6, 'sell_transaction.processing'));
+    quidax.getFails = null;
+    const retriedHook = await quidaxWebhook(sellEvent(t6, 'sell_transaction.processing'));
+    check('B26: a sell event whose re-fetch is unclear is answered 503 and not recorded; its retry is handled in full', unclear.status === 503 && retriedHook.status === 200 && (await fresh(t6)).saleState === 'QUIDAX_RECEIVED', { unclear: unclear.status, retried: retriedHook.status });
+
+    // The requery: a sale whose webhook never came settles; one Quidax never finishes goes to a person after the cap.
+    await resetLimits();
+    const t7 = await tradeOf(await sell(ada, { amount: 18 }));
+    await resetLimits();
+    const t8 = await tradeOf(await sell(ada, { amount: 19 }));
+    sellOrder(t7, 'completed');
+    sellOrder(t8, 'pending');
+    await prisma.cryptoTradeTransaction.update({ where: { id: t7.id }, data: { createdAt: new Date(Date.now() - 20 * 60_000) } });
+    await prisma.cryptoTradeTransaction.update({ where: { id: t8.id }, data: { createdAt: new Date(Date.now() - 2 * 60 * 60_000), reconcileAttempts: 11, nextReconcileAt: new Date(Date.now() - 60_000) } });
+    const evRequery = notifyEvents.length;
+    const run = await reconciler.runOnce();
+    const [t7Run, t8Run] = await Promise.all([fresh(t7), fresh(t8)]);
+    check('B26 requery: a 20-minute-old sale whose webhook never came is settled from Quidax\'s record (PAID_OUT), notified once', run.ran && (run.sale?.completed ?? 0) >= 1 && t7Run.saleState === 'PAID_OUT' && notified(evRequery, 'crypto.sell.completed', t7) === 1, { run: run.sale, state: t7Run.saleState });
+    check('B26 requery: a sale Quidax has not finished after RECONCILE_MAX_ATTEMPTS looks goes to a person (still-open-after-max-attempts), keeping its state and its hold',
+      t8Run.saleState === 'SENDING' && t8Run.needsReview && t8Run.reviewReason === 'still-open-after-max-attempts' && t8Run.cryptoTransaction.status === 'pending', { state: t8Run.saleState, reason: t8Run.reviewReason });
+    // Refunded: final, told once. The returned crypto arrives as an ordinary deposit (NOTES.md: not tied automatically).
+    sellOrder(t6, 'refunded');
+    const refundedHook = await quidaxWebhook(sellEvent(t6, 'sell_transaction.failed'));
+    const t6After = await fresh(t6);
+    check('B26: a refunded sale is final (REFUNDED, status FAILED); no fiat moves', refundedHook.status === 200 && t6After.saleState === 'REFUNDED' && t6After.status === 'FAILED', { state: t6After.saleState });
+
+    // No fiat ledger, ever: a whole section of sales, payouts, failures and refunds wrote no fiat row and no ledger row.
+    const sellers = [ada, bea, cal, dee, eve, noKyc, stranger];
+    const sellerFiat = await prisma.fiatTransaction.count({ where: { userId: { in: sellers.map((u) => u.userId) } } });
+    const sellerLedger = await prisma.fiatBalanceHistory.count({ where: { userId: { in: sellers.map((u) => u.userId) } } });
+    const ledgerAfter = await ledgerViolations();
+    check('B26 no ledger: every sale in this section (paid out, failed, refunded, flagged) wrote no fiat transaction and no ledger row; fiat balances unchanged',
+      sellerFiat === 0 && sellerLedger === 0 && (await prisma.fiatTransaction.count()) === fiatRowsBefore && (await prisma.fiatBalanceHistory.count()) === ledgerRowsBefore
+      && ledgerAfter.problems.length === 0 && ledgerAfter.rows === ledgerBefore.rows && (await balanceOf(ada.userId)).equals(0),
+      { sellerFiat, sellerLedger, fiat: (await prisma.fiatTransaction.count()) - fiatRowsBefore, ledger: (await prisma.fiatBalanceHistory.count()) - ledgerRowsBefore });
+    const sales = await prisma.cryptoTradeTransaction.findMany({ where: { type: 'SELL_CRYPTO', userId: { in: sellers.map((u) => u.userId) } } });
+    check('B26: every sale row names its send, and sends at least what Quidax must receive (the sale_shape CHECK)', sales.length >= 10 && sales.every((t) => t.cryptoTransactionId && t.cryptoSendAmount.greaterThanOrEqualTo(t.cryptoAmount)), sales.length);
+    let shapeRefused = false;
+    try {
+      await prisma.cryptoTradeTransaction.update({ where: { id: t1.id }, data: { cryptoSendAmount: '14' } });
+    } catch { shapeRefused = true; }
+    check('B26: the database refuses a sale that would send less than Quidax must receive', shapeRefused);
+    quidax.sellOrders.clear();
   });
 
   await section('Database errors never reach the client', async () => {
