@@ -21,12 +21,12 @@ export type ChainIndex = {
   /** By canonicalChain(slug). Only keys that are not in `ambiguous`. */
   bySlug: ReadonlyMap<string, ChainIdentity>;
   /**
-   * B2.4 F-A: by canonicalChain(slug), for the chains we STORE (lookupStoredChain). Every listed slug except the
-   * `slugClashes`: unlike `bySlug`, a display name another chain carries does not remove a key, because a stored chain is
-   * always a slug, never a name.
+   * B2.4 F-A: by canonicalChain(slug), for the chains we STORE (lookupStoredChain), and the only map it reads
+   * (B2.5 N-2). Every listed slug except the `slugClashes`: unlike `bySlug`, a display name another chain carries does
+   * not remove a key, because a stored chain is always a slug, never a name.
    */
   byStoredSlug: ReadonlyMap<string, ChainIdentity>;
-  /** By canonicalChain(name). Only keys that are not in `ambiguous`. */
+  /** By canonicalChain(name), keys not in `ambiguous`. For texts a client or OpenXSwitch sends, not stored chains. */
   byName: ReadonlyMap<string, ChainIdentity>;
   /**
    * Canonical texts that name more than one chain: a display name shared by two chains, a display name equal (up to case)
@@ -152,14 +152,17 @@ export function lookupChain(index: ChainIndex, input: string): ChainLookup {
 
 /**
  * B2.4 F-A: the chain a STORED chain names. We store a chain as canonicalChain(its listed slug) (crypto.service.ts
- * ensureWallet), so it is looked up among the listed slugs first, by canonical form, and is ambiguous only when two
- * listed slugs share that form (`slugClashes`). Another chain's display name never makes it ambiguous: lookupChain
- * would, and for a listed slug "BSC" next to a chain NAMED "bsc" the stored "bsc" was ambiguous there, which parked every
- * deposit to that wallet and to every wallet sharing its OpenXSwitch wallet id.
+ * ensureWallet for wallets; the wallet's chain for transactions and balance lines), so it is looked up among the listed
+ * slugs only, by canonical form, and is ambiguous only when two listed slugs share that form (`slugClashes`). Another
+ * chain's display name never makes it ambiguous: lookupChain would, and for a listed slug "BSC" next to a chain NAMED
+ * "bsc" the stored "bsc" was ambiguous there, which parked every deposit to that wallet and to every wallet sharing its
+ * OpenXSwitch wallet id.
  *
- * A text that is no listed slug (a row stored by display name before B83; none exist, nothing was carried over) is
- * found by a name exactly one chain carries (`byName`); a name more than one chain carries is `unknown` for it, never
- * `ambiguous`. Use lookupChain for texts a client or OpenXSwitch sends. O(1).
+ * B2.5 N-2: a stored text that is no listed slug is `unknown`, never found by display name. Every writer stores the
+ * slug, so such a text is a chain that has left the list; read as a name, it would be captured by whichever chain is
+ * now NAMED like it ("bsc" delisted, chain "bep20" named "bsc"), and that chain's deposits would settle on the "bsc"
+ * wallet.
+ * Use lookupChain for texts a client or OpenXSwitch sends. O(1).
  */
 export function lookupStoredChain(
   index: ChainIndex,
@@ -167,7 +170,7 @@ export function lookupStoredChain(
 ): ChainLookup {
   const key = canonicalChain(stored);
   if (index.slugClashes.has(key)) return { kind: 'ambiguous' };
-  const chain = index.byStoredSlug.get(key) ?? index.byName.get(key);
+  const chain = index.byStoredSlug.get(key);
   return chain ? { kind: 'found', chain } : { kind: 'unknown' };
 }
 
@@ -183,8 +186,8 @@ export function lookupStoredChain(
  * - both resolve: `same` or `different` by slug;
  * - neither is in the list: `same` only for the same text up to case and end spaces (a chain the list has dropped),
  *   else `unknown`;
- * - only `reported` is in the list (I2): `different`. `stored` was resolved through the list when the wallet was made
- *   and names no listed chain now (the chain left the list), so a fresher list cannot make it the reported chain;
+ * - only `reported` is in the list (I2): `different`. `stored` is a slug no listed chain has now (the chain left the
+ *   list; B2.5 N-2: whatever chain is NAMED like it), so the reported chain, which is listed, is another chain;
  * - only `stored` is in the list: `unknown`. The reported text may be a spelling a fresher list adds (M-1(a)).
  * Callers act automatically on `same` only.
  */

@@ -63,7 +63,7 @@ import {
   withdrawalReplayGone,
 } from 'src/common/errors/withdrawal-replay-gone';
 import {
-  lookupChain,
+  lookupStoredChain,
   OpenXSwitchChains,
   type ChainIdentity,
   type ChainIndex,
@@ -1873,6 +1873,8 @@ export class CryptoService {
   /**
    * M-2: rows store the chain's slug; the app shows a name. Display names from OpenXSwitch's list, as a lookup that never
    * fails: with no list, or a chain it does not resolve, the stored text is the name. One list read, then O(1) per row.
+   * B2.5 N-3: every caller passes a stored chain (a balance line's, a crypto transaction's), so it is looked up as one
+   * (lookupStoredChain): the stored "bsc" is the listed slug "BSC" even where another chain is NAMED "bsc".
    */
   private async chainDisplayNames(): Promise<(stored: string) => string> {
     const index: ChainIndex | null = await this.chains
@@ -1885,7 +1887,7 @@ export class CryptoService {
       });
     return (stored) => {
       if (!index) return stored;
-      const found = lookupChain(index, stored);
+      const found = lookupStoredChain(index, stored);
       return found.kind === 'found' ? found.chain.name : stored;
     };
   }
