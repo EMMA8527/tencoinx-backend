@@ -91,8 +91,13 @@ import {
   namesMatch,
   notifySaleSendOutcome,
   resolveSaleChain,
-  splitVerifiedName,
 } from './lib/crypto-sale';
+import {
+  readStoredVerifiedName,
+  STORED_VERIFIED_NAME_SELECT,
+  VERIFIED_NAME_UNREADABLE,
+  type VerifiedName,
+} from 'src/utils/name-match.util';
 
 export interface CryptoPortfolioAsset {
   tokenName: string;
@@ -1509,7 +1514,7 @@ export class CryptoService {
       currency,
       payload.payoutAccountId,
     );
-    if (!namesMatch(verifiedName.full, payoutAccount.accountName)) {
+    if (!namesMatch(verifiedName, payoutAccount.accountName)) {
       throw new BadRequestException(SALE_NAME_MISMATCH);
     }
 
@@ -1738,29 +1743,37 @@ export class CryptoService {
     };
   }
 
-  /** The customer's verified (KYC) name, which every payout account name is checked against. Never a client's text. */
-  private async verifiedNameForSale(
-    userId: string,
-  ): Promise<{ full: string; firstName: string; lastName: string }> {
+  /**
+   * The customer's verified (KYC) name, which every payout account name is checked against and whose first and last
+   * names Quidax gets (B26.2 N1: from the stored parts, never by splitting the display string). Never a client's text.
+   */
+  private async verifiedNameForSale(userId: string): Promise<VerifiedName> {
     const kyc = await this.prisma.userProfile.findUnique({
       where: { userId },
-      select: { identityVerified: true, identityVerifiedName: true },
+      select: { identityVerified: true, ...STORED_VERIFIED_NAME_SELECT },
     });
-    if (!kyc?.identityVerified || !kyc.identityVerifiedName) {
-      throw new BadRequestException(
-        'Verify your identity before selling crypto',
-      );
+    const stored = kyc?.identityVerified
+      ? readStoredVerifiedName(kyc)
+      : ({ kind: 'none' } as const);
+    switch (stored.kind) {
+      case 'ok':
+        return stored.name;
+      case 'none':
+        throw new BadRequestException(
+          'Verify your identity before selling crypto',
+        );
+      case 'unreadable':
+        this.logger.error(
+          `Sale refused for user ${userId}: the stored verified name has no readable parts`,
+        );
+        throw new BadRequestException(VERIFIED_NAME_UNREADABLE);
+      default: {
+        const unreachable: never = stored;
+        throw new Error(
+          `Unhandled verified name ${JSON.stringify(unreachable)}`,
+        );
+      }
     }
-    const split = splitVerifiedName(kyc.identityVerifiedName);
-    if (!split) {
-      this.logger.error(
-        `Sale refused for user ${userId}: the verified name has fewer than two words`,
-      );
-      throw new BadRequestException(
-        'We could not read your verified name. Please contact support.',
-      );
-    }
-    return { full: kyc.identityVerifiedName, ...split };
   }
 
   /**
@@ -1807,7 +1820,7 @@ export class CryptoService {
     currency: string;
     chain: ChainIdentity;
     payoutAccount: PayoutAccount;
-    verifiedName: { full: string; firstName: string; lastName: string };
+    verifiedName: VerifiedName;
     email: string;
   }): Promise<SaleOrder> {
     const { merchantReference, sellAmount, token, currency, chain } = input;
@@ -1840,8 +1853,8 @@ export class CryptoService {
         merchantReference,
         customer: {
           email: input.email,
-          first_name: verifiedName.firstName,
-          last_name: verifiedName.lastName,
+          first_name: verifiedName.first,
+          last_name: verifiedName.last,
         },
       })
     ).data;
@@ -1906,7 +1919,7 @@ export class CryptoService {
       refuse('Quidax attached another account number');
     // Quidax's own resolution of the account's name, checked against the KYC name again: the stored name was resolved
     // by another provider when the account was added.
-    if (!namesMatch(verifiedName.full, attached.metadata.account_name)) {
+    if (!namesMatch(verifiedName, attached.metadata.account_name)) {
       this.logger.warn(
         `Sale ${merchantReference}: Quidax's resolved account name does not match the verified name; refused, nothing sent`,
       );

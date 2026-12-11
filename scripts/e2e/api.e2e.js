@@ -233,6 +233,14 @@ globalThis.fetch = async (input, init) => {
 // ---------------------------------------------------------------------------------------------------------------------
 const ROOT = path.resolve(__dirname, '../..');
 const dist = (file) => require(path.join(ROOT, 'dist', file));
+/**
+ * B26.2 (N1): the stored KYC name is the display string plus Dojah's parts (utils/name-match.util.ts; the CHECK
+ * user_profiles_verified_name_parts_check keeps them together). kycNameColsOf is a fixture shorthand only ("A B C" is
+ * first A, middle B, last C); the server itself never splits a display string.
+ */
+const kycNameCols = (first, middle, last) => ({ identityVerifiedName: [first, middle, last].filter(Boolean).join(' '), identityVerifiedFirstName: first, identityVerifiedMiddleName: middle ?? null, identityVerifiedLastName: last });
+const kycNameColsOf = (full) => { const w = full.split(' '); return kycNameCols(w[0], w.length > 2 ? w.slice(1, -1).join(' ') : null, w[w.length - 1]); };
+const NO_KYC_NAME = { identityVerifiedName: null, identityVerifiedFirstName: null, identityVerifiedMiddleName: null, identityVerifiedLastName: null };
 
 // Redis: the dev server on 56379 (NOTES.md), database 15 and a prefix of our own, flushed at the start of each run.
 const E2E_REDIS_URL = 'redis://127.0.0.1:56379/15';
@@ -762,7 +770,7 @@ async function addPayoutAccount(userId, currency = 'NGN') {
   // B110: a bank withdrawal pays only an account in the customer's verified (KYC) name. A fixture account is
   // 'E2E Tester', so a customer with no verified name gets that one (the name only: the verified flag is left to the
   // KYC checks); one who has a verified name keeps it.
-  await prisma.userProfile.updateMany({ where: { userId, identityVerifiedName: null }, data: { identityVerifiedName: 'E2E Tester' } });
+  await prisma.userProfile.updateMany({ where: { userId, identityVerifiedName: null }, data: kycNameColsOf('E2E Tester') });
   return prisma.payoutAccount.create({
     data: { userId, paymentMethodId: method.id, accountName: 'E2E Tester', accountNumber: '0123456789', bankName: 'Test Bank', bankCode: '058', currencyCode: currency, countryCode: 'NG', isVerified: true, isDefault: true },
   });
@@ -1572,7 +1580,10 @@ async function main() {
     const tier2 = await prisma.kycTierRule.findFirst({ where: { fiatCurrencyConfigId: 'ng_ngn', level: 2 } });
     const goodUser = await prisma.user.findUnique({ where: { id: good.userId } });
     check('B72: a good result (match and liveness above thresholds, BVN, compatible name) is approved', goodRes.status === 200 && goodProfile.kycStatus === 'VERIFIED' && goodProfile.identityVerified === true && goodProfile.kycLevel === 2 && goodProfile.kycTierId === tier2.id && goodProfile.bvnVerified === true && goodProfile.bvnNumber === kycIdFor(good) && goodProfile.isUnderReview === false, { goodRes, kycStatus: goodProfile.kycStatus, level: goodProfile.kycLevel });
-    check('B72: the verified name comes from the government record, not the app-filled user_data', goodProfile.identityVerifiedName === 'TÉSTER KYCGOOD' && goodUser.firstName === 'TÉSTER' && goodUser.lastName === 'KYCGOOD', { name: goodProfile.identityVerifiedName, first: goodUser.firstName });
+    check('B72: the verified name comes from the government record, not the app-filled user_data', goodProfile.identityVerifiedName?.startsWith('TÉSTER') && goodProfile.identityVerifiedName.endsWith('KYCGOOD') && goodUser.firstName === 'TÉSTER' && goodUser.lastName === 'KYCGOOD', { name: goodProfile.identityVerifiedName, first: goodUser.firstName });
+    check('B26.2 N1 (B117): the verified name keeps the record\'s middle name: the display name is first, middle, last ("TÉSTER Chukwuemeka KYCGOOD") and the parts are stored as Dojah returned them',
+      goodProfile.identityVerifiedName === 'TÉSTER Chukwuemeka KYCGOOD' && goodProfile.identityVerifiedFirstName === 'TÉSTER' && goodProfile.identityVerifiedMiddleName === 'Chukwuemeka' && goodProfile.identityVerifiedLastName === 'KYCGOOD',
+      { name: goodProfile.identityVerifiedName, parts: [goodProfile.identityVerifiedFirstName, goodProfile.identityVerifiedMiddleName, goodProfile.identityVerifiedLastName] });
 
     // B29: later results never touch a verified customer.
     const goodHistoryCount = (await kycHistory(good)).length;
@@ -1704,7 +1715,7 @@ async function main() {
     await prisma.cryptoWalletAsset.updateMany({ where: { cryptoWalletId: wallet.id }, data: { balance: '30' } });
     // B26: a sale needs a verified identity whose name the payout account carries (addPayoutAccount: 'E2E Tester'), and
     // takes the crypto withdrawal slot like any withdrawal.
-    await prisma.userProfile.update({ where: { userId: alice.userId }, data: { identityVerified: true, identityVerifiedName: 'E2E Tester' } });
+    await prisma.userProfile.update({ where: { userId: alice.userId }, data: { identityVerified: true, ...kycNameColsOf('E2E Tester') } });
     await addPayoutAccount(alice.userId);
     await resetLimits();
     const pendingHeld = await prisma.cryptoTransaction.aggregate({ where: { cryptoWalletId: wallet.id, type: 'WITHDRAW', status: 'pending' }, _sum: { amount: true } });
@@ -4569,7 +4580,7 @@ async function main() {
     const limWallet = await prisma.cryptoWallet.findFirstOrThrow({ where: { userId: lim.userId, chain: 'tron' } });
     await prisma.cryptoWalletAsset.create({ data: { userId: lim.userId, cryptoWalletId: limWallet.id, ticker: 'USDT-tron', tokenName: 'Tether', tokenSymbol: 'USDT', chain: 'tron', decimals: 6, balance: '100', balanceAsOf: new Date() } });
     await addPayoutAccount(lim.userId);
-    await prisma.userProfile.update({ where: { userId: lim.userId }, data: { identityVerified: true, identityVerifiedName: 'Tester E2E' } });
+    await prisma.userProfile.update({ where: { userId: lim.userId }, data: { identityVerified: true, ...kycNameColsOf('Tester E2E') } });
     await resetLimits();
     const sold = await api('POST', '/crypto/sell', { token: lim.token, body: { idempotencyKey: randomUUID(), amount: 15, token: 'USDT', network: 'tron', pin: PIN } });
     const soldTrade = await prisma.cryptoTradeTransaction.findFirst({ where: { userId: lim.userId, type: 'SELL_CRYPTO' } });
@@ -4623,46 +4634,86 @@ async function main() {
     check('B26 property (4000 cases): gross-up sends exactly amount + fee at token precision; send - fee = amount; the fee is the quoted fee', grossBad.length === 0, grossBad.slice(0, 3));
     check('B26 property (4000 cases): gross-up refuses a fee finer than the token, a fee in another token, an unreadable fee, an amount finer than the token', refusedBad.length === 0, refusedBad.slice(0, 3));
 
-    // B26.1 F4: the name rule is positional. With the verified name F M.. L: F..L, L..F and L F M.. (dropping, never
-    // adding, a middle name) match; the middle may differ by one name; F and L are always required at a fixed end.
-    const WORDS = ['ada', 'obi', 'chukwuemeka', 'ngozi', 'oluwaseun', 'adebayo', 'fatima', 'bello', 'john', 'doe', 'ifeoma', 'okafor', 'tunde', 'adewale'];
+    // B26.2 N1 (supersedes the B26.1 F4 property): with the KYC first name F, middle names M (a multiset, maybe empty)
+    // and last name L, a bank name matches when it is F..L, L..F or L F.. and every other word is one of M (missing
+    // middle names allowed, extra or repeated ones never). Separators, case and accents never matter.
+    // A rule that throws counts as a wrong answer (a failed check), never a crashed section.
+    const vn = (first, middle, last) => { try { return sale.verifiedNameFromParts(first, middle, last); } catch { return undefined; } };
+    const nm = (verified, candidate) => { try { return sale.namesMatch(verified, candidate); } catch { return undefined; } };
+    const WORDS = ['ada', 'obi', 'chukwuemeka', 'ngozi', 'oluwaseun', 'adebayo', 'fatima', 'bello', 'john', 'doe', 'ifeoma', 'okafor', 'tunde', 'adewale', 'emeka', 'bola'];
     const shuffle = (xs) => { const a = [...xs]; for (let i = a.length - 1; i > 0; i--) { const j = int(i + 1); [a[i], a[j]] = [a[j], a[i]]; } return a; };
-    const styled = (tokens) => tokens.map((t) => (int(2) ? t.toUpperCase() : t[0].toUpperCase() + t.slice(1))).join(int(2) ? ' ' : ',  ');
+    const ACCENTS = { a: 'á', e: 'é', o: 'ọ̀', u: 'ú', i: 'í' };
+    const accent = (t) => (int(4) ? t : t.replace(/[aeiou]/, (v) => ACCENTS[v]));
+    const cased = (t) => { const a = accent(t); return int(2) ? a.toUpperCase() : a[0].toUpperCase() + a.slice(1); };
+    const SEPARATORS = [' ', '  ', ', ', ' , ', '. ', ' - '];
+    const styled = (tokens) => tokens.map(cased).reduce((out, t, i) => (i === 0 ? t : out + SEPARATORS[int(SEPARATORS.length)] + t), '');
+    const subset = (xs) => shuffle(xs).slice(0, int(xs.length + 1));
     const BUSINESS = ['ventures', 'enterprises', 'global', 'stores', 'limited'];
     let nameBad = [];
     for (let i = 0; i < 3000; i++) {
       const picked = shuffle(WORDS);
-      const kyc = picked.slice(0, 2 + int(3)); // F, 0-2 middle names, L
+      const kyc = picked.slice(0, 2 + int(4)); // F, 0-3 middle names, L
       const [F, L, M] = [kyc[0], kyc[kyc.length - 1], kyc.slice(1, -1)];
-      const spare = picked.slice(kyc.length);
+      const [spare, spare2] = picked.slice(kyc.length);
       const suffix = BUSINESS[int(BUSINESS.length)];
+      const verified = vn(cased(F), M.length ? styled(M) : (int(2) ? null : '  '), cased(L));
       const cases = [
-        [styled(kyc), styled([F, ...shuffle(M), L]), true], // given name first; middle order, case, separators free
-        [styled(kyc), styled([L, ...shuffle(M), F]), true], // surname first, reversed
-        [styled(kyc), styled([L, F, ...shuffle(M)]), true], // surname, given name, middle names
-        [styled(kyc), styled([F, ...M, spare[0], L]), true], // one middle name more
-        [styled(kyc), styled([F, ...M, spare[0], spare[1], L]), false], // two more
-        [styled(kyc), styled([F, ...M, L, suffix]), false], // a business suffix
-        [styled(kyc), styled([suffix, F, ...M, L]), false], // a business prefix
-        [styled(kyc), styled([L, F, ...M, suffix]), false], // surname first with a trailing extra word
-        [styled(kyc), styled([...M, L]), false], // the first name dropped
-        [styled(kyc), styled([F, ...M]), false], // the last name dropped
-        [styled(kyc), styled(spare.slice(0, kyc.length)), false],
-        [styled(kyc), styled([F]), false], // a lone first name
-        [styled(kyc), '', false],
-        ['', styled(kyc), false],
+        [[F, ...shuffle(M), L], true], // given name first; middle order free
+        [[L, ...shuffle(M), F], true], // surname first, reversed
+        [[L, F, ...shuffle(M)], true], // surname, given name, middle names (the common Nigerian bank layout)
+        [[F, ...subset(M), L], true], // middle names missing
+        [[L, F, ...subset(M)], true],
+        [[L, F], true],
+        [[F, ...M, spare, L], false], // a middle name that is not the KYC one
+        [[L, F, ...M, spare], false], // ... after the given name ("DOE JOHN VENTURES" shape)
+        [[L, F, spare], false],
+        [[spare, L], false], // a relative: same surname, another first name (a father's or a sister's account)
+        [[L, spare, ...M], false],
+        [[spare, ...M, L], false],
+        [[F, ...M, L, suffix], false], // a business suffix
+        [[suffix, F, ...M, L], false], // a business prefix
+        [[L, F, ...M, suffix], false], // surname first with a business word after
+        [[...M, L], false], // the first name dropped
+        [[F, ...M], false], // the last name dropped
+        [[spare, spare2], false], // disjoint
+        [[F], false], // a lone first name
+        [[L], false],
+        [[], false], // empty
       ];
-      if (M.length) cases.push([styled(kyc), styled([F, ...M.slice(1), L]), true]); // one middle name fewer
-      if (M.length >= 2) cases.push([styled(kyc), styled([F, L]), false]); // two middle names fewer
-      for (const [a, b, want] of cases) if (sale.namesMatch(a, b) !== want) nameBad.push({ a, b, want });
+      if (M.length) cases.push([[F, M[0], M[0], ...M.slice(1), L], false]); // a KYC middle name twice
+      if (M.length) cases.push([[L, M[0], F], true]); // L..F with a KYC middle name between
+      for (const [tokens, want] of cases) {
+        const candidate = styled(tokens);
+        if (nm(verified, candidate) !== want) nameBad.push({ verified: verified?.full, candidate, want });
+      }
     }
-    check('B26.1 F4 property (3000 KYC names): the name rule accepts F..L, L..F and L F.. with one middle name more or fewer; refuses two more, a business prefix or suffix, a dropped first or last name, disjoint, lone and empty names', nameBad.length === 0, nameBad.slice(0, 5));
-    check('B26.1 F4: "Tunde Adewale Okafor" does not match "Adewale Okafor" (first name dropped); "John Doe" does not match "John Doe Ventures" or "DOE JOHN VENTURES"; "Okafor Tunde Adewale" and "OKAFOR TUNDE" do match',
-      !sale.namesMatch('Tunde Adewale Okafor', 'Adewale Okafor') && !sale.namesMatch('John Doe', 'John Doe Ventures') && !sale.namesMatch('John Doe', 'DOE JOHN VENTURES')
-      && sale.namesMatch('Tunde Adewale Okafor', 'Okafor Tunde Adewale') && sale.namesMatch('Tunde Adewale Okafor', 'OKAFOR TUNDE'),
-      ['Adewale Okafor', 'John Doe Ventures', 'DOE JOHN VENTURES', 'Okafor Tunde Adewale', 'OKAFOR TUNDE'].map((c) => sale.namesMatch(c.includes('Doe') || c.includes('DOE') ? 'John Doe' : 'Tunde Adewale Okafor', c)));
-    check('B26: the name rule folds accents (Adébáyọ̀ Ọ̀kàfọ̀ = OKAFO ADEBAYO); one-word and non-Latin names never match (fail closed)',
-      sale.namesMatch('Adébáyọ̀ Ọ̀kàfọ̀', 'OKAFO ADEBAYO') && !sale.namesMatch('Madonna', 'MADONNA') && !sale.namesMatch('Madonna', 'Madonna Ciccone') && !sale.namesMatch('张伟 李娜', '张伟 李娜'));
+    check('B26.2 N1 property (3000 KYC names, random case, accents and separators): F..L, L..F and L F.. match when every other word is a KYC middle name (any order, any missing); an extra, repeated or relative\'s name, a business word, a dropped first or last name, disjoint, lone and empty names never match', nameBad.length === 0, nameBad.slice(0, 5));
+
+    // The reviewer's cases, by name. KYC (Dojah's parts): Tunde | Adewale | Okafor.
+    const tunde = vn('Tunde', 'Adewale', 'Okafor');
+    const tundeNoMiddle = vn('Tunde', null, 'Okafor');
+    check('B26.2 N1: the surname-first bank names "OKAFOR TUNDE ADEWALE" and "OKAFOR, TUNDE ADEWALE" match the KYC name Tunde Adewale Okafor (so do "OKAFOR TUNDE", "TUNDE ADEWALE OKAFOR", "Okafor Adewale Tunde")',
+      ['OKAFOR TUNDE ADEWALE', 'OKAFOR, TUNDE ADEWALE', 'OKAFOR TUNDE', 'TUNDE ADEWALE OKAFOR', 'Okafor Adewale Tunde', 'okafor,tunde,adewale'].every((c) => nm(tunde, c)),
+      ['OKAFOR TUNDE ADEWALE', 'OKAFOR, TUNDE ADEWALE', 'OKAFOR TUNDE', 'TUNDE ADEWALE OKAFOR', 'Okafor Adewale Tunde', 'okafor,tunde,adewale'].map((c) => [c, nm(tunde, c)]));
+    const refusals = [
+      [tunde, 'OKAFOR CHUKWUMA'], [tunde, 'CHUKWUMA OKAFOR'], [tunde, 'OKAFOR CHUKWUMA TUNDE'], // the father's account
+      [tunde, 'NGOZI ADEWALE OKAFOR'], [tunde, 'OKAFOR NGOZI ADEWALE'], [tunde, 'OKAFOR NGOZI'], // the sister's
+      [tunde, 'OKAFOR TUNDE BOLA'], [tunde, 'TUNDE BOLA OKAFOR'], [tunde, 'OKAFOR TUNDE ADEWALE BOLA'], // a different or extra middle name
+      [tundeNoMiddle, 'OKAFOR TUNDE ADEWALE'], [tundeNoMiddle, 'OKAFOR, TUNDE ADEWALE'], // a middle name the KYC record does not have
+      [tunde, 'OKAFOR TUNDE ADEWALE VENTURES'], [tunde, 'VENTURES OKAFOR TUNDE'], [tunde, 'TUNDE OKAFOR ENTERPRISES'], [tunde, 'Okafor Tunde Global Ltd'], // business words
+      [vn('John', null, 'Doe'), 'DOE JOHN VENTURES'], [vn('John', null, 'Doe'), 'John Doe Ventures'],
+      [tunde, ''], [tunde, '   '], [tunde, 'OKAFOR'], [tunde, 'TUNDE'], [tunde, 'ADEWALE OKAFOR'], // empty, one word, the first name dropped
+      [vn('张伟', null, '李娜'), '张伟 李娜'], [vn('Tunde', null, '李娜'), 'TUNDE 李娜'], // non-Latin (fail closed)
+    ];
+    const wronglyMatched = refusals.filter(([v, c]) => !v || nm(v, c)).map(([v, c]) => [v?.full, c]);
+    check('B26.2 N1: the reviewer\'s refusals all stand: a father\'s account, a sister\'s, a different or extra middle name, a middle name the KYC record lacks, business prefixes and suffixes, empty, one-word, a dropped first name and non-Latin names',
+      wronglyMatched.length === 0, wronglyMatched);
+    check('B26.2 N1: accents fold on both sides (KYC Adébáyọ̀ | Ọ̀lá | Ọ̀kàfọ̀ matches "OKAFO ADEBAYO OLA"); a KYC name with no first or last name cannot be built (null), so it can never match',
+      nm(vn('Adébáyọ̀', 'Ọ̀lá', 'Ọ̀kàfọ̀'), 'OKAFO ADEBAYO OLA') && nm(vn('ADEBAYO', 'OLA', 'OKAFO'), 'Ọ̀kàfọ̀, Adébáyọ̀ Ọ̀lá')
+      && vn('Madonna', null, null) === null && vn('', null, 'Doe') === null && vn('  ', 'x', '  ') === null);
+    check('B26.2 N1: multi-word first and last names are kept whole from Dojah\'s parts (KYC Mary Jane | Ngozi | Okafor Bello matches "OKAFOR BELLO MARY JANE NGOZI", not "OKAFOR MARY JANE BELLO")',
+      nm(vn('Mary Jane', 'Ngozi', 'Okafor Bello'), 'OKAFOR BELLO MARY JANE NGOZI') && nm(vn('Mary-Jane', null, 'Okafor'), 'OKAFOR MARY JANE')
+      && !nm(vn('Mary Jane', 'Ngozi', 'Okafor Bello'), 'OKAFOR MARY JANE BELLO'));
 
     const STATES = ['SENDING', 'CRYPTO_SENT', 'QUIDAX_RECEIVED', 'NEEDS_ATTENTION', 'PAID_OUT', 'FAILED', 'REFUNDED'];
     let machineBad = [];
@@ -4692,9 +4743,10 @@ async function main() {
     const ledgerBefore = await ledgerViolations();
 
     let accountCounter = 0;
+    // kycName: a display string (fixture shorthand, kycNameColsOf) or Dojah's parts [first, middle, last].
     const seller = async (name, { kycName = 'Ada Obi', accountName = 'OBI ADA', balance = '1000' } = {}) => {
       const who = await signUpAndIn(name, 'ng_ngn');
-      await prisma.userProfile.update({ where: { userId: who.userId }, data: { identityVerified: true, identityVerifiedName: kycName } });
+      await prisma.userProfile.update({ where: { userId: who.userId }, data: { identityVerified: true, ...(Array.isArray(kycName) ? kycNameCols(...kycName) : kycNameColsOf(kycName)) } });
       const walletId = `oxs-wallet-b26-${randomUUID().slice(0, 8)}`;
       const w = await prisma.cryptoWallet.create({ data: { userId: who.userId, refId: `ref-${walletId}`, walletId, chain: 'tron', protocol: 'TRC20', address: `T${walletId.replace(/-/g, '')}` } });
       await prisma.cryptoWalletAsset.create({ data: { userId: who.userId, cryptoWalletId: w.id, ticker: 'USDT-tron', tokenName: 'Tether', tokenSymbol: 'USDT', chain: 'tron', decimals: 6, balance, balanceAsOf: new Date('2026-01-01T00:00:00Z') } });
@@ -5041,7 +5093,20 @@ async function main() {
       tReopened.cryptoTransaction.status === 'success' && (await held(fay)).equals(0) && (await assetOf(fay)).balance.equals(29)
       && !notifyEvents.slice(evLate).some((e) => e.cryptoTransactionId === tLost.cryptoTransactionId),
       { send: tReopened.cryptoTransaction.status, held: String(await held(fay)), balance: String((await assetOf(fay)).balance) });
+    // B26.2 N3: the customer was told the sale failed (crypto.sell.failed, when the reconciler failed it); the reopen tells
+    // them, once, that it is going ahead after all.
+    let resumedContent = null;
+    try { resumedContent = dist('services/notification/notification-content').tradeNotificationContent('crypto.sell.resumed', tReopened); } catch (error) { resumedContent = { error: String(error) }; }
+    check('B26.2 N3: a reopened sale tells the customer once that it is going ahead (crypto.sell.resumed), not that it failed again; the message says the earlier failure no longer holds',
+      notified(evLate, 'crypto.sell.resumed', tLost) === 1 && notified(evLate, 'crypto.sell.failed', tLost) === 0
+      && resumedContent?.title === 'Crypto sale going ahead' && /going ahead/.test(resumedContent?.body) && /ignore our earlier message that it failed/i.test(resumedContent?.body)
+      && resumedContent.body.includes(`${tLost.cryptoAmount.toFixed()} USDT`) && resumedContent.metaData?.event === 'crypto.sell.resumed' && resumedContent.push?.title === 'Crypto sale going ahead',
+      { events: notifyEvents.slice(evLate).filter((e) => e.tradeId === tLost.id).map((e) => e.kind), resumedContent });
+    const evLate2 = notifyEvents.length;
     await sendOutcome(tLost2Failed, 'success', '18');
+    await sendOutcome(await fresh(tLost2), 'success', '18'); // the same verified answer delivered again
+    check('B26.2 N3: the "going ahead" message is sent once per sale, even when the late send\'s answer is delivered twice',
+      notified(evLate2, 'crypto.sell.resumed', tLost2) === 1, notifyEvents.slice(evLate2).filter((e) => e.tradeId === tLost2.id).map((e) => e.kind));
     // The requery: the flagged sale is still looked at. One Quidax has paid; one Quidax still holds past the attempt cap.
     sellOrder(tReopened, 'completed', { fiat_payout: { public_id: 'fp-f1', amount: tLost.fiatAmount.toFixed(), status: 'completed', currency: 'ngn', processor_fee: '50' } });
     sellOrder(await fresh(tLost2), 'pending');
@@ -5068,6 +5133,29 @@ async function main() {
     check('B26.1 F1: a sale Quidax itself ended (cancelled) stays FAILED when its send is verified later; the flag becomes sale-sent-after-failed (overriding sale-failed-after-send)',
       cancelled.saleState === 'FAILED' && cancelled.reviewReason === 'sale-failed-after-send' && tCancelAfter.saleState === 'FAILED' && tCancelAfter.needsReview
       && tCancelAfter.reviewReason === 'sale-sent-after-failed' && tCancelAfter.cryptoTransaction.status === 'success', { before: cancelled.reviewReason, state: tCancelAfter.saleState, reason: tCancelAfter.reviewReason });
+
+    // ---- B26.2 N4: whether Quidax EVER reported a final status is kept (providerFinalStatus, write-once); a later fetch that
+    // answers something else (providerStatus, overwritten every time) never makes a Quidax-ended sale reopenable.
+    const nan = await seller('b262_nan', { balance: '50' });
+    await resetLimits();
+    const tEnded = await tradeOf(await sell(nan, { amount: 12 }));
+    sellOrder(tEnded, 'cancelled');
+    await quidaxWebhook(sellEvent(tEnded, 'sell_transaction.failed'));
+    const endedOnce = await fresh(tEnded);
+    sellOrder(tEnded, 'pending'); // Quidax later answers a non-final status (undocumented, not ruled out)
+    await quidaxWebhook(sellEvent(tEnded, 'sell_transaction.processing'));
+    const endedThenPending = await fresh(tEnded);
+    const evN4 = notifyEvents.length;
+    await sendOutcome(endedThenPending, 'success', '37');
+    const endedAfterSend = await fresh(tEnded);
+    check('B26.2 N4: a sale Quidax ended (cancelled) and later answered "pending" for stays FAILED when its send is verified late: keyed on the first final status Quidax reported (kept), not the latest one (overwritten); flagged, and no "going ahead" message',
+      endedOnce.saleState === 'FAILED' && endedOnce.providerFinalStatus === 'cancelled' && endedThenPending.providerStatus === 'pending' && endedThenPending.providerFinalStatus === 'cancelled'
+      && endedAfterSend.saleState === 'FAILED' && endedAfterSend.reviewReason === 'sale-sent-after-failed' && endedAfterSend.cryptoTransaction.status === 'success'
+      && notified(evN4, 'crypto.sell.resumed', tEnded) === 0,
+      { first: endedOnce.providerFinalStatus, latest: endedThenPending.providerStatus, state: endedAfterSend.saleState, reason: endedAfterSend.reviewReason });
+    // Another event name, so it is not a replay (receipts are per event and order); the facts come from the re-fetched order.
+    check('B26.2 N4: the first final status stands (write-once): a later, different final answer does not replace it',
+      await (async () => { sellOrder(tEnded, 'failed'); await quidaxWebhook(sellEvent(tEnded, 'sell_transaction.successful')); const t = await fresh(tEnded); return t.providerFinalStatus === 'cancelled' && t.providerStatus === 'failed'; })());
 
     // ---- F2 (with B114): a refusal after the Quidax order is placed never uses up the customer's key.
     let dupRefused = false;
@@ -5206,7 +5294,7 @@ async function main() {
     const lee = await signUpAndIn('b261_lee', 'ng_ngn');
     flw.accountNames.set('3100000001', 'ADE LEE');
     const leeUnverified = await addBank(lee, '3100000001', 'ADE LEE');
-    await prisma.userProfile.update({ where: { userId: lee.userId }, data: { identityVerified: true, identityVerifiedName: 'Lee Ade' } });
+    await prisma.userProfile.update({ where: { userId: lee.userId }, data: { identityVerified: true, ...kycNameColsOf('Lee Ade') } });
     const leeOwn = await addBank(lee, '3100000001', 'anything typed');
     flw.accountNames.set('3100000002', 'Someone Else');
     const leeOther = await addBank(lee, '3100000002', 'Someone Else');
@@ -5222,7 +5310,7 @@ async function main() {
     const leeActivity = await prisma.userAuditLog.findFirst({ where: { userId: lee.userId, action: 'PAYOUT_ACCOUNT_ADDED' }, orderBy: { createdAt: 'desc' } });
     check('B26.1 B110: the activity log names the added account masked, never the full number', leeActivity && !leeActivity.description.includes('3100000001') && leeActivity.description.includes('0001'), leeActivity?.description);
     const nia = await signUpAndIn('b261_nia', 'ng_ngn');
-    await prisma.userProfile.update({ where: { userId: nia.userId }, data: { identityVerified: true, identityVerifiedName: '张伟 李娜' } });
+    await prisma.userProfile.update({ where: { userId: nia.userId }, data: { identityVerified: true, ...kycNameColsOf('张伟 李娜') } });
     flw.accountNames.set('3100000004', '张伟 李娜');
     const niaNonLatin = await addBank(nia, '3100000004', '张伟 李娜');
     check('B26.1 B110: a non-Latin verified name never matches (fail closed), even against the identical bank name', niaNonLatin.status === 400 && /does not match your verified name/.test(niaNonLatin.body.message), niaNonLatin.body);
@@ -5240,13 +5328,67 @@ async function main() {
     const legacyNothing = (await balanceOf(ola.userId)).equals(olaBalance) && flw.payoutCalls.length === payoutsB110 && (await prisma.fiatTransaction.count({ where: { userId: ola.userId, type: 'WITHDRAW' } })) === 0;
     await resetLimits();
     const toOwn = await api('POST', '/pay/withdraw', { token: ola.token, body: { amount: '1000', payoutAccountId: olaOwn.id, pin: PIN } });
-    await prisma.userProfile.update({ where: { userId: ola.userId }, data: { identityVerifiedName: null } });
+    await prisma.userProfile.update({ where: { userId: ola.userId }, data: NO_KYC_NAME });
     await resetLimits();
     const noName = await api('POST', '/pay/withdraw', { token: ola.token, body: { amount: '1000', payoutAccountId: olaOwn.id, pin: PIN } });
     check('B26.1 B110: a bank withdrawal to an account not in the verified name (added before the rule) is refused (400) before any debit or payout; to the customer\'s own account it goes through; with no verified name it is refused',
       toLegacy.status === 400 && /does not match your verified name/.test(toLegacy.body.message) && legacyNothing && (toOwn.status === 201 || toOwn.status === 200)
       && noName.status === 400 && /Verify your identity/.test(noName.body.message), { legacy: toLegacy.body, own: toOwn.status, noName: noName.body });
     await prisma.fiatTransaction.updateMany({ where: { userId: ola.userId, type: 'WITHDRAW', status: { in: ['PENDING', 'PROCESSING'] } }, data: { needsReview: true, reviewReason: 'e2e-parked' } });
+
+    // ---- B26.2 N1, end to end: Dojah's record TUNDE | ADEWALE | OKAFOR is stored whole, so the common surname-first bank
+    // layout ("OKAFOR, TUNDE ADEWALE") is accepted for a new account and a bank withdrawal; other names stay refused.
+    const tun = await signUpAndIn('b262_tun', 'ng_ngn');
+    await prisma.user.update({ where: { id: tun.userId }, data: { firstName: 'Tunde', lastName: 'Okafor' } });
+    dojahEntity = kycRecord(tun, { name: ['TUNDE', 'ADEWALE', 'OKAFOR'] });
+    const tunKyc = await kycWebhook(tun);
+    const tunProfile = await kycProfile(tun);
+    flw.accountNames.set('3100000021', 'OKAFOR, TUNDE ADEWALE');
+    const tunOwn = await addBank(tun, '3100000021', 'Tunde Okafor');
+    flw.accountNames.set('3100000022', 'OKAFOR TUNDE BOLA');
+    const tunOtherMiddle = await addBank(tun, '3100000022', 'OKAFOR TUNDE BOLA');
+    flw.accountNames.set('3100000023', 'OKAFOR CHUKWUMA');
+    const tunFather = await addBank(tun, '3100000023', 'OKAFOR CHUKWUMA');
+    flw.accountNames.set('3100000024', 'NGOZI ADEWALE OKAFOR');
+    const tunSister = await addBank(tun, '3100000024', 'NGOZI ADEWALE OKAFOR');
+    check('B26.2 N1: after Dojah verifies TUNDE | ADEWALE | OKAFOR, the bank account "OKAFOR, TUNDE ADEWALE" is added (201); a different middle name, the father\'s and the sister\'s accounts are refused (400)',
+      tunKyc.status === 200 && tunProfile.identityVerified && tunProfile.identityVerifiedName === 'TUNDE ADEWALE OKAFOR' && tunOwn.status === 201
+      && [tunOtherMiddle, tunFather, tunSister].every((r) => r.status === 400 && /does not match your verified name/.test(r.body.message))
+      && (await prisma.payoutAccount.count({ where: { userId: tun.userId } })) === 1,
+      { kyc: tunKyc.status, name: tunProfile.identityVerifiedName, own: tunOwn.body, refused: [tunOtherMiddle, tunFather, tunSister].map((r) => r.status) });
+    await deposit(tun.email, 5000);
+    flw.payoutMode = 'accept';
+    await resetLimits();
+    const tunPayouts = flw.payoutCalls.length;
+    const tunWithdraw = await api('POST', '/pay/withdraw', { token: tun.token, body: { amount: '1000', payoutAccountId: tunOwn.body.data?.id ?? '-', pin: PIN } });
+    check('B26.2 N1: a bank withdrawal to the surname-first account "OKAFOR, TUNDE ADEWALE" goes through (the B26.1 regression refused it)',
+      (tunWithdraw.status === 201 || tunWithdraw.status === 200) && flw.payoutCalls.length === tunPayouts + 1, tunWithdraw.body);
+    await prisma.fiatTransaction.updateMany({ where: { userId: tun.userId, type: 'WITHDRAW', status: { in: ['PENDING', 'PROCESSING'] } }, data: { needsReview: true, reviewReason: 'e2e-parked' } });
+
+    // ---- B26.2 N1 (d): Quidax gets the first and last names from Dojah's parts, never from splitting the display name.
+    await parkOpen();
+    const mjo = await seller('b262_mjo', { kycName: ['Mary Jane', 'Ngozi', 'Okafor Bello'], accountName: 'OKAFOR BELLO, MARY JANE NGOZI', balance: '50' });
+    await resetLimits();
+    const initsMjo = quidax.sellInits.length;
+    const mjoSale = await sell(mjo, { amount: 12 });
+    const mjoInit = quidax.sellInits.slice(initsMjo);
+    check('B26.2 N1: a sale to the surname-first account "OKAFOR BELLO, MARY JANE NGOZI" goes through, and Quidax is given first name "Mary Jane" and last name "Okafor Bello" (the parts), not a split of "Mary Jane Ngozi Okafor Bello"',
+      mjoSale.status === 201 && mjoInit.length === 1 && mjoInit[0].customer.first_name === 'Mary Jane' && mjoInit[0].customer.last_name === 'Okafor Bello',
+      { sale: mjoSale.status, body: mjoSale.status === 201 ? undefined : mjoSale.body, customer: mjoInit[0]?.customer });
+
+    // ---- B26.2 N1 (c): a display name without parts cannot be stored, and if one were read it fails closed.
+    const nameUtil = dist('utils/name-match.util');
+    const dbRefuses = async (data) => { try { await prisma.userProfile.update({ where: { userId: tun.userId }, data }); return false; } catch { return true; } };
+    const refusedNoParts = await dbRefuses({ ...NO_KYC_NAME, identityVerifiedName: 'Tunde Okafor' });
+    const refusedDrift = await dbRefuses({ ...kycNameCols('TUNDE', 'ADEWALE', 'OKAFOR'), identityVerifiedName: 'TUNDE OKAFOR' });
+    const refusedNoLast = await dbRefuses({ ...kycNameCols('TUNDE', null, 'OKAFOR'), identityVerifiedLastName: null });
+    const refusedBlankMiddle = await dbRefuses({ ...kycNameCols('TUNDE', null, 'OKAFOR'), identityVerifiedMiddleName: ' ', identityVerifiedName: 'TUNDE   OKAFOR' });
+    const readNoParts = nameUtil.readStoredVerifiedName?.({ ...NO_KYC_NAME, identityVerifiedName: 'Tunde Okafor' });
+    const readDrift = nameUtil.readStoredVerifiedName?.({ ...kycNameCols('TUNDE', 'ADEWALE', 'OKAFOR'), identityVerifiedName: 'TUNDE OKAFOR' });
+    const readNone = nameUtil.readStoredVerifiedName?.(NO_KYC_NAME);
+    check('B26.2 N1: the database refuses a verified name without its parts, one that differs from its parts, a missing last name and a blank middle name (user_profiles_verified_name_parts_check); the reader fails closed on both shapes (unreadable, never split)',
+      refusedNoParts && refusedDrift && refusedNoLast && refusedBlankMiddle && readNoParts?.kind === 'unreadable' && readDrift?.kind === 'unreadable' && readNone?.kind === 'none',
+      { refusedNoParts, refusedDrift, refusedNoLast, refusedBlankMiddle, readNoParts, readDrift, readNone });
     quidax.sellOrders.clear();
   });
 

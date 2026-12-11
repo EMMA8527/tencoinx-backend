@@ -25,6 +25,9 @@ import { generateReference, maskAccountNumber } from '../../utils/money.util';
 import {
   BANK_ACCOUNT_NAME_MISMATCH,
   namesMatch,
+  readStoredVerifiedName,
+  STORED_VERIFIED_NAME_SELECT,
+  VERIFIED_NAME_UNREADABLE,
 } from '../../utils/name-match.util';
 import {
   DepositMethodKey,
@@ -1198,16 +1201,25 @@ export class PayService {
     userId: string,
     payoutAccount: PayoutAccountRecord,
   ): Promise<void> {
-    const kyc = await this.prisma.userProfile.findUnique({
-      where: { userId },
-      select: { identityVerifiedName: true },
-    });
-    if (!kyc?.identityVerifiedName?.trim()) {
+    const stored = readStoredVerifiedName(
+      await this.prisma.userProfile.findUnique({
+        where: { userId },
+        select: STORED_VERIFIED_NAME_SELECT,
+      }),
+    );
+    if (stored.kind === 'none') {
+      // N2 (awaiting the CTO): shipped apps show this message as is (services/api.ts throws body.message).
       throw new BadRequestException(
         'Verify your identity before withdrawing to a bank account',
       );
     }
-    if (!namesMatch(kyc.identityVerifiedName, payoutAccount.accountName)) {
+    if (stored.kind === 'unreadable') {
+      this.logger.error(
+        `Withdrawal refused for user ${userId}: the stored verified name has no readable parts`,
+      );
+      throw new BadRequestException(VERIFIED_NAME_UNREADABLE);
+    }
+    if (!namesMatch(stored.name, payoutAccount.accountName)) {
       this.logger.warn(
         `Withdrawal refused for user ${userId}: payout account ${payoutAccount.id} is not in the verified name`,
       );

@@ -28,6 +28,10 @@ import { maskAccountNumber } from '../../utils/money.util';
 import {
   BANK_ACCOUNT_NAME_MISMATCH,
   namesMatch,
+  readStoredVerifiedName,
+  STORED_VERIFIED_NAME_SELECT,
+  VERIFIED_NAME_UNREADABLE,
+  type VerifiedName,
 } from '../../utils/name-match.util';
 import { cleanJson } from '../../utils/text.util';
 import {
@@ -366,11 +370,6 @@ export class ProfileService {
     // which fails closed on an empty, one-word or non-Latin name. The name the customer typed (dto.accountName) is not
     // compared: once the bank's name is checked against the KYC name, what was typed adds nothing.
     const verifiedName = await this.verifiedIdentityName(userId);
-    if (!verifiedName) {
-      throw new BadRequestException(
-        'Verify your identity before adding a bank account',
-      );
-    }
 
     const resolved = await this.flutterWave.resolveAccount(
       accountNumber,
@@ -1102,14 +1101,36 @@ export class ProfileService {
     return `${prefixDigits}${digits}`;
   }
 
-  /** The verified (KYC) name, or null when the identity is not verified or carries no name. O(1). */
-  private async verifiedIdentityName(userId: string): Promise<string | null> {
+  /**
+   * The verified (KYC) name, read from its stored parts (B26.2 N1). A 400 telling the customer to verify when the identity
+   * is not verified or carries no name; a 400 to support, logged, when the stored name cannot be read (fail closed). O(1).
+   */
+  private async verifiedIdentityName(userId: string): Promise<VerifiedName> {
     const kyc = await this.prisma.userProfile.findUnique({
       where: { userId },
-      select: { identityVerified: true, identityVerifiedName: true },
+      select: { identityVerified: true, ...STORED_VERIFIED_NAME_SELECT },
     });
-    return kyc?.identityVerified && kyc.identityVerifiedName?.trim()
-      ? kyc.identityVerifiedName
-      : null;
+    const stored = kyc?.identityVerified
+      ? readStoredVerifiedName(kyc)
+      : ({ kind: 'none' } as const);
+    switch (stored.kind) {
+      case 'ok':
+        return stored.name;
+      case 'none':
+        throw new BadRequestException(
+          'Verify your identity before adding a bank account',
+        );
+      case 'unreadable':
+        this.logger.error(
+          `Bank account refused for user ${userId}: the stored verified name has no readable parts`,
+        );
+        throw new BadRequestException(VERIFIED_NAME_UNREADABLE);
+      default: {
+        const unreachable: never = stored;
+        throw new Error(
+          `Unhandled verified name ${JSON.stringify(unreachable)}`,
+        );
+      }
+    }
   }
 }

@@ -215,7 +215,7 @@ export function grossUpForNetworkFee(input: {
 export {
   nameTokens,
   namesMatch,
-  splitVerifiedName,
+  verifiedNameFromParts,
 } from '../../../utils/name-match.util';
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -428,6 +428,14 @@ export async function applyQuidaxSaleRecord(
       where: { id: trade.id },
       data: { providerStatus: record.status, providerSyncedAt: now },
     });
+    // N4: Quidax ended this sale. Write-once (the first final status stands), and only from a record that is this
+    // sale's own: reopenSentSale must never forget it because a later fetch answered something else.
+    if (mapping.kind === 'move' && isFinalSaleState(mapping.target)) {
+      await tx.cryptoTradeTransaction.updateMany({
+        where: { id: trade.id, providerFinalStatus: null },
+        data: { providerFinalStatus: record.status },
+      });
+    }
     return { state, status: current.status, moved, review, flagged };
   });
 
@@ -525,21 +533,12 @@ export type SaleSendResult = {
   state: CryptoSaleState;
   /** Set when the outcome contradicts what we or Quidax already recorded, and the sale was flagged now. */
   flagged: ReviewReason | null;
+  /** N3: the sale was FAILED and this verified send reopened it (F1); the customer must hear that it is going ahead. */
+  reopened: boolean;
 };
 
 /** The review reason for a sale whose send OpenXSwitch verified as sent after the sale was failed (F1). */
 export const SALE_SENT_AFTER_FAILED: ReviewReason = 'sale-sent-after-failed';
-
-/**
- * The Quidax statuses that put a sale in a final state (SELL_MAPPING). A FAILED sale whose stored providerStatus is one
- * of these was ended by Quidax's own record, not by our send failing.
- */
-const QUIDAX_FINAL_STATUSES: readonly string[] = Object.entries(SELL_MAPPING)
-  .filter(
-    ([, mapping]) =>
-      mapping.kind === 'move' && isFinalSaleState(mapping.target),
-  )
-  .map(([status]) => status);
 
 /**
  * Moves the sale a crypto withdrawal belongs to, from OpenXSwitch's verified outcome of that withdrawal (or our own
@@ -587,6 +586,7 @@ export async function applySaleSendOutcome(
         })
       ).saleState ?? sale.saleState);
   let flagged: ReviewReason | null = null;
+  let reopened = false;
   if (
     !moved &&
     outcome === 'failed' &&
@@ -599,6 +599,7 @@ export async function applySaleSendOutcome(
   if (!moved && outcome === 'succeeded' && state === CryptoSaleState.FAILED) {
     if (await reopenSentSale(tx, sale.id, now)) {
       moved = true;
+      reopened = true;
       state = CryptoSaleState.CRYPTO_SENT;
     }
     if (await flagTradeForReview(tx, sale.id, SALE_SENT_AFTER_FAILED))
@@ -611,6 +612,7 @@ export async function applySaleSendOutcome(
     moved,
     state,
     flagged,
+    reopened,
   };
 }
 
@@ -626,8 +628,11 @@ export async function applySaleSendOutcome(
  * at it while flagged (the reconciler's sale scan).
  *
  * A FAILED that Quidax reported (failed, cancelled, abandoned, expired; or a refund) stands: Quidax's record is the fact
- * there, and the flag alone sends it to a person. Conditional UPDATE, so a Quidax final status landing at the same
- * moment wins and this does nothing (Postgres re-checks the WHERE on the changed row). O(1).
+ * there, and the flag alone sends it to a person. N4 (B26.2): that is keyed on providerFinalStatus, which records whether
+ * Quidax EVER reported a final status for this sale and is never overwritten, not on providerStatus, which every fetch
+ * overwrites. Whether Quidax can answer a non-final status after a final one is not documented; with this key it does
+ * not matter. Conditional UPDATE, so a Quidax final status landing at the same moment wins and this does nothing
+ * (Postgres re-checks the WHERE on the changed row). O(1).
  */
 async function reopenSentSale(
   tx: Pick<Prisma.TransactionClient, 'cryptoTradeTransaction'>,
@@ -638,10 +643,7 @@ async function reopenSentSale(
     where: {
       id: tradeId,
       saleState: CryptoSaleState.FAILED,
-      OR: [
-        { providerStatus: null },
-        { providerStatus: { notIn: [...QUIDAX_FINAL_STATUSES] } },
-      ],
+      providerFinalStatus: null,
     },
     data: {
       ...moveData(CryptoSaleState.CRYPTO_SENT, now),
@@ -652,7 +654,10 @@ async function reopenSentSale(
   return count === 1;
 }
 
-/** After the commit: the customer hears about a sale the send failed. Never throws. */
+/**
+ * After the commit: the customer hears about a sale the send failed, and (N3) about a failed sale a late verified send
+ * reopened, which they were told had failed. Never throws.
+ */
 export async function notifySaleSendOutcome(
   deps: Pick<SaleDeps, 'notifications' | 'logger'>,
   result: SaleSendResult | null,
@@ -665,7 +670,11 @@ export async function notifySaleSendOutcome(
         : `sale ${result.reference}: OpenXSwitch reports the send failed after Quidax reported the crypto received; flagged ${result.flagged}`,
     );
   }
-  const kind = result.moved ? NOTIFY_ON[result.state] : undefined;
+  const kind: TradeNotificationKind | undefined = result.reopened
+    ? 'crypto.sell.resumed'
+    : result.moved
+      ? NOTIFY_ON[result.state]
+      : undefined;
   if (!kind) return;
   await bestEffort(
     deps.logger,

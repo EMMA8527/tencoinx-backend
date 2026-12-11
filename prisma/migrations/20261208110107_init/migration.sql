@@ -137,6 +137,9 @@ CREATE TABLE "user_profiles" (
     "bvn_verified_at" TIMESTAMPTZ,
     "bvn_number" TEXT,
     "identity_verified_name" TEXT,
+    "identity_verified_first_name" TEXT,
+    "identity_verified_middle_name" TEXT,
+    "identity_verified_last_name" TEXT,
     "identity_verified_phone" TEXT,
     "identity_verified_dob" TEXT,
     "notification_token" TEXT,
@@ -840,6 +843,7 @@ CREATE TABLE "crypto_trade_transactions" (
     "completed_at" TIMESTAMPTZ,
     "provider_status" TEXT,
     "provider_synced_at" TIMESTAMPTZ,
+    "provider_final_status" TEXT,
     "reconcile_attempts" INTEGER NOT NULL DEFAULT 0,
     "next_reconcile_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "needs_review" BOOLEAN NOT NULL DEFAULT false,
@@ -1322,4 +1326,16 @@ ALTER TABLE "crypto_wallets" ADD CONSTRAINT "crypto_wallets_chain_canonical_chec
 ALTER TABLE "crypto_trade_transactions" ADD CONSTRAINT "crypto_trade_transactions_sale_shape_check" CHECK (
   ("type" = 'SELL_CRYPTO') = ("sale_state" IS NOT NULL)
   AND ("sale_state" IS NULL OR ("crypto_transaction_id" IS NOT NULL AND "crypto_send_amount" IS NOT NULL AND "crypto_send_amount" >= "crypto_amount"))
+);
+
+-- Written by hand (B26.2, N1, D-013): the verified (KYC) name is either absent, or its parts are set and the display
+-- string is exactly concat_ws(' ', first, middle, last), so name matching never has to guess which word is which and the
+-- display string can never drift from the parts (schema.prisma, UserProfile; utils/name-match.util.ts). Every comparison
+-- is guarded by IS NOT NULL, because a CHECK that evaluates to NULL passes.
+ALTER TABLE "user_profiles" ADD CONSTRAINT "user_profiles_verified_name_parts_check" CHECK (
+  ("identity_verified_name" IS NULL AND "identity_verified_first_name" IS NULL AND "identity_verified_middle_name" IS NULL AND "identity_verified_last_name" IS NULL)
+  OR ("identity_verified_name" IS NOT NULL AND "identity_verified_first_name" IS NOT NULL AND "identity_verified_last_name" IS NOT NULL
+      AND btrim("identity_verified_first_name") <> '' AND btrim("identity_verified_last_name") <> ''
+      AND ("identity_verified_middle_name" IS NULL OR btrim("identity_verified_middle_name") <> '')
+      AND "identity_verified_name" = concat_ws(' ', "identity_verified_first_name", "identity_verified_middle_name", "identity_verified_last_name"))
 );

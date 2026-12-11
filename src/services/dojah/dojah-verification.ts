@@ -15,6 +15,11 @@
  * Pure: no I/O. O(size of the record) per call.
  */
 
+import {
+  type VerifiedName,
+  verifiedNameFromParts,
+} from '../../utils/name-match.util';
+
 export type VerificationThresholds = {
   /** Minimum selfie-to-ID match confidence, 0-100. */
   selfieMatch: number;
@@ -57,8 +62,8 @@ export type VerifiedIdentity = {
   /** Lower case, e.g. "bvn", "nin". */
   type: string;
   number: string;
-  firstName: string;
-  lastName: string;
+  /** B26.2 (N1): the record's name with its middle name(s) kept, as Dojah returned the parts. */
+  name: VerifiedName;
   dob: string | null;
   phone: string | null;
 };
@@ -373,7 +378,14 @@ export function assessVerification(
   const recordName =
     nameFrom(governmentRecord) ??
     nameFrom(asRecord(at(record, 'data', 'id', 'data', 'id_data')));
-  if (!recordName) {
+  const verifiedName = recordName
+    ? verifiedNameFromParts(
+        recordName.first,
+        recordName.middle,
+        recordName.last,
+      )
+    : null;
+  if (!recordName || !verifiedName) {
     reasons.push('record_name_missing');
   } else {
     const names = namesCompatible(profile, recordName);
@@ -384,7 +396,7 @@ export function assessVerification(
   if (
     reasons.length > 0 ||
     selfieMatch === null ||
-    !recordName ||
+    !verifiedName ||
     !id.type ||
     !id.number
   ) {
@@ -403,8 +415,7 @@ export function assessVerification(
     identity: {
       type: id.type,
       number: id.number,
-      firstName: recordName.first,
-      lastName: recordName.last,
+      name: verifiedName,
       dob: firstText(
         identitySource.date_of_birth,
         identitySource.dob,

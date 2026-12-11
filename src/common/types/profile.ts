@@ -43,6 +43,9 @@ export interface IUserProfile {
     identityType: string | null;
     identityNumber: string | null;
     identityVerifiedName: string | null;
+    identityVerifiedFirstName: string | null;
+    identityVerifiedMiddleName: string | null;
+    identityVerifiedLastName: string | null;
     identityVerifiedPhone: string | null;
     identityVerifiedDob: string | null;
 

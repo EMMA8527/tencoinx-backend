@@ -11,6 +11,7 @@ import { PrismaService } from 'src/prisma/prisma.service';
 import { ApiKeyService } from '../api-key/api-key.service';
 import { cleanJson, redactForLog } from 'src/utils/text.util';
 import { logUserActivity, USER_ACTIVITY } from 'src/utils/user-activity.util';
+import { verifiedNameColumns } from 'src/utils/name-match.util';
 import {
   getLivenessThreshold,
   getSelfieMatchThreshold,
@@ -317,7 +318,8 @@ export class DojahService {
           ...(selfieUrl ? { selfieUrl } : {}),
           identityType: identity.type,
           identityNumber: identity.number,
-          identityVerifiedName: `${identity.firstName} ${identity.lastName}`,
+          // B26.2 (N1): the full record name, middle name(s) included, plus its parts (name-match.util.ts).
+          ...verifiedNameColumns(identity.name),
           ...(identity.dob ? { identityVerifiedDob: identity.dob } : {}),
           ...(identity.phone ? { identityVerifiedPhone: identity.phone } : {}),
           ...(identity.type === 'bvn'
@@ -385,8 +387,8 @@ export class DojahService {
         await tx.user.update({
           where: { id: userId },
           data: {
-            firstName: assessment.identity.firstName,
-            lastName: assessment.identity.lastName,
+            firstName: assessment.identity.name.first,
+            lastName: assessment.identity.name.last,
           },
         });
         await tx.notification.create({

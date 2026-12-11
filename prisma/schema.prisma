@@ -234,7 +234,15 @@ model UserProfile {
   bvnVerified                Boolean   @default(false) @map("bvn_verified")
   bvnVerifiedAt              DateTime? @map("bvn_verified_at") @db.Timestamptz
   bvnNumber                  String?   @map("bvn_number")
+  // B26.2 (N1, D-013): the verified (KYC) name from the government record, as Dojah returned it. identityVerifiedName is
+  // the display string (first, middle, last, single-spaced); the parts are what name matching and providers use, so
+  // nothing ever splits the display string to guess which word is the first or last name (utils/name-match.util.ts). A
+  // hand-written CHECK at the end of the init migration keeps them together: all null, or first and last set and the
+  // display string exactly concat_ws(' ', first, middle, last).
   identityVerifiedName       String?   @map("identity_verified_name")
+  identityVerifiedFirstName  String?   @map("identity_verified_first_name")
+  identityVerifiedMiddleName String?   @map("identity_verified_middle_name")
+  identityVerifiedLastName   String?   @map("identity_verified_last_name")
   identityVerifiedPhone      String?   @map("identity_verified_phone")
   identityVerifiedDob        String?   @map("identity_verified_dob")
   notificationToken          String?   @map("notification_token")
@@ -1326,6 +1334,10 @@ model CryptoTradeTransaction {
   // B70: Quidax's own status, exactly as last fetched from its API (never from a webhook body), and when that was.
   providerStatus   String?   @map("provider_status")
   providerSyncedAt DateTime? @map("provider_synced_at") @db.Timestamptz
+  // B26.2 (N4): the first status Quidax's API reported that ends a sale (crypto-sale.ts, SELL_MAPPING), exactly as
+  // fetched. Write-once: providerStatus is overwritten by every fetch, this never is, so "Quidax ended this sale" cannot
+  // be forgotten by a later answer. A FAILED sale is reopened by a late verified send (F1) only while this is null.
+  providerFinalStatus String? @map("provider_final_status")
 
   // B70 requery (the withdrawal reconciler's machinery): open buys are re-fetched when due; every inconclusive look pushes
   // the next one out, and after RECONCILE_MAX_ATTEMPTS, or anything that cannot fix itself, needsReview sends it to a

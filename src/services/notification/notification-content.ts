@@ -296,6 +296,14 @@ export function tradeNotificationContent(
         'Crypto sale refunded',
         `Your sale of ${decimalString(trade.cryptoAmount)} ${trade.cryptoCurrency} was refunded. The crypto is being returned to your wallet.`,
       );
+    case 'crypto.sell.resumed':
+      // B26.2 (N3): it follows a "Crypto sale failed" message, so it says plainly that one no longer holds.
+      return tradeUpdate(
+        kind,
+        trade,
+        'Crypto sale going ahead',
+        `Good news: your ${decimalString(trade.cryptoAmount)} ${trade.cryptoCurrency} did reach our payout partner, so your sale is going ahead after all. Please ignore our earlier message that it failed. We will let you know when ${decimalString(trade.fiatAmount, 2)} ${trade.fiatCurrency} is paid to your bank account.`,
+      );
     default: {
       const unreachable: never = kind;
       throw new Error(`Unhandled trade notification ${String(unreachable)}`);
