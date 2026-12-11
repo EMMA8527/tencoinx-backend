@@ -65,10 +65,15 @@ CREATE TABLE "users" (
     "email" TEXT NOT NULL,
     "phone" TEXT,
     "password_hash" TEXT,
+    "full_name" TEXT NOT NULL,
     "first_name" TEXT NOT NULL,
     "last_name" TEXT NOT NULL,
     "other_name" TEXT,
     "username" TEXT,
+    "terms_version" TEXT,
+    "terms_accepted_at" TIMESTAMPTZ,
+    "privacy_version" TEXT,
+    "privacy_accepted_at" TIMESTAMPTZ,
     "user_type" "UserType" NOT NULL DEFAULT 'PERSONAL',
     "account_status" "AccountStatus" NOT NULL DEFAULT 'ACTIVE',
     "funds_locked" BOOLEAN NOT NULL DEFAULT false,
@@ -1339,4 +1344,18 @@ ALTER TABLE "user_profiles" ADD CONSTRAINT "user_profiles_verified_name_parts_ch
       AND btrim("identity_verified_first_name") <> '' AND btrim("identity_verified_last_name") <> ''
       AND ("identity_verified_middle_name" IS NULL OR btrim("identity_verified_middle_name") <> '')
       AND "identity_verified_name" = concat_ws(' ', "identity_verified_first_name", "identity_verified_middle_name", "identity_verified_last_name"))
+);
+
+-- Written by hand (D-013): the full name is stored canonical, trimmed with every run of whitespace one space and never
+-- blank, which the sign-up validation produces (utils/user-name.util.ts normalizeFullName) and the app shows as is
+-- (schema.prisma, User).
+ALTER TABLE "users" ADD CONSTRAINT "users_full_name_canonical_check" CHECK (
+  "full_name" <> '' AND "full_name" = btrim(regexp_replace("full_name", '\s+', ' ', 'g'))
+);
+
+-- Written by hand (D-013): an accepted agreement is a version and the time it was accepted, both or neither
+-- (schema.prisma, User).
+ALTER TABLE "users" ADD CONSTRAINT "users_agreements_check" CHECK (
+  ("terms_version" IS NULL) = ("terms_accepted_at" IS NULL)
+  AND ("privacy_version" IS NULL) = ("privacy_accepted_at" IS NULL)
 );

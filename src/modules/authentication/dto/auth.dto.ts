@@ -6,10 +6,32 @@ import {
   MaxLength,
   MinLength,
   IsUUID,
+  ValidateIf,
 } from 'class-validator';
 import { Transform } from 'class-transformer';
+import { AbsentWith } from '../../../common/decorators/absent-with.decorator';
 import { Match } from '../../../common/decorators/match.decorator';
 import { normalizeOtpCodeInput } from 'src/utils/otp.util';
+import {
+  FULL_NAME_MAX_LENGTH,
+  FULL_NAME_MIN_LENGTH,
+  FULL_NAME_PATTERN,
+  normalizeFullName,
+} from 'src/utils/user-name.util';
+
+/** D-013: refused when a sign-up names the customer both ways. */
+export const SIGNUP_NAME_AMBIGUOUS =
+  'Send either fullName or firstName and lastName, not both';
+
+/** An accepted agreement version: 1 to 32 characters, starting with a letter or digit ("2026-12-01", "v1.2"). */
+const AGREEMENT_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:+-]{0,31}$/;
+
+const trimmed = ({ value }: { value: unknown }) =>
+  typeof value === 'string' ? value.trim() : value;
+
+/** Whether a legacy (firstName/lastName) name was sent at all, whatever its values. */
+const sentLegacyName = (dto: SignupDto) =>
+  dto.firstName !== undefined || dto.lastName !== undefined;
 
 export class SignupDto {
   @IsString()
@@ -27,28 +49,84 @@ export class SignupDto {
   )
   invitationCode?: string;
 
-  @IsString()
-  @MinLength(1)
-  @MaxLength(100)
-  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
-  firstName: string;
+  /**
+   * D-013: the customer's full name, as typed ("Emma Paul"). Two or more words of letters, single hyphens or apostrophes
+   * inside a word allowed, no digits; 2 to 100 characters after trimming and collapsing spaces. Required unless a legacy
+   * app sends firstName and lastName instead; sending both forms is refused (SIGNUP_NAME_AMBIGUOUS, a validation error,
+   * which this API answers 422).
+   */
+  @ValidateIf(
+    (dto: SignupDto) => dto.fullName !== undefined || !sentLegacyName(dto),
+  )
+  @IsString({ message: 'fullName is required' })
+  @MinLength(FULL_NAME_MIN_LENGTH)
+  @MaxLength(FULL_NAME_MAX_LENGTH)
+  @Matches(FULL_NAME_PATTERN, {
+    message:
+      'fullName must be at least two words of letters (hyphens and apostrophes allowed, no digits)',
+  })
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' ? normalizeFullName(value) : value,
+  )
+  fullName?: string;
 
-  @IsString()
-  @MinLength(1)
+  /** Legacy (apps before D-013): with lastName, instead of fullName. */
+  @ValidateIf(sentLegacyName)
+  @AbsentWith('fullName', { message: SIGNUP_NAME_AMBIGUOUS })
+  @IsString({ message: 'firstName is required with lastName' })
+  @MinLength(1, { message: 'firstName must not be blank' })
   @MaxLength(100)
-  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
-  lastName: string;
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' ? normalizeFullName(value) : value,
+  )
+  firstName?: string;
 
+  /** Legacy (apps before D-013): with firstName, instead of fullName. */
+  @ValidateIf(sentLegacyName)
+  @AbsentWith('fullName', { message: SIGNUP_NAME_AMBIGUOUS })
+  @IsString({ message: 'lastName is required with firstName' })
+  @MinLength(1, { message: 'lastName must not be blank' })
+  @MaxLength(100)
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' ? normalizeFullName(value) : value,
+  )
+  lastName?: string;
+
+  /**
+   * Optional since D-013: the server generates one from the name when absent. Apps that still choose one keep the old
+   * rule (3 to 20 letters, digits or underscores, stored lower case) and get a 409 when it is taken.
+   */
+  @IsOptional()
   @IsString()
   @MinLength(3)
   @MaxLength(20)
   @Matches(/^[a-zA-Z0-9_]+$/, {
     message: 'username can only contain letters, numbers, and underscores',
   })
-  @Transform(({ value }) =>
+  @Transform(({ value }: { value: unknown }) =>
     typeof value === 'string' ? value.trim().toLowerCase() : value,
   )
-  username: string;
+  username?: string;
+
+  /** D-013: the Terms and Conditions version the customer accepted, stored with the time of sign-up. */
+  @IsOptional()
+  @IsString()
+  @Matches(AGREEMENT_VERSION_PATTERN, {
+    message:
+      'termsVersion must be 1 to 32 letters, digits or . _ : + - and start with a letter or digit',
+  })
+  @Transform(trimmed)
+  termsVersion?: string;
+
+  /** D-013: the Privacy Policy version the customer accepted, stored with the time of sign-up. */
+  @IsOptional()
+  @IsString()
+  @Matches(AGREEMENT_VERSION_PATTERN, {
+    message:
+      'privacyVersion must be 1 to 32 letters, digits or . _ : + - and start with a letter or digit',
+  })
+  @Transform(trimmed)
+  privacyVersion?: string;
 
   @IsEmail()
   @Transform(({ value }) =>

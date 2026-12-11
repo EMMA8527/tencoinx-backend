@@ -23,16 +23,20 @@ import { FlutterWaveService } from '../../services/flutterwave/flutterwave.servi
 import { OtpService } from '../../services/otp/otp.service';
 import { TermiiService } from '../../services/termii/termii.service';
 import { normalizePhoneNumber } from '../../utils/phone.util';
-import { formatUserName } from '../../utils/user-name.util';
 import { maskAccountNumber } from '../../utils/money.util';
 import {
   BANK_ACCOUNT_NAME_MISMATCH,
   namesMatch,
   readStoredVerifiedName,
   STORED_VERIFIED_NAME_SELECT,
+  type StoredVerifiedNameColumns,
   type VerifiedName,
 } from '../../utils/name-match.util';
-import { requireVerifiedName } from '../../utils/verified-name.util';
+import {
+  providerPersonName,
+  requireVerifiedName,
+  type ProviderPersonName,
+} from '../../utils/verified-name.util';
 import { cleanJson } from '../../utils/text.util';
 import {
   DEFAULT_MOBILE_MONEY_PROVIDERS,
@@ -146,8 +150,10 @@ export class ProfileService {
       }
     }
 
-    const firstName = user.firstName;
-    const lastName = [user.otherName, user.lastName].filter(Boolean).join(' ');
+    // B127 (D-013): a BVN/NIN-bound account carries the verified name once there is one, never the display name.
+    const name = this.accountHolderName(user, profile, 'Virtual account');
+    const firstName = name.first;
+    const lastName = [name.middle, name.last].filter(Boolean).join(' ');
     const phoneNumber = normalizePhoneNumber(user.phone!);
 
     const flutterWaveAccount = await this.flutterWave.createVirtualAccount({
@@ -525,7 +531,8 @@ export class ProfileService {
     const data = await this.linkMobileMoneyAccount(userId, ctx, {
       phoneNumber: user.phone!,
       network,
-      accountName: formatUserName(user),
+      accountName: this.accountHolderName(user, user.profile, 'Mobile money')
+        .full,
       currency: ctx.currencyCode,
       providerCode,
     });
@@ -599,7 +606,13 @@ export class ProfileService {
 
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
-      select: { firstName: true, lastName: true, otherName: true },
+      select: {
+        id: true,
+        firstName: true,
+        lastName: true,
+        otherName: true,
+        profile: { select: STORED_VERIFIED_NAME_SELECT },
+      },
     });
 
     if (!user) {
@@ -609,7 +622,8 @@ export class ProfileService {
     const data = await this.linkMobileMoneyAccount(userId, ctx, {
       phoneNumber: dto.phoneNumber.trim(),
       network,
-      accountName: formatUserName(user),
+      accountName: this.accountHolderName(user, user.profile, 'Mobile money')
+        .full,
       currency: ctx.currencyCode,
       isDefault: dto.isDefault,
       providerCode,
@@ -1099,6 +1113,27 @@ export class ProfileService {
     }
 
     return `${prefixDigits}${digits}`;
+  }
+
+  /**
+   * B127 (D-013): the account holder's name for a provider account (virtual account, mobile money): the verified (KYC)
+   * parts once there are any, the sign-up name before. A 400 to support, logged, if the stored name cannot be read. O(1).
+   */
+  private accountHolderName(
+    user: {
+      id: string;
+      firstName: string;
+      lastName: string;
+      otherName: string | null;
+    },
+    profile: StoredVerifiedNameColumns | null | undefined,
+    action: string,
+  ): ProviderPersonName {
+    return providerPersonName(readStoredVerifiedName(profile), user, {
+      logger: this.logger,
+      userId: user.id,
+      action,
+    });
   }
 
   /**

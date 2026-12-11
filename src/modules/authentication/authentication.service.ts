@@ -3,8 +3,10 @@ import {
   ConflictException,
   Injectable,
   Logger,
+  ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
+import { randomInt } from 'node:crypto';
 import { API_MESSAGES } from '../../common/constants/api-messages';
 import {
   AccountStatus,
@@ -32,16 +34,51 @@ import {
   PinSigninDto,
   ResetPasswordDto,
   SigninDto,
+  SIGNUP_NAME_AMBIGUOUS,
   SignupDto,
   VerifySigninDto,
 } from './dto/auth.dto';
 import type { ClientContext } from '../../utils/request-context.util';
 import { signInSessionExpiry } from '../../utils/session.util';
-import { formatUserName } from '../../utils/user-name.util';
+import {
+  formatUserName,
+  signupNameFromFullName,
+  signupNameFromLegacyParts,
+  type SignupNameColumns,
+} from '../../utils/user-name.util';
+import {
+  USERNAME_MAX_ATTEMPTS,
+  usernameBase,
+  usernameCandidate,
+} from '../../utils/username.util';
+import { uniqueViolationFields } from '../../utils/prisma-error.util';
 
 import { OtpService } from '../../services/otp/otp.service';
 import { PinAttemptService } from '../../common/security/pin-attempts.service';
 const MAX_UID_ATTEMPTS = 5;
+
+/** A sign-up that lost a race it cannot resolve itself (see signup); nothing was written. */
+const SIGNUP_RETRY_MESSAGE =
+  'We could not create your account just now. Please try again.';
+
+/**
+ * The name columns for a sign-up (D-013), from whichever form SignupDto let through. The DTO already refuses both forms
+ * together and neither; this refuses them again (400) rather than trust that, because a wrong split would be stored.
+ */
+function signupNameColumns(dto: SignupDto): SignupNameColumns {
+  const legacy = dto.firstName !== undefined || dto.lastName !== undefined;
+  if (dto.fullName !== undefined && !legacy) {
+    return signupNameFromFullName(dto.fullName);
+  }
+  if (dto.fullName === undefined && dto.firstName && dto.lastName) {
+    return signupNameFromLegacyParts(dto.firstName, dto.lastName);
+  }
+  throw new BadRequestException(
+    dto.fullName !== undefined && legacy
+      ? SIGNUP_NAME_AMBIGUOUS
+      : 'Send fullName, or firstName and lastName',
+  );
+}
 
 export type { AuthResult };
 
@@ -56,20 +93,32 @@ export class AuthenticationService {
     private readonly pinAttempts: PinAttemptService,
   ) {}
 
+  /**
+   * D-013: the name arrives as fullName or as the legacy firstName + lastName (SignupDto refuses both, and neither), and
+   * the username is the client's (legacy) or generated. A generated username is never looked up first: the insert is
+   * tried and the unique index decides, so two simultaneous sign-ups with one name cannot both take it, and the answer
+   * never says whether a given username exists. At most USERNAME_MAX_ATTEMPTS inserts, each O(1) work besides the
+   * database; a client-chosen username gets one.
+   */
   async signup(
     dto: SignupDto,
     context: ClientContext,
   ): Promise<{ message: string; user: UserAuthEntity }> {
     const email = dto.email;
-    const username = dto.username;
-    const phone = dto?.phone?.replaceAll('+', '');
+    const phone = dto.phone.replaceAll('+', '');
+    const name = signupNameColumns(dto);
+    const chosenUsername = dto.username ?? null;
 
     const { currencyCode, country, countryCode } =
       await this.resolveCountryCode(dto.country_id);
 
     const existing = await this.prisma.user.findFirst({
       where: {
-        OR: [{ email }, { username }, { phone }],
+        OR: [
+          { email },
+          { phone },
+          ...(chosenUsername === null ? [] : [{ username: chosenUsername }]),
+        ],
       },
       select: { email: true, username: true, phone: true },
     });
@@ -78,7 +127,7 @@ export class AuthenticationService {
       if (existing.email === email) {
         throw new ConflictException('email already registered');
       }
-      if (existing.username === username) {
+      if (chosenUsername !== null && existing.username === chosenUsername) {
         throw new ConflictException('username already taken');
       }
       throw new ConflictException('phone number already registered');
@@ -88,34 +137,111 @@ export class AuthenticationService {
     const pinHash = await hashSecret(dto.pin);
     const uid = await this.createUniqueUid();
     const now = new Date();
+    const generatedBase =
+      chosenUsername === null ? usernameBase(name.fullName) : null;
 
-    const user = await this.prisma.$transaction(async (tx) => {
-      const created = await tx.user.create({
-        data: {
+    for (let attempt = 0; attempt < USERNAME_MAX_ATTEMPTS; attempt++) {
+      const username =
+        generatedBase === null
+          ? chosenUsername
+          : usernameCandidate(generatedBase, attempt, randomInt);
+      try {
+        const user = await this.createSignupUser({
           uid,
           email,
           phone,
           passwordHash,
           pinHash,
-          pinCreatedAt: now,
-          firstName: dto.firstName,
-          lastName: dto.lastName,
+          now,
+          name,
           username,
+          termsVersion: dto.termsVersion ?? null,
+          privacyVersion: dto.privacyVersion ?? null,
+          profile: {
+            country,
+            countryCode,
+            currencyCode,
+            invitationCode: dto.invitationCode ?? null,
+            fiatCurrencyConfigId: dto.country_id,
+          },
+          ipAddress: context.ipAddress,
+        });
+        return {
+          message: API_MESSAGES.SIGNUP_SUCCESS,
+          user: UserAuthEntity.from(user),
+        };
+      } catch (error) {
+        const fields = uniqueViolationFields(error);
+        if (fields === null) throw error;
+        if (fields.includes('email')) {
+          throw new ConflictException('email already registered');
+        }
+        if (fields.includes('username')) {
+          if (generatedBase !== null) continue;
+          throw new ConflictException('username already taken');
+        }
+        // uid (createUniqueUid checked it a moment ago) or wallet_ref_id: a race lost with odds near zero.
+        this.logger.warn(
+          `Sign-up lost a unique-key race on ${fields.join(', ')}; the client may retry`,
+        );
+        throw new ServiceUnavailableException(SIGNUP_RETRY_MESSAGE);
+      }
+    }
+
+    // Only a generated username gets here: every candidate was taken (see USERNAME_MAX_ATTEMPTS).
+    this.logger.warn(
+      `Sign-up found no free username in ${USERNAME_MAX_ATTEMPTS} attempts; the client may retry`,
+    );
+    throw new ServiceUnavailableException(SIGNUP_RETRY_MESSAGE);
+  }
+
+  /** One sign-up insert: the user, the profile and both audit rows, together or not at all. */
+  private createSignupUser(input: {
+    uid: string;
+    email: string;
+    phone: string;
+    passwordHash: string;
+    pinHash: string;
+    now: Date;
+    name: SignupNameColumns;
+    username: string | null;
+    termsVersion: string | null;
+    privacyVersion: string | null;
+    profile: {
+      country: string;
+      countryCode: string;
+      currencyCode: string;
+      invitationCode: string | null;
+      fiatCurrencyConfigId: string;
+    };
+    ipAddress: string | undefined;
+  }): Promise<User> {
+    const { now, ipAddress } = input;
+    return this.prisma.$transaction(async (tx) => {
+      const created = await tx.user.create({
+        data: {
+          uid: input.uid,
+          email: input.email,
+          phone: input.phone,
+          passwordHash: input.passwordHash,
+          pinHash: input.pinHash,
+          pinCreatedAt: now,
+          fullName: input.name.fullName,
+          firstName: input.name.firstName,
+          lastName: input.name.lastName,
+          username: input.username,
+          termsVersion: input.termsVersion,
+          termsAcceptedAt: input.termsVersion === null ? null : now,
+          privacyVersion: input.privacyVersion,
+          privacyAcceptedAt: input.privacyVersion === null ? null : now,
           lastActiveAt: now,
           profile: {
             create: {
-              country,
-              countryCode,
-              currencyCode,
-              defaultCurrency: currencyCode,
+              ...input.profile,
+              defaultCurrency: input.profile.currencyCode,
               state: '--',
-              invitationCode: dto.invitationCode ?? null,
-              fiatCurrencyConfigId: dto.country_id,
             },
           },
-        },
-        include: {
-          profile: true,
         },
       });
 
@@ -124,7 +250,7 @@ export class AuthenticationService {
           userId: created.id,
           action: 'USER_SIGNUP',
           description: 'Account created',
-          ipAddress: context.ipAddress,
+          ipAddress,
         },
       });
 
@@ -133,17 +259,12 @@ export class AuthenticationService {
           userId: created.id,
           action: 'PIN_CREATED',
           description: 'Transaction PIN created',
-          ipAddress: context.ipAddress,
+          ipAddress,
         },
       });
 
       return created;
     });
-
-    return {
-      message: API_MESSAGES.SIGNUP_SUCCESS,
-      user: UserAuthEntity.from(user),
-    };
   }
 
   async signin(

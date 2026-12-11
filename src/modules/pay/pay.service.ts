@@ -26,9 +26,14 @@ import {
   BANK_ACCOUNT_NAME_MISMATCH,
   namesMatch,
   readStoredVerifiedName,
+  type StoredVerifiedName,
   STORED_VERIFIED_NAME_SELECT,
 } from '../../utils/name-match.util';
-import { requireVerifiedName } from '../../utils/verified-name.util';
+import {
+  providerPersonName,
+  requireVerifiedName,
+  type ProviderPersonName,
+} from '../../utils/verified-name.util';
 import {
   DepositMethodKey,
   RecipientSearchKey,
@@ -98,6 +103,8 @@ type PayUserContext = {
   firstName: string;
   lastName: string;
   otherName: string | null;
+  /** The stored verified (KYC) name, read once; payouts name the holder from it (providerPersonName, B127). */
+  storedVerifiedName: StoredVerifiedName;
   username: string | null;
   phone: string | null;
   hasVirtualAccount: boolean;
@@ -315,6 +322,13 @@ export class PayService {
       await this.assertBankAccountInVerifiedName(userId, payoutAccount);
     }
 
+    // B127 (D-013): who the payout is from, resolved before anything is debited (an unreadable name refuses here).
+    const holder = providerPersonName(ctx.storedVerifiedName, ctx, {
+      logger: this.logger,
+      userId,
+      action: 'Withdrawal',
+    });
+
     const amount = parsePayAmount(dto.amount);
     if (
       !amount ||
@@ -341,6 +355,7 @@ export class PayService {
       fiatPercentage(amount, req.platformSettings.fiatWithdrawFeePercent),
       payoutAccount,
       withdrawMethod,
+      holder,
       dto,
     );
   }
@@ -864,6 +879,7 @@ export class PayService {
     fee: Prisma.Decimal,
     payoutAccount: PayoutAccountRecord,
     withdrawMethod: WithdrawMethodKey,
+    holder: ProviderPersonName,
     dto: InitiateWithdrawDto,
   ) {
     if (withdrawMethod === 'bank_transfer' && !payoutAccount.bankCode?.trim()) {
@@ -903,6 +919,7 @@ export class PayService {
         ctx,
         payoutAccount,
         withdrawMethod,
+        holder,
       );
 
       await bestEffort(
@@ -1040,6 +1057,7 @@ export class PayService {
     ctx: PayUserContext,
     payoutAccount: PayoutAccountRecord,
     withdrawMethod: WithdrawMethodKey,
+    holder: ProviderPersonName,
   ): Promise<FlutterWaveTransferResult> {
     // The Decimal itself (B46): FlutterWaveService turns it into the request number exactly, or refuses unsent.
     const { reference, currency, amount } = withdrawal;
@@ -1058,7 +1076,7 @@ export class PayService {
         countryCode: ctx.countryCode,
         bankCode: payoutAccount.bankCode,
         mobileMoneyProvider: payoutAccount.bankName,
-        senderName: ctx.displayName,
+        senderName: holder.full,
         senderCountry: ctx.countryCode,
         senderMobile: ctx.phone ?? payoutAccount.accountNumber,
       });
@@ -1071,8 +1089,8 @@ export class PayService {
       currency,
       narration,
       destinationCurrency: currency,
-      firstName: ctx.firstName,
-      lastName: [ctx.otherName, ctx.lastName].filter(Boolean).join(' '),
+      firstName: holder.first,
+      lastName: [holder.middle, holder.last].filter(Boolean).join(' '),
       network: payoutAccount.bankName,
       phoneNumber: payoutAccount.accountNumber,
       countryCode: ctx.countryCode,
@@ -1334,6 +1352,7 @@ export class PayService {
       firstName: user.firstName,
       lastName: user.lastName,
       otherName: user.otherName,
+      storedVerifiedName: readStoredVerifiedName(profile),
       username: user.username,
       phone: user.phone,
       identityVerified: profile.identityVerified ?? false,

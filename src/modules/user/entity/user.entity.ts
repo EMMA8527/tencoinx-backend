@@ -161,6 +161,22 @@ export class UserDeviceEntity {
 }
 
 
+/** The user columns UserAuthEntity shows. */
+type UserAuthFields = Pick<
+  User,
+  | 'id'
+  | 'uid'
+  | 'email'
+  | 'phone'
+  | 'fullName'
+  | 'firstName'
+  | 'lastName'
+  | 'otherName'
+  | 'username'
+  | 'userType'
+  | 'createdAt'
+>;
+
 /** Public user fields — no passwordHash, pinHash, or other secrets. */
 @Exclude()
 export class UserAuthEntity {
@@ -181,11 +197,27 @@ export class UserAuthEntity {
   phone: string | null;
 
   @Expose()
-  @ApiProperty({ example: 'Jane' })
+  @ApiProperty({
+    example: 'Jane Mary Doe',
+    description:
+      'D-013: the name the customer gave at sign-up, as the app shows it (trimmed, single-spaced). Not a verified identity.',
+  })
+  fullName: string;
+
+  @Expose()
+  @ApiProperty({
+    example: 'Jane',
+    description:
+      'Legacy: the first word of fullName, or the firstName a legacy app sent. Display only.',
+  })
   firstName: string;
 
   @Expose()
-  @ApiProperty({ example: 'Doe' })
+  @ApiProperty({
+    example: 'Mary Doe',
+    description:
+      'Legacy: the remaining words of fullName, or the lastName a legacy app sent. Display only.',
+  })
   lastName: string;
 
   @Expose()
@@ -204,20 +236,19 @@ export class UserAuthEntity {
   @ApiPropertyOptional({ type: String, format: 'date-time', nullable: true })
   createdAt: Date | null;
 
-  static from(
-    data: Record<string, unknown>,
-  ): UserAuthEntity {
+  static from(data: UserAuthFields): UserAuthEntity {
     const entity = new UserAuthEntity();
-    entity.id = data.id as string;
-    entity.uid = data.uid as string;
-    entity.email = data.email as string;
-    entity.phone = (data.phone as string | null) ?? null;
-    entity.firstName = data.firstName as string;
-    entity.lastName = data.lastName as string;
-    entity.otherName = (data.otherName as string | null) ?? null;
-    entity.username = (data.username as string | null) ?? null;
-    entity.userType = data.userType as UserType;
-    entity.createdAt = (data.createdAt as Date | null) ?? null;
+    entity.id = data.id;
+    entity.uid = data.uid;
+    entity.email = data.email;
+    entity.phone = data.phone;
+    entity.fullName = data.fullName;
+    entity.firstName = data.firstName;
+    entity.lastName = data.lastName;
+    entity.otherName = data.otherName;
+    entity.username = data.username;
+    entity.userType = data.userType;
+    entity.createdAt = data.createdAt;
     return entity;
   }
 }

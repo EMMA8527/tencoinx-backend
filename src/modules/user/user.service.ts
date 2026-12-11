@@ -100,6 +100,11 @@ export class UserService {
 
     return {
       data: {
+        // D-013: the Home greeting (full name, then @username), so Home needs no second request.
+        user: {
+          fullName: req.user.fullName,
+          username: req.user.username,
+        },
         wallet: {
           label: 'TCX WALLET',
           currency: fiat.currency,

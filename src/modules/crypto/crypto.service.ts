@@ -55,8 +55,12 @@ import { TradeableAssetService } from 'src/services/tradeable-asset/tradeable-as
 import { logUserActivity, USER_ACTIVITY } from 'src/utils/user-activity.util';
 import { ExchangeRateService } from 'src/services/exchange-rate/exchange-rate.service';
 import { NotificationService } from 'src/services/notification/notification.service';
-import { QuidaxService } from 'src/services/quidax/quidax.service';
 import {
+  QuidaxService,
+  quidaxCustomer,
+} from 'src/services/quidax/quidax.service';
+import {
+  QuidaxCustomer,
   QuidaxNetwork,
   QuidaxOffRampConfirmation,
   QuidaxOnRampConfirmation,
@@ -106,7 +110,10 @@ import {
   STORED_VERIFIED_NAME_SELECT,
   type VerifiedName,
 } from 'src/utils/name-match.util';
-import { requireVerifiedName } from 'src/utils/verified-name.util';
+import {
+  providerPersonName,
+  requireVerifiedName,
+} from 'src/utils/verified-name.util';
 
 export interface CryptoPortfolioAsset {
   tokenName: string;
@@ -1056,17 +1063,15 @@ export class CryptoService {
         'buy',
         `quote:${randomUUID()}`,
       );
-      const quidaxResponse = await this.quidaxService.initiateBuy(
-        {
-          amount: amount.toNumber(),
-          currency,
-          token,
-          network: destination.slug,
-          walletAddress,
-          merchantReference,
-        },
-        user,
-      );
+      const quidaxResponse = await this.quidaxService.initiateBuy({
+        amount: amount.toNumber(),
+        currency,
+        token,
+        network: destination.slug,
+        walletAddress,
+        merchantReference,
+        customer: this.buyCustomer(user),
+      });
 
       quote = await this.storeQuidaxQuote({
         userId: user.id,
@@ -1226,6 +1231,20 @@ export class CryptoService {
     };
   }
 
+  /**
+   * B127 (D-013): whom a buy's Quidax order names. Quidax compares this name before approving the deposit, so it is the
+   * verified (KYC) name once there is one, and the sign-up name only before. The stored parts are read whatever the
+   * current verified flag says, as the payout checks do: they are written only by an approved verification. O(1).
+   */
+  private buyCustomer(user: AuthRequest['user']): QuidaxCustomer {
+    const name = providerPersonName(
+      readStoredVerifiedName(user.profile),
+      user,
+      { logger: this.logger, userId: user.id, action: 'Buy' },
+    );
+    return quidaxCustomer(user.email, name);
+  }
+
   async buyCrypto(req: AuthRequest, payload: BuyCryptoDto) {
     const { user } = req;
     const userId = user.id;
@@ -1301,17 +1320,15 @@ export class CryptoService {
     if (quote) {
       quidaxResponse = this.toQuidaxRampResponse(quote);
     } else {
-      quidaxResponse = await this.quidaxService.initiateBuy(
-        {
-          amount: requested.toNumber(),
-          currency,
-          token,
-          network: destination.slug,
-          walletAddress,
-          merchantReference: idempotencyReference,
-        },
-        user,
-      );
+      quidaxResponse = await this.quidaxService.initiateBuy({
+        amount: requested.toNumber(),
+        currency,
+        token,
+        network: destination.slug,
+        walletAddress,
+        merchantReference: idempotencyReference,
+        customer: this.buyCustomer(user),
+      });
       quote = await this.storeQuidaxQuote({
         userId,
         action: TransactionType.BUY_CRYPTO,

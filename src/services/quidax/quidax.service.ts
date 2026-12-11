@@ -5,7 +5,7 @@ import {
   Logger,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { User } from '@prisma/client';
+import type { ProviderPersonName } from '../../utils/verified-name.util';
 import { redactForLog } from '../../utils/text.util';
 import { ApiKeyService } from '../api-key/api-key.service';
 import { HttpClient } from '../http-client';
@@ -91,13 +91,17 @@ export class QuidaxNameMismatchException extends BadRequestException {
   }
 }
 
-/** The customer details Quidax takes with an order. Quidax compares the payout account's name against them. */
-export function quidaxCustomerFromUser(user: User): QuidaxCustomer {
-  return {
-    email: user.email,
-    first_name: user.firstName,
-    last_name: user.lastName,
-  };
+/**
+ * The customer Quidax takes with an order (B127, D-013). Quidax compares these names before it approves a buy's deposit
+ * (docs.quidax.io, initiate on-ramp: "the name the system will use for comparison") and against a sale's payout account,
+ * so they are the verified (KYC) first and last name once there is one (providerPersonName), never the display name.
+ * Middle names are not sent: the customer object has only first_name and last_name.
+ */
+export function quidaxCustomer(
+  email: string,
+  name: ProviderPersonName,
+): QuidaxCustomer {
+  return { email, first_name: name.first, last_name: name.last };
 }
 
 @Injectable()
@@ -117,17 +121,16 @@ export class QuidaxService {
     return network;
   }
 
-  async initiateBuy(
-    input: {
-      amount: number;
-      currency: string;
-      token: string;
-      network: string;
-      walletAddress: string;
-      merchantReference: string;
-    },
-    user: User,
-  ): Promise<QuidaxRampResponse> {
+  async initiateBuy(input: {
+    amount: number;
+    currency: string;
+    token: string;
+    network: string;
+    walletAddress: string;
+    merchantReference: string;
+    /** quidaxCustomer: the buyer's verified name once there is one (B127). */
+    customer: QuidaxCustomer;
+  }): Promise<QuidaxRampResponse> {
     this.assertNgnCurrency(input.currency);
     return this.initiate(
       '/api/v1/merchants/custodial/on_ramp_transactions/initiate',
@@ -136,7 +139,7 @@ export class QuidaxService {
         to_currency: input.token.toLowerCase(),
         from_amount: String(input.amount),
         merchant_reference: input.merchantReference,
-        customer: this.customerDetails(user),
+        customer: input.customer,
         wallet_address: {
           address: input.walletAddress,
           network: this.resolveNetwork(input.network),
@@ -410,10 +413,6 @@ export class QuidaxService {
       );
     }
     return response;
-  }
-
-  private customerDetails(user: User): QuidaxCustomer {
-    return quidaxCustomerFromUser(user);
   }
 
   private assertNgnCurrency(currency: string): void {

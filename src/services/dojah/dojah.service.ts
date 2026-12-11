@@ -383,14 +383,9 @@ export class DojahService {
   ): Promise<void> {
     switch (assessment.outcome) {
       case 'approved':
-        // The name on the government record, already checked against the profile name.
-        await tx.user.update({
-          where: { id: userId },
-          data: {
-            firstName: assessment.identity.name.first,
-            lastName: assessment.identity.name.last,
-          },
-        });
+        // D-013: the customer's own name (users.full_name and its legacy parts) is a display name and stays as they typed
+        // it. The government record's name is stored as the verified parts on the profile (verifiedNameColumns, with
+        // the outcome), and every identity-bound use reads those (providerPersonName, requireVerifiedName).
         await tx.notification.create({
           data: {
             userId,

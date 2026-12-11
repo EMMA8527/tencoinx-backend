@@ -740,13 +740,20 @@ async function balanceOf(userId, currency = 'NGN') {
 // Users
 // ---------------------------------------------------------------------------------------------------------------------
 let phoneCounter = 0;
-async function signUpAndIn(username, countryId, { userAgent = USER_AGENT, verifyPhone = true } = {}) {
+/**
+ * Signs a customer up, in and (by default) verifies the phone. `username` names the e2e account (email); the sign-up is
+ * the legacy payload (firstName = username, lastName 'Tester', the username chosen), or with `fullName` the D-013 one
+ * (fullName only: the server generates the username, returned as `username`; `extra` adds fields such as the versions).
+ * `legacyName` replaces the legacy firstName/lastName.
+ */
+async function signUpAndIn(username, countryId, { userAgent = USER_AGENT, verifyPhone = true, fullName, legacyName, extra = {} } = {}) {
   phoneCounter += 1;
   const email = `${username}@e2e.tencoinx.test`;
   const phone = `23480${String(10_000_000 + phoneCounter)}`;
+  const name = fullName === undefined ? { firstName: username, lastName: 'Tester', ...legacyName, username } : { fullName };
   const signup = await api('POST', '/auth/signup', {
     userAgent,
-    body: { country_id: countryId, firstName: username, lastName: 'Tester', username, email, phone, password: PASSWORD, confirmPassword: PASSWORD, pin: PIN, confirmPin: PIN },
+    body: { country_id: countryId, ...name, email, phone, password: PASSWORD, confirmPassword: PASSWORD, pin: PIN, confirmPin: PIN, ...extra },
   });
   if (signup.status !== 201) throw new Error(`signup ${username} failed: ${util.inspect(signup.body)}`);
   const session = await signIn(email, userAgent);
@@ -757,7 +764,7 @@ async function signUpAndIn(username, countryId, { userAgent = USER_AGENT, verify
     const verify = await api('POST', '/profile/phone-number/verify', { token: session.token, userAgent, body: { code: smsCodes.get(phone) } });
     if (verify.status >= 300) throw new Error(`phone verify ${username}: ${util.inspect(verify.body)}`);
   }
-  return { ...session, email, phone, username };
+  return { ...session, email, phone, username: signup.body.user.username, signupUser: signup.body.user };
 }
 
 async function signIn(email, userAgent = USER_AGENT) {
@@ -1584,7 +1591,9 @@ async function main() {
     const tier2 = await prisma.kycTierRule.findFirst({ where: { fiatCurrencyConfigId: 'ng_ngn', level: 2 } });
     const goodUser = await prisma.user.findUnique({ where: { id: good.userId } });
     check('B72: a good result (match and liveness above thresholds, BVN, compatible name) is approved', goodRes.status === 200 && goodProfile.kycStatus === 'VERIFIED' && goodProfile.identityVerified === true && goodProfile.kycLevel === 2 && goodProfile.kycTierId === tier2.id && goodProfile.bvnVerified === true && goodProfile.bvnNumber === kycIdFor(good) && goodProfile.isUnderReview === false, { goodRes, kycStatus: goodProfile.kycStatus, level: goodProfile.kycLevel });
-    check('B72: the verified name comes from the government record, not the app-filled user_data', goodProfile.identityVerifiedName?.startsWith('TÉSTER') && goodProfile.identityVerifiedName.endsWith('KYCGOOD') && goodUser.firstName === 'TÉSTER' && goodUser.lastName === 'KYCGOOD', { name: goodProfile.identityVerifiedName, first: goodUser.firstName });
+    check('B72: the verified name comes from the government record, not the app-filled user_data', goodProfile.identityVerifiedName?.startsWith('TÉSTER') && goodProfile.identityVerifiedName.endsWith('KYCGOOD'), { name: goodProfile.identityVerifiedName });
+    check('D-013: approval leaves the customer\'s own (display) name as they typed it; the record\'s name lives only in the verified parts',
+      goodUser.fullName === 'kycgood_e2e Tester' && goodUser.firstName === 'kycgood_e2e' && goodUser.lastName === 'Tester', { full: goodUser.fullName, first: goodUser.firstName, last: goodUser.lastName });
     check('B26.2 N1 (B117): the verified name keeps the record\'s middle name: the display name is first, middle, last ("TÉSTER Chukwuemeka KYCGOOD") and the parts are stored as Dojah returned them',
       goodProfile.identityVerifiedName === 'TÉSTER Chukwuemeka KYCGOOD' && goodProfile.identityVerifiedFirstName === 'TÉSTER' && goodProfile.identityVerifiedMiddleName === 'Chukwuemeka' && goodProfile.identityVerifiedLastName === 'KYCGOOD',
       { name: goodProfile.identityVerifiedName, parts: [goodProfile.identityVerifiedFirstName, goodProfile.identityVerifiedMiddleName, goodProfile.identityVerifiedLastName] });
@@ -5444,7 +5453,7 @@ async function main() {
     // ---- B26.2 N1, end to end: Dojah's record TUNDE | ADEWALE | OKAFOR is stored whole, so the common surname-first bank
     // layout ("OKAFOR, TUNDE ADEWALE") is accepted for a new account and a bank withdrawal; other names stay refused.
     const tun = await signUpAndIn('b262_tun', 'ng_ngn');
-    await prisma.user.update({ where: { id: tun.userId }, data: { firstName: 'Tunde', lastName: 'Okafor' } });
+    await prisma.user.update({ where: { id: tun.userId }, data: { fullName: 'Tunde Okafor', firstName: 'Tunde', lastName: 'Okafor' } });
     dojahEntity = kycRecord(tun, { name: ['TUNDE', 'ADEWALE', 'OKAFOR'] });
     const tunKyc = await kycWebhook(tun);
     const tunProfile = await kycProfile(tun);
@@ -5974,6 +5983,233 @@ async function main() {
     check('Quidax getConfig (B27.1): with no Quidax key the client gets a 503 with the generic message, never "not configured"; the log names the cause',
       unconfigured.status === 503 && unconfigured.body.message === QUIDAX_CLIENT_ERROR_MESSAGE && !/not configured|private key/i.test(JSON.stringify(unconfigured.body)) && /Quidax private key is not configured/.test(configLogs),
       { status: unconfigured.status, body: unconfigured.body });
+  });
+
+  // ---- D-013 (batch B28) helpers, shared by the D-013 and B127 sections below.
+  let signupSeq = 0;
+  /** A raw sign-up (no sign-in): the shared fields plus `name`, each call with its own email and phone. */
+  const rawSignup = (label, name) => {
+    signupSeq += 1;
+    phoneCounter += 1;
+    const email = `${label}-${signupSeq}@b28.e2e.tencoinx.test`;
+    return api('POST', '/auth/signup', { body: { country_id: 'ng_ngn', email, phone: `23482${String(10_000_000 + phoneCounter)}`, password: PASSWORD, confirmPassword: PASSWORD, pin: PIN, confirmPin: PIN, ...name } })
+      .then((res) => ({ ...res, email }));
+  };
+  const usersByEmail = (email) => prisma.user.count({ where: { email } });
+  const asList = (message) => (Array.isArray(message) ? message : [message]);
+
+  /**
+   * Scripted username suffixes: while `queue` has values, the sign-up's randomInt(10^4 | 10^6) draws come from it
+   * (node:crypto is read at each call in dist, so the app sees this); every other randomInt call (OTP codes, two-argument
+   * calls) and an empty queue use the real one. Restored in finally.
+   */
+  const nodeCrypto = require('node:crypto');
+  const realRandomInt = nodeCrypto.randomInt;
+  const withScriptedSuffixes = async (queue, run) => {
+    const draws = [];
+    nodeCrypto.randomInt = (...args) => {
+      if (args.length === 1 && (args[0] === 10_000 || args[0] === 1_000_000) && queue.length) {
+        const value = queue.shift();
+        draws.push(value);
+        return value;
+      }
+      return realRandomInt(...args);
+    };
+    try {
+      return { result: await run(), draws };
+    } finally {
+      nodeCrypto.randomInt = realRandomInt;
+    }
+  };
+
+  await section('D-013: a fullName sign-up: username generated, names derived, versions stored, fullName returned', async () => {
+    await resetLimits();
+    const before = Date.now();
+    const emma = await signUpAndIn('emma_b28', 'ng_ngn', { fullName: '  Emma \t Paul-Okoro  ', extra: { termsVersion: '2026-12-01', privacyVersion: 'v1.2' } });
+    const emmaRow = await prisma.user.findUnique({ where: { id: emma.userId } });
+    check('D-013: a fullName-only sign-up stores the name trimmed and single-spaced, first = the first word and last = the rest',
+      emmaRow.fullName === 'Emma Paul-Okoro' && emmaRow.firstName === 'Emma' && emmaRow.lastName === 'Paul-Okoro' && emmaRow.otherName === null,
+      { full: emmaRow.fullName, first: emmaRow.firstName, last: emmaRow.lastName });
+    check('D-013: the generated username is the name\'s first and last words, lower-case ASCII, with a 4-digit number, and is stored and returned',
+      /^emmapaulokoro\d{4}$/.test(emmaRow.username ?? '') && emma.signupUser.username === emmaRow.username && emma.signupUser.fullName === 'Emma Paul-Okoro'
+      && emma.signupUser.firstName === 'Emma' && emma.signupUser.lastName === 'Paul-Okoro',
+      { stored: emmaRow.username, returned: emma.signupUser });
+    check('D-013: the accepted Terms and Privacy versions are stored, each with the sign-up time',
+      emmaRow.termsVersion === '2026-12-01' && emmaRow.privacyVersion === 'v1.2' && emmaRow.termsAcceptedAt instanceof Date
+      && emmaRow.termsAcceptedAt.getTime() >= before - 1000 && emmaRow.termsAcceptedAt.getTime() <= Date.now() && emmaRow.privacyAcceptedAt?.getTime() === emmaRow.termsAcceptedAt.getTime(),
+      { terms: [emmaRow.termsVersion, emmaRow.termsAcceptedAt], privacy: [emmaRow.privacyVersion, emmaRow.privacyAcceptedAt] });
+    const emmaMe = await api('GET', '/user/me', { token: emma.token });
+    const emmaOverview = await api('GET', '/user/overview', { token: emma.token });
+    check('D-013: GET /user/me and the home overview give the Home greeting its fullName and @username',
+      emmaMe.status === 200 && emmaMe.body.fullName === 'Emma Paul-Okoro' && emmaMe.body.username === emmaRow.username
+      && emmaOverview.status === 200 && emmaOverview.body.data.user?.fullName === 'Emma Paul-Okoro' && emmaOverview.body.data.user?.username === emmaRow.username,
+      { me: { fullName: emmaMe.body?.fullName, username: emmaMe.body?.username }, overview: emmaOverview.body?.data?.user, status: [emmaMe.status, emmaOverview.status] });
+    const accented = await rawSignup('accent', { fullName: 'Adébáyọ̀ D’Angelo O\'Neil' });
+    const accentedRow = await prisma.user.findUnique({ where: { email: accented.email } });
+    check('D-013: accents, curly and straight apostrophes are accepted; the name is stored NFC; the username base folds accents to ASCII',
+      accented.status === 201 && accentedRow?.fullName === 'Adébáyọ̀ D’Angelo O\'Neil'.normalize('NFC') && /^adebayooneil\d{4}$/.test(accentedRow?.username ?? ''),
+      { status: accented.status, body: accented.body, row: accentedRow && { full: accentedRow.fullName, username: accentedRow.username } });
+
+  });
+
+  let legacyB28 = null;
+  await section('D-013: the legacy sign-up payload is unchanged', async () => {
+    const legacy = await signUpAndIn('legacy_b28', 'ng_ngn');
+    legacyB28 = legacy;
+    const legacyRow = await prisma.user.findUnique({ where: { id: legacy.userId } });
+    check('D-013: the legacy payload (firstName, lastName, username) still works: its names and chosen username are stored as sent, fullName = "first last", no versions',
+      legacyRow.firstName === 'legacy_b28' && legacyRow.lastName === 'Tester' && legacyRow.username === 'legacy_b28' && legacyRow.fullName === 'legacy_b28 Tester'
+      && legacyRow.termsVersion === null && legacyRow.termsAcceptedAt === null && legacyRow.privacyVersion === null && legacyRow.privacyAcceptedAt === null
+      && legacy.signupUser.firstName === 'legacy_b28' && legacy.signupUser.lastName === 'Tester' && legacy.signupUser.username === 'legacy_b28' && legacy.signupUser.fullName === 'legacy_b28 Tester',
+      { row: legacyRow && [legacyRow.fullName, legacyRow.firstName, legacyRow.lastName, legacyRow.username], returned: legacy.signupUser });
+    const legacyKeys = Object.keys(legacy.signupUser).sort().join(',');
+    check('D-013: the sign-up response keeps every field it had and only adds fullName',
+      legacyKeys === 'createdAt,email,firstName,fullName,id,lastName,otherName,phone,uid,userType,username', legacyKeys);
+    const takenChosen = await rawSignup('taken', { firstName: 'Some', lastName: 'One', username: 'legacy_b28' });
+    check('D-013: a legacy sign-up with a taken username is still a 409 "username already taken", nothing stored',
+      takenChosen.status === 409 && takenChosen.body.message === 'username already taken' && (await usersByEmail(takenChosen.email)) === 0, takenChosen);
+
+  });
+
+  // Every request-validation failure in this API is a 422 with a message list (the global filter); the ambiguous payload
+  // is refused there with one clear message, never guessed at.
+  await section('D-013: sign-up name refusals at the boundary: both forms, invalid full names, missing names, bad versions', async () => {
+    const ambiguity = 'Send either fullName or firstName and lastName, not both';
+    const ambiguous = [
+      ['fullName with firstName and lastName', { fullName: 'Emma Paul', firstName: 'Emma', lastName: 'Paul' }],
+      ['fullName with firstName only', { fullName: 'Emma Paul', firstName: 'Emma' }],
+      ['fullName with lastName only', { fullName: 'Emma Paul', lastName: 'Paul' }],
+    ];
+    const ambiguousResults = [];
+    for (const [label, name] of ambiguous) {
+      const res = await rawSignup('ambiguous', name);
+      ambiguousResults.push({ label, status: res.status, message: res.body?.message, stored: await usersByEmail(res.email) });
+    }
+    check('D-013: both name forms together are refused at validation (422, "Send either fullName or firstName and lastName, not both"), nothing stored',
+      ambiguousResults.every((r) => r.status === 422 && asList(r.message).includes(ambiguity) && r.stored === 0), ambiguousResults);
+
+    const invalidNames = [
+      ['one word', 'Emma'],
+      ['a digit', 'Emma P4ul'],
+      ['an underscore', 'Emma_Paul Okoro'],
+      ['a dot', 'Emma Paul Jr.'],
+      ['a leading hyphen', 'Emma -Paul'],
+      ['a doubled hyphen', 'Emma Paul--Okoro'],
+      ['blank', '   '],
+      ['a single letter', 'E'],
+      ['an emoji', 'Emma 😀 Paul'],
+      ['a zero-width space inside', 'Emma Pa​ul'],
+      ['over 100 characters', `Emma ${'a'.repeat(96)}`],
+      ['not a string', 12345],
+    ];
+    const invalidResults = [];
+    for (const [label, fullName] of invalidNames) {
+      const res = await rawSignup('invalid', { fullName });
+      invalidResults.push({ label, status: res.status, message: res.body?.message, stored: await usersByEmail(res.email) });
+    }
+    check('D-013: invalid full names are refused (422) and nothing is stored: one word, digits, symbols, edge hyphens, blank, emoji, zero-width, over 100, non-string',
+      invalidResults.every((r) => r.status === 422 && asList(r.message).some((m) => /^fullName/.test(m)) && r.stored === 0), invalidResults);
+    const longest = await rawSignup('longest', { fullName: `Emma ${'a'.repeat(95)}` });
+    check('D-013: a full name of exactly 100 characters is accepted', longest.status === 201, { status: longest.status, body: longest.body });
+    const noName = await rawSignup('noname', {});
+    const legacyHalf = await rawSignup('half', { firstName: 'Emma' });
+    check('D-013: no name at all is refused ("fullName is required"), and so is a legacy firstName without lastName; nothing stored',
+      noName.status === 422 && asList(noName.body.message).includes('fullName is required') && (await usersByEmail(noName.email)) === 0
+      && legacyHalf.status === 422 && asList(legacyHalf.body.message).includes('lastName is required with firstName') && (await usersByEmail(legacyHalf.email)) === 0,
+      { noName: noName.body, legacyHalf: legacyHalf.body });
+    const badVersions = [];
+    for (const extra of [{ termsVersion: 'has space' }, { privacyVersion: 'x'.repeat(33) }, { termsVersion: '' }, { privacyVersion: '-v1' }]) {
+      const res = await rawSignup('version', { fullName: 'Vera Version', ...extra });
+      badVersions.push({ extra, status: res.status, stored: await usersByEmail(res.email) });
+    }
+    const okVersion = await rawSignup('version', { fullName: 'Vera Version', termsVersion: 'x'.repeat(32) });
+    check('D-013: an agreement version must be 1 to 32 characters of letters, digits or . _ : + -, starting with a letter or digit (32 accepted)',
+      badVersions.every((r) => r.status === 422 && r.stored === 0) && okVersion.status === 201, { badVersions, ok: okVersion.status });
+
+  });
+
+  await section('D-013: generated usernames under collision and concurrency; sign-up races are 409, never 500', async () => {
+    const zedName = { fullName: 'Zed Collide' };
+    const zed1 = await withScriptedSuffixes([1234], () => rawSignup('zed', zedName));
+    const zed2 = await withScriptedSuffixes([1234, 1234, 5678], () => rawSignup('zed', zedName));
+    const zedRows = await prisma.user.findMany({ where: { email: { in: [zed1.result.email, zed2.result.email] } }, select: { email: true, username: true } });
+    const zedOf = (email) => zedRows.find((r) => r.email === email)?.username;
+    check('D-013: a generated username that is taken is retried with a new number (zedcollide1234 taken twice, then zedcollide5678); both accounts stored',
+      zed1.result.status === 201 && zed2.result.status === 201 && zedOf(zed1.result.email) === 'zedcollide1234' && zedOf(zed2.result.email) === 'zedcollide5678'
+      && zed2.draws.join(',') === '1234,1234,5678' && zed2.result.body.user.username === 'zedcollide5678',
+      { zed1: zed1.result.body, zed2: zed2.result.body, draws: zed2.draws, rows: zedRows });
+    const holder = legacyB28 ?? (await signUpAndIn('holder_b28', 'ng_ngn'));
+    await prisma.user.update({ where: { email: holder.email }, data: { username: 'zedcollide123456' } });
+    const exhausted = await withScriptedSuffixes([1234, 1234, 1234, 123456, 123456, 123456, 999], () => rawSignup('zed', zedName));
+    check('D-013: after 6 taken candidates (3 with 4 digits, then 3 with 6) the sign-up stops: 503 "try again", nothing stored, no 7th draw',
+      exhausted.result.status === 503 && /try again/i.test(exhausted.result.body.message) && exhausted.draws.length === 6 && (await usersByEmail(exhausted.result.email)) === 0,
+      { status: exhausted.result.status, body: exhausted.result.body, draws: exhausted.draws });
+    await prisma.user.update({ where: { email: holder.email }, data: { username: holder.username } });
+
+    // Two simultaneous sign-ups with one name, both drawing the same first number.
+    const race = await withScriptedSuffixes([4321, 4321, 8765], () => Promise.all([rawSignup('race', { fullName: 'Rae Race' }), rawSignup('race', { fullName: 'Rae Race' })]));
+    const raceRows = await prisma.user.findMany({ where: { email: { in: race.result.map((r) => r.email) } }, select: { username: true } });
+    const raceNames = raceRows.map((r) => r.username).sort();
+    check('D-013: two simultaneous sign-ups with the same name and the same first draw both succeed with different usernames (raerace4321, raerace8765)',
+      race.result.every((r) => r.status === 201) && raceNames.join(',') === 'raerace4321,raerace8765',
+      { statuses: race.result.map((r) => r.status), bodies: race.result.map((r) => r.body?.message), names: raceNames });
+    const chosenRace = await Promise.all([1, 2].map(() => rawSignup('chosenrace', { firstName: 'Cho', lastName: 'Sen', username: 'chosen_race_b28' })));
+    const emailRaceEmail = `emailrace@b28.e2e.tencoinx.test`;
+    phoneCounter += 2;
+    const emailRace = await Promise.all([1, 2].map((i) => api('POST', '/auth/signup', { body: { country_id: 'ng_ngn', fullName: 'Ema Race', email: emailRaceEmail, phone: `23483${String(10_000_000 + phoneCounter - i)}`, password: PASSWORD, confirmPassword: PASSWORD, pin: PIN, confirmPin: PIN } })));
+    check('D-013: two simultaneous sign-ups racing for one chosen username, or one email, give one 201 and one 409, never a 500',
+      chosenRace.map((r) => r.status).sort().join(',') === '201,409' && chosenRace.some((r) => r.body.message === 'username already taken')
+      && emailRace.map((r) => r.status).sort().join(',') === '201,409' && emailRace.some((r) => r.body.message === 'email already registered')
+      && (await usersByEmail(emailRaceEmail)) === 1,
+      { chosen: chosenRace.map((r) => [r.status, r.body.message]), email: emailRace.map((r) => [r.status, r.body.message]) });
+
+  });
+
+  // Legacy sign-ups here, so these checks also run (and show what changed) on a build from before D-013.
+  await section('B127: providers get the verified (KYC) name once there is one: Quidax buys and quotes, mobile money payouts', async () => {
+    await resetLimits();
+    const kemi = await signUpAndIn('kemi_b28', 'ng_ngn', { legacyName: { firstName: 'Kemi', lastName: 'Bello' } });
+    const buy = () => api('POST', '/crypto/buy', { token: kemi.token, body: { idempotencyKey: randomUUID(), amount: 5000, token: 'USDT', network: 'tron', pin: PIN } });
+    const preKyc = await buy();
+    const preCustomer = quidax.buyInits.at(-1)?.customer;
+    check('B127: before identity verification a buy\'s Quidax customer is the sign-up name (first word, the rest)',
+      preKyc.status === 201 && preCustomer?.first_name === 'Kemi' && preCustomer?.last_name === 'Bello' && preCustomer?.email === kemi.email,
+      { status: preKyc.status, body: preKyc.body, customer: preCustomer });
+    dojahEntity = kycRecord(kemi, { name: ['KEMI', 'ADUNNI', 'BELLO-JONES'] });
+    const kemiKyc = await kycWebhook(kemi);
+    const kemiProfile = await kycProfile(kemi);
+    await resetLimits();
+    const postKyc = await buy();
+    const postCustomer = quidax.buyInits.at(-1)?.customer;
+    const quote = await api('GET', '/crypto/trade-quote?action=buy&token=USDT&network=tron&amount=7300', { token: kemi.token });
+    const quoteCustomer = quidax.buyInits.at(-1)?.customer;
+    const kemiRow = await prisma.user.findUnique({ where: { id: kemi.userId } });
+    check('B127: once verified, a buy (and a buy quote) names the customer by the verified first and last name, not the sign-up name; the display name is unchanged',
+      kemiKyc.status === 200 && kemiProfile.identityVerified === true && postKyc.status === 201
+      && postCustomer?.first_name === 'KEMI' && postCustomer?.last_name === 'BELLO-JONES'
+      && quote.status === 200 && quoteCustomer?.first_name === 'KEMI' && quoteCustomer?.last_name === 'BELLO-JONES'
+      && kemiRow.fullName === 'Kemi Bello' && kemiRow.firstName === 'Kemi' && kemiRow.lastName === 'Bello',
+      { kyc: kemiKyc.status, verified: kemiProfile.identityVerified, buy: [postKyc.status, postKyc.body?.message], customer: postCustomer, quote: [quote.status, quote.body?.message], quoteCustomer, display: kemiRow.fullName });
+
+    // ---- B127: a mobile money payout names the recipient (the customer) by the verified parts too.
+    const ama = await signUpAndIn('ama_b28', 'gh_ghs', { legacyName: { firstName: 'Ama', lastName: 'Mensah' } });
+    dojahEntity = kycRecord(ama, { name: ['AMA', 'SERWAA', 'MENSAH'] });
+    const amaKyc = await kycWebhook(ama);
+    const amaDeposit = await deposit(ama.email, 1_000, { currency: 'GHS' });
+    const method = await prisma.paymentMethod.findFirstOrThrow();
+    const amaMomo = await prisma.payoutAccount.create({
+      data: { userId: ama.userId, paymentMethodId: method.id, methodType: 'MOBILE_MONEY', accountName: 'Ama Mensah', accountNumber: '233241230028', bankName: 'MTN', currencyCode: 'GHS', countryCode: 'GH', isVerified: true, isDefault: true },
+    });
+    flw.payoutMode = 'accept';
+    await resetLimits();
+    const directBefore = flw.directTransferCalls.length;
+    const amaWithdraw = await api('POST', '/pay/withdraw', { token: ama.token, body: { amount: '100', payoutAccountId: amaMomo.id, pin: PIN } });
+    const amaCall = flw.directTransferCalls.slice(directBefore).at(-1);
+    check('B127: once verified, a mobile money withdrawal names the recipient by the verified parts (first; middle and last), not the sign-up name',
+      amaKyc.status === 200 && amaDeposit.response.status === 200 && amaWithdraw.status === 201
+      && amaCall?.payment_instruction?.recipient?.name?.first === 'AMA' && amaCall?.payment_instruction?.recipient?.name?.last === 'SERWAA MENSAH',
+      { kyc: amaKyc.status, deposit: amaDeposit.response.status, withdraw: [amaWithdraw.status, amaWithdraw.body?.message], name: amaCall?.payment_instruction?.recipient?.name });
+    await prisma.fiatTransaction.updateMany({ where: { userId: ama.userId, type: 'WITHDRAW', status: { in: ['PENDING', 'PROCESSING'] } }, data: { needsReview: true, reviewReason: 'e2e-parked' } });
   });
 
   await section('Database errors never reach the client', async () => {
