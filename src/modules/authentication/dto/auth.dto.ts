@@ -15,6 +15,8 @@ import {
   toE164Digits,
 } from '../../../common/decorators/e164-phone.decorator';
 import { Match } from '../../../common/decorators/match.decorator';
+import { IsNotReservedUsername } from '../../../common/decorators/username.decorator';
+import { RESERVED_USERNAMES_AT_LEGACY_SIGNUP } from '../../../utils/username.util';
 import {
   FitsFullNameWith,
   IsFullName,
@@ -108,6 +110,8 @@ export class SignupDto {
   @Matches(/^[a-zA-Z0-9_]+$/, {
     message: 'username can only contain letters, numbers, and underscores',
   })
+  // B181, B28.2 N5: off until the CTO decides (a new 422 for shipped apps); RESERVED_USERNAMES_AT_LEGACY_SIGNUP.
+  @IsNotReservedUsername({ enabled: RESERVED_USERNAMES_AT_LEGACY_SIGNUP })
   @Transform(({ value }: { value: unknown }) =>
     typeof value === 'string' ? value.trim().toLowerCase() : value,
   )

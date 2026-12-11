@@ -2,10 +2,7 @@ import { AccountStatus, User, UserDevice, UserProfile, UserType } from '@prisma/
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Exclude, Expose, Type } from 'class-transformer';
 import { PROFILE_FEATURES } from 'src/services/platform-settings/platform-settings.service';
-import {
-  readStoredVerifiedName,
-  verifiedDisplayName,
-} from 'src/utils/name-match.util';
+import { verifiedDisplayName } from 'src/utils/name-match.util';
 
 @Exclude()
 export class UserProfileEntity {
@@ -281,7 +278,7 @@ export class UserEntity extends UserAuthEntity {
   @ApiProperty({
     example: true,
     description:
-      'D-019 (additive): whether PATCH /user/me/name is allowed now: no verified identity, and no verification in progress or under review.',
+      'D-019 (additive): whether PATCH /user/me/name is allowed now: no verified identity, and no verification in progress or under review, except (B28.2) a review held only for the name, or an attempt with no result for 30 minutes, which the edit clears.',
   })
   nameEditable: boolean;
 
@@ -323,9 +320,11 @@ export class UserEntity extends UserAuthEntity {
   @ApiPropertyOptional({ type: UserSettingsEntity, nullable: true })
   settings?: UserSettingsEntity | null;
 
+  /** `nameEditable`: decideNameEdit's answer (UserService.getMe), the rule PATCH /user/me/name enforces. */
   static fromMe(
     data: User & { profile: UserProfile; devices: UserDevice[] },
-    settings?: UserSettingsEntity | null,
+    settings: UserSettingsEntity | null,
+    nameEditable: boolean,
   ): UserEntity {
     const entity = Object.assign(new UserEntity(), UserAuthEntity.from(data));
     entity.accountStatus = data.accountStatus as AccountStatus;
@@ -333,12 +332,7 @@ export class UserEntity extends UserAuthEntity {
     entity.twoFactorAuth = data.twoFactorAuth as boolean;
     entity.lastActiveAt = data.lastActiveAt as Date | null;
     entity.verifiedName = verifiedDisplayName(data.profile);
-    // The same conditions UserService.updateFullName enforces (it re-checks under a lock).
-    entity.nameEditable =
-      !data.profile.identityVerified &&
-      readStoredVerifiedName(data.profile).kind === 'none' &&
-      !data.profile.idVerificationIsProcessing &&
-      !data.profile.isUnderReview;
+    entity.nameEditable = nameEditable;
     entity.usernameChangeAvailable = data.usernameChangedAt === null;
     entity.profile = UserProfileEntity.from(data?.profile);
     entity.devices = data?.devices?.map(device => new UserDeviceEntity(device));

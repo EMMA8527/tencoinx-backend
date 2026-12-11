@@ -125,9 +125,15 @@ model User {
   id                String        @id @default(uuid(7)) @db.Uuid
   uid               String        @unique
   email             String        @unique
-  // B166: E.164 digits without the "+" (utils/phone.util.ts e164Digits; hand-written CHECK users_phone_e164_check), one
-  // account per number. Deleted accounts keep theirs, as they keep their email: a number is never reused.
-  phone             String?       @unique
+  // B166: E.164 digits without the "+" (utils/phone.util.ts e164Digits; hand-written CHECK users_phone_e164_check).
+  // B28.2 N2: unique among VERIFIED phones only (hand-written partial unique index users_verified_phone_key ON (phone)
+  // WHERE phone_verified), so an unverified number typed at sign-up cannot squat on someone else's. Written as verified
+  // only by a confirmed SMS code (ProfileService.verifyPhoneNumber), which takes the number from unverified holders.
+  phone             String?
+  // B28.2 N2: this account proved it holds `phone` (SMS code). Written in the same transaction as
+  // user_profiles.phone_verified, which the phone guard reads together with it; released (false) when the account is
+  // deleted or the number is taken over. Hand-written CHECK users_phone_verified_check: never true without a phone.
+  phoneVerified     Boolean       @default(false) @map("phone_verified")
   passwordHash      String?       @map("password_hash")
   // D-013: the customer's name as they gave it at sign-up, the one the app shows (Home greeting, profile). Trimmed and
   // single-spaced (hand-written CHECK users_full_name_canonical_check). A display name only: identity-bound uses
@@ -195,9 +201,30 @@ model User {
   quidaxRampQuotes         QuidaxRampQuote[]
   unmatchedDeposits        UnmatchedDeposit[]
 
+  usernameHolds            UsernameHold[]
+
   @@index([createdAt])
   @@index([deletedAt])
+  @@index([phone])
   @@map("users")
+}
+
+/**
+ * B28.2 N5: a username released by a change, held back from everyone else until `heldUntil` (30 days), so nobody can
+ * pick up a name the community still associates with its old owner. One row per username (the primary key); a later
+ * release of the same name moves the row. Claims check it under a per-username advisory lock (utils/username.util.ts).
+ */
+model UsernameHold {
+  username   String   @id
+  // Who released it; that account may take it back.
+  userId     String   @map("user_id") @db.Uuid
+  heldUntil  DateTime @map("held_until") @db.Timestamptz
+  releasedAt DateTime @default(now()) @map("released_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("username_holds")
 }
 
 model WithdrawalRateLimit {

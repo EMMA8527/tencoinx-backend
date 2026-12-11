@@ -3,7 +3,7 @@ import { Throttle, type ThrottlerGetTrackerFunction } from '@nestjs/throttler';
 import { createHash } from 'crypto';
 import { normalizeIp } from '@nestjs/throttler/dist/ip';
 import { throttleConfig } from '../../config/env.config';
-import { normalizePhoneNumber } from '../../utils/phone.util';
+import { e164Digits, normalizePhoneNumber } from '../../utils/phone.util';
 
 /** Marks a route for the per-identity ('identity') throttler. */
 export const IDENTITY_THROTTLE_METADATA = 'tencoinx:identity-throttle';
@@ -90,8 +90,13 @@ function destinationIdentity(
       req.body && typeof req.body === 'object'
         ? (req.body as Record<string, unknown>)[field]
         : undefined;
-    // L5: keyed on the normalised number, so "+234 803...", "234803..." and "0803..." share one budget.
-    const phone = typeof value === 'string' ? normalizePhoneNumber(value) : '';
+    // L5, B28.2 N1: keyed on the stored form (e164Digits, which drops a trunk 0 after every served calling code), so
+    // "+254 0712...", "254712..." share one budget; a local "0803..." (refused by the DTO, but counted first) falls back
+    // to the Nigerian reading it always had.
+    const phone =
+      typeof value === 'string'
+        ? (e164Digits(value) ?? normalizePhoneNumber(value))
+        : '';
     if (phone) return `phone:${sha256(phone)}`;
   }
   return requestIdentity(req, source);
@@ -170,6 +175,18 @@ export const AUTH_THROTTLE_PRESETS = {
   profileEdit: {
     identity: { limit: 10, ttl: 15 * MINUTE, blockDuration: 15 * MINUTE },
     scope: 'identity-and-ip',
+  },
+  /**
+   * B28.2 N3: looking another member up (POST /pay/send/find-recipient). Each answer can show a masked verified name, so
+   * a session cannot walk the directory: 30 lookups per 15 minutes, keyed on the session alone (identity only), so
+   * rotating addresses does not help. A send needs one or two lookups. Sessions, not users: the throttler runs before
+   * AuthGuard, so it cannot see who the session belongs to. Each new session costs a sign-in (password and email code,
+   * or the PIN), itself limited per account (login, pin presets), which bounds how far several sessions stretch this
+   * (FINDINGS B196).
+   */
+  recipientLookup: {
+    identity: { limit: 30, ttl: 15 * MINUTE, blockDuration: 15 * MINUTE },
+    scope: 'identity-only',
   },
   /** Checks the PIN outside a money action: PIN sign-in, PIN change. Both also have their own lockout (pin-attempts). */
   pin: {

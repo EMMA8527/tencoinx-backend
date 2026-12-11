@@ -11,32 +11,11 @@ import { Match } from '../../../common/decorators/match.decorator';
 import { IsFullName } from '../../../common/decorators/person-name.decorator';
 import { normalizeFullName } from '../../../utils/user-name.util';
 import {
-  isReservedUsername,
   USERNAME_MAX_LENGTH,
   USERNAME_MIN_LENGTH,
   USERNAME_PATTERN,
 } from '../../../utils/username.util';
-import { registerDecorator } from 'class-validator';
-
-/** D-019: the refusal for a username with a reserved word in it (RESERVED_USERNAME_WORDS). */
-export const USERNAME_RESERVED =
-  'This username is reserved. Please choose another one.';
-
-/** D-019: a username without a reserved word (isReservedUsername); non-strings are left to IsString. O(length). */
-function IsNotReservedUsername() {
-  return (object: object, propertyName: string) => {
-    registerDecorator({
-      name: 'isNotReservedUsername',
-      target: object.constructor,
-      propertyName,
-      options: { message: USERNAME_RESERVED },
-      validator: {
-        validate: (value: unknown) =>
-          typeof value !== 'string' || !isReservedUsername(value),
-      },
-    });
-  };
-}
+import { IsNotReservedUsername } from '../../../common/decorators/username.decorator';
 
 /** D-019: PATCH /user/me/name. The sign-up full-name rule, exactly (IsFullName after normalizeFullName). */
 export class UpdateFullNameDto {

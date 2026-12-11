@@ -49,8 +49,14 @@ import {
 } from '../../utils/user-name.util';
 import {
   generatedUsername,
+  isReservedUsername,
   USERNAME_MAX_ATTEMPTS,
 } from '../../utils/username.util';
+import {
+  assertUsernameNotHeld,
+  lockUsernames,
+  UsernameHeldError,
+} from '../../utils/username-hold.util';
 import { uniqueViolationFields } from '../../utils/prisma-error.util';
 import {
   type AgreementVersions,
@@ -137,8 +143,12 @@ export class AuthenticationService {
    * never says whether a given username exists. At most USERNAME_MAX_ATTEMPTS inserts, each O(1) work besides the
    * database; a client-chosen username gets one.
    *
-   * The email, phone and chosen-username pre-check gives the usual 409s; the unique indexes on users.email, phone and
-   * username (B165, B166) decide when two sign-ups race past it, and their violations get the same 409s.
+   * The email, phone and chosen-username pre-check gives the usual 409s; the unique indexes on users.email and username
+   * (B165) decide when two sign-ups race past it, and their violations get the same 409s. B28.2 N2: only a VERIFIED phone
+   * is refused ("phone number already registered"); a number other accounts merely typed belongs to whoever verifies
+   * it (ProfileService.verifyPhoneNumber), so a sign-up is never blocked by a squatter. B28.2 N5: a username released
+   * less than 30 days ago is "username already taken" too (username_holds); a generated one is simply redrawn, as is
+   * one that happens to contain a reserved word.
    */
   async signup(
     dto: SignupDto,
@@ -164,7 +174,7 @@ export class AuthenticationService {
       where: {
         OR: [
           { email },
-          { phone },
+          { phone, phoneVerified: true },
           ...(chosenUsername === null ? [] : [{ username: chosenUsername }]),
         ],
       },
@@ -192,6 +202,8 @@ export class AuthenticationService {
       const username = generates
         ? generatedUsername(randomInt)
         : chosenUsername;
+      // A random suffix can spell a reserved word ("user" + "vice..." is "uservice..."): draw again.
+      if (generates && isReservedUsername(username)) continue;
       try {
         const user = await this.createSignupUser({
           uid,
@@ -218,14 +230,15 @@ export class AuthenticationService {
           user: UserAuthEntity.from(user),
         };
       } catch (error) {
+        if (error instanceof UsernameHeldError) {
+          if (generates) continue;
+          throw new ConflictException('username already taken');
+        }
         // No readable fields (not a unique violation, or one without metadata): rethrown, so a 500 (prisma-error.util).
         const fields = uniqueViolationFields(error);
         if (fields === null) throw error;
         if (fields.includes('email')) {
           throw new ConflictException('email already registered');
-        }
-        if (fields.includes('phone')) {
-          throw new ConflictException('phone number already registered');
         }
         if (fields.includes('username')) {
           if (generates) continue;
@@ -246,7 +259,10 @@ export class AuthenticationService {
     throw new ServiceUnavailableException(SIGNUP_RETRY_MESSAGE);
   }
 
-  /** One sign-up insert: the user, the profile and both audit rows, together or not at all. */
+  /**
+   * One sign-up insert: the user, the profile and both audit rows, together or not at all. A username is claimed under
+   * its advisory lock and refused while held (UsernameHeldError, B28.2 N5). The phone goes in unverified (B28.2 N2).
+   */
   private createSignupUser(input: {
     uid: string;
     email: string;
@@ -269,6 +285,10 @@ export class AuthenticationService {
   }): Promise<User> {
     const { now, ipAddress } = input;
     return this.prisma.$transaction(async (tx) => {
+      if (input.username !== null) {
+        await lockUsernames(tx, [input.username]);
+        await assertUsernameNotHeld(tx, input.username, null, now);
+      }
       const created = await tx.user.create({
         data: {
           uid: input.uid,

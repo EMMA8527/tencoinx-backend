@@ -23,9 +23,20 @@ import {
   UpdateFullNameDto,
 } from './dto/user.dto';
 import { signupNameFromFullName } from '../../utils/user-name.util';
-import { readStoredVerifiedName } from '../../utils/name-match.util';
 import { VERIFIED_IDENTITY_SELECT } from '../../utils/verified-name.util';
+import {
+  decideNameEdit,
+  isNameEditAllowed,
+  latestDojahAttemptQuery,
+  readLatestKycAttempt,
+} from './name-edit.policy';
 import { uniqueViolationFields } from '../../utils/prisma-error.util';
+import {
+  assertUsernameNotHeld,
+  holdReleasedUsername,
+  lockUsernames,
+  UsernameHeldError,
+} from '../../utils/username-hold.util';
 import { logUserActivity, USER_ACTIVITY } from '../../utils/user-activity.util';
 import { ResetPinDto } from '../authentication/dto/auth.dto';
 import { Logger } from '@nestjs/common';
@@ -45,6 +56,13 @@ export const NAME_LOCKED_VERIFIED =
   'Your name can no longer be changed because your identity has been verified.';
 export const NAME_LOCKED_PENDING =
   'Your name cannot be changed while your identity verification is in progress.';
+/** The profile columns decideNameEdit reads. */
+const NAME_EDIT_PROFILE_SELECT = {
+  ...VERIFIED_IDENTITY_SELECT,
+  idVerificationIsProcessing: true,
+  isUnderReview: true,
+} as const;
+
 /** D-019: refusal for a second username change (409). */
 export const USERNAME_ALREADY_CHANGED =
   'You have already changed your username once; it cannot be changed again.';
@@ -86,7 +104,20 @@ export class UserService {
     }
 
     const settings = await this.apiKeyService.getPublicSettings();
-    return UserEntity.fromMe({ ...user, profile }, settings);
+    // B28.2 N4: the same rule PATCH /user/me/name enforces under its lock; the history row is read only when a
+    // verification is open, the one case the rule needs it.
+    const latest =
+      profile.idVerificationIsProcessing || profile.isUnderReview
+        ? readLatestKycAttempt(
+            await this.prisma.kycHistory.findFirst(
+              latestDojahAttemptQuery(userId),
+            ),
+          )
+        : null;
+    const nameEditable = isNameEditAllowed(
+      decideNameEdit(profile, latest, new Date()),
+    );
+    return UserEntity.fromMe({ ...user, profile }, settings, nameEditable);
   }
 
   /** Home overview: fiat wallet, crypto holdings, their combined total and the app-wide USD rate. */
@@ -531,9 +562,15 @@ export class UserService {
         data: { status: SessionStatus.REVOKED },
       });
 
+      // B28.2 N2: the number is released (no longer verified), so whoever holds it next can verify it; the row and
+      // its number are kept (retention: FINDINGS B178, B193). The profile flag goes with it, as everywhere else.
       await tx.user.update({
         where: { id: userId },
-        data: { deletedAt: now },
+        data: { deletedAt: now, phoneVerified: false },
+      });
+      await tx.userProfile.updateMany({
+        where: { userId },
+        data: { phoneVerified: false },
       });
 
       await tx.userAuditLog.create({
@@ -551,13 +588,18 @@ export class UserService {
   }
 
   /**
-   * D-019 (B28.1 C): the customer corrects their full name before their identity is verified. Same rule as sign-up
-   * (UpdateFullNameDto); fullName and the legacy first/last parts (first word, the rest) are written together.
+   * D-019 (B28.1 C, B28.2 N4): the customer corrects their full name before their identity is verified. Same rule as
+   * sign-up (UpdateFullNameDto); fullName and the legacy first/last parts (first word, the rest) are written together.
    *
-   * Allowed only while there is no verified identity (flag or stored name parts) and no verification in progress or under
-   * review (409 otherwise). The profile row is locked (FOR UPDATE) for the check and the write, the same row the Dojah
-   * webhook locks, so a verification that lands concurrently is either seen here (refused) or sees the new name.
-   * Idempotent: the same name again succeeds and records nothing. O(1) queries.
+   * Who may edit is decideNameEdit (name-edit.policy.ts), checked with the profile row locked (FOR UPDATE), the row the
+   * Dojah webhook locks (B190), so a result that lands concurrently is either seen here or judges the new name:
+   * - refused (409) once verified (the flag or a stored KYC name), and while an attempt is in progress or held for review
+   *   for any reason that is not the name;
+   * - a review held ONLY for the name (name_mismatch, profile_name_too_short), or an in-progress report with no result for
+   *   30 minutes, is cleared by the edit (processing and review flags off, one KYC_REVIEW_CLEARED audit row with the
+   *   reason codes), so the customer can verify again.
+   * Idempotent: the same name again succeeds and changes and records nothing (a review stays: nothing was corrected).
+   * O(1) queries.
    */
   async updateFullName(
     userId: string,
@@ -572,21 +614,32 @@ export class UserService {
           ? null
           : await tx.userProfile.findUnique({
               where: { userId },
-              select: {
-                ...VERIFIED_IDENTITY_SELECT,
-                idVerificationIsProcessing: true,
-                isUnderReview: true,
-              },
+              select: NAME_EDIT_PROFILE_SELECT,
             });
       if (!profile) throw new NotFoundException('User profile not found');
-      if (
-        profile.identityVerified ||
-        readStoredVerifiedName(profile).kind !== 'none'
-      ) {
-        throw new ConflictException(NAME_LOCKED_VERIFIED);
-      }
-      if (profile.idVerificationIsProcessing || profile.isUnderReview) {
-        throw new ConflictException(NAME_LOCKED_PENDING);
+      const now = new Date();
+      const decision = decideNameEdit(
+        profile,
+        readLatestKycAttempt(
+          await tx.kycHistory.findFirst(latestDojahAttemptQuery(userId)),
+        ),
+        now,
+      );
+      switch (decision.kind) {
+        case 'refused_verified':
+          throw new ConflictException(NAME_LOCKED_VERIFIED);
+        case 'refused_pending':
+          throw new ConflictException(NAME_LOCKED_PENDING);
+        case 'allowed':
+        case 'clear_name_review':
+        case 'clear_stale_attempt':
+          break;
+        default: {
+          const unreachable: never = decision;
+          throw new Error(
+            `Unhandled name edit decision ${String(unreachable)}`,
+          );
+        }
       }
 
       const current = await tx.user.findUniqueOrThrow({
@@ -613,6 +666,29 @@ export class UserService {
         action: USER_ACTIVITY.NAME_CHANGED,
         description: 'Full name changed before identity verification',
       });
+      if (decision.kind !== 'allowed') {
+        await tx.userProfile.update({
+          where: { userId },
+          data: {
+            idVerificationIsProcessing: false,
+            isUnderReview: false,
+            reviewMessage: null,
+            idVerificationMsg: null,
+          },
+        });
+        await logUserActivity(tx, {
+          userId,
+          action: USER_ACTIVITY.KYC_REVIEW_CLEARED,
+          description:
+            decision.kind === 'clear_name_review'
+              ? 'Identity review held for the name cleared by a name correction'
+              : 'Identity verification with no result for 30 minutes cleared by a name correction',
+          meta:
+            decision.kind === 'clear_name_review'
+              ? { reasons: [...decision.reasons] }
+              : { inProgressSince: decision.since.toISOString() },
+        });
+      }
       return updated;
     });
     return {
@@ -626,7 +702,8 @@ export class UserService {
    * Every account starts with the change unused (username_changed_at null), whether its username was generated or chosen
    * by a legacy app at sign-up. The user row is locked for the check and the write, so two concurrent changes cannot
    * both use it; the unique index decides a race for one username (409 "username already taken", never a 500).
-   * Idempotent: asking for the username already held succeeds without using the change. O(1) queries.
+   * B28.2 N5: the released username is held for 30 days (username_holds); claiming a name held for another account is
+   * the same 409. Idempotent: asking for the username already held succeeds without using the change. O(1) queries.
    */
   async changeUsername(
     userId: string,
@@ -642,10 +719,23 @@ export class UserService {
         if (current.usernameChangedAt !== null) {
           throw new ConflictException(USERNAME_ALREADY_CHANGED);
         }
+        // B28.2 N5: the new name and the released one are locked (user row, then usernames in sorted order), the new
+        // one refused while another account's hold is on it, the old one held for 30 days.
+        const now = new Date();
+        await lockUsernames(
+          tx,
+          current.username === null
+            ? [dto.username]
+            : [dto.username, current.username],
+        );
+        await assertUsernameNotHeld(tx, dto.username, userId, now);
         const updated = await tx.user.update({
           where: { id: userId },
-          data: { username: dto.username, usernameChangedAt: new Date() },
+          data: { username: dto.username, usernameChangedAt: now },
         });
+        if (current.username !== null) {
+          await holdReleasedUsername(tx, current.username, userId, now);
+        }
         await logUserActivity(tx, {
           userId,
           action: USER_ACTIVITY.USERNAME_CHANGED,
@@ -658,7 +748,10 @@ export class UserService {
         user: UserAuthEntity.from(user),
       };
     } catch (error) {
-      if (uniqueViolationFields(error)?.includes('username')) {
+      if (
+        error instanceof UsernameHeldError ||
+        uniqueViolationFields(error)?.includes('username')
+      ) {
         throw new ConflictException('username already taken');
       }
       throw error;
