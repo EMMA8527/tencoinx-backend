@@ -43,9 +43,12 @@ export const TRADE_NOTIFICATION_KINDS = [
   'crypto.sell.completed',
   'crypto.sell.failed',
   'crypto.sell.refunded',
-  // B26.2 (N3): a sale we had told the customer failed went ahead after all (F1, reopenSentSale): its crypto reached
-  // Quidax. Once per trade, like every kind.
+  // B26.2 (N3), reworded in B26.3 (F2): a sale we had told the customer failed is not over after all (F1,
+  // reopenSentSale): OpenXSwitch verified the send to Quidax. A holding message; it promises no payout. Once per trade.
   'crypto.sell.resumed',
+  // B26.3 (F2): a reopened sale that then fails (saleMoveNotificationKind). Its own kind, because crypto.sell.failed was
+  // already sent for the trade and is deduplicated. Once per trade.
+  'crypto.sell.failed_after_resume',
 ] as const;
 
 export type FiatNotificationKind = (typeof FIAT_NOTIFICATION_KINDS)[number];

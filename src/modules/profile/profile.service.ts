@@ -30,9 +30,9 @@ import {
   namesMatch,
   readStoredVerifiedName,
   STORED_VERIFIED_NAME_SELECT,
-  VERIFIED_NAME_UNREADABLE,
   type VerifiedName,
 } from '../../utils/name-match.util';
+import { requireVerifiedName } from '../../utils/verified-name.util';
 import { cleanJson } from '../../utils/text.util';
 import {
   DEFAULT_MOBILE_MONEY_PROVIDERS,
@@ -1110,27 +1110,10 @@ export class ProfileService {
       where: { userId },
       select: { identityVerified: true, ...STORED_VERIFIED_NAME_SELECT },
     });
-    const stored = kyc?.identityVerified
-      ? readStoredVerifiedName(kyc)
-      : ({ kind: 'none' } as const);
-    switch (stored.kind) {
-      case 'ok':
-        return stored.name;
-      case 'none':
-        throw new BadRequestException(
-          'Verify your identity before adding a bank account',
-        );
-      case 'unreadable':
-        this.logger.error(
-          `Bank account refused for user ${userId}: the stored verified name has no readable parts`,
-        );
-        throw new BadRequestException(VERIFIED_NAME_UNREADABLE);
-      default: {
-        const unreachable: never = stored;
-        throw new Error(
-          `Unhandled verified name ${JSON.stringify(unreachable)}`,
-        );
-      }
-    }
+    return requireVerifiedName(
+      kyc?.identityVerified ? readStoredVerifiedName(kyc) : { kind: 'none' },
+      'Verify your identity before adding a bank account',
+      { logger: this.logger, userId, action: 'Bank account' },
+    );
   }
 }

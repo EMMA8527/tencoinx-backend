@@ -844,6 +844,7 @@ CREATE TABLE "crypto_trade_transactions" (
     "provider_status" TEXT,
     "provider_synced_at" TIMESTAMPTZ,
     "provider_final_status" TEXT,
+    "sale_reopened_at" TIMESTAMPTZ,
     "reconcile_attempts" INTEGER NOT NULL DEFAULT 0,
     "next_reconcile_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "needs_review" BOOLEAN NOT NULL DEFAULT false,

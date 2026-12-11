@@ -297,12 +297,23 @@ export function tradeNotificationContent(
         `Your sale of ${decimalString(trade.cryptoAmount)} ${trade.cryptoCurrency} was refunded. The crypto is being returned to your wallet.`,
       );
     case 'crypto.sell.resumed':
-      // B26.2 (N3): it follows a "Crypto sale failed" message, so it says plainly that one no longer holds.
+      // B26.3 (F2): a holding message. It follows "Crypto sale failed" and says only what is proven: OpenXSwitch verified
+      // the send to our payout partner. Whether Quidax pays is not known yet, so it promises nothing about the payout.
       return tradeUpdate(
         kind,
         trade,
-        'Crypto sale going ahead',
-        `Good news: your ${decimalString(trade.cryptoAmount)} ${trade.cryptoCurrency} did reach our payout partner, so your sale is going ahead after all. Please ignore our earlier message that it failed. We will let you know when ${decimalString(trade.fiatAmount, 2)} ${trade.fiatCurrency} is paid to your bank account.`,
+        'Update on your crypto sale',
+        `We told you earlier that your sale of ${decimalString(trade.cryptoAmount)} ${trade.cryptoCurrency} failed, but we have since confirmed that the ${trade.cryptoCurrency} was sent to our payout partner. We are confirming the sale with them and will update you as soon as we hear back.`,
+      );
+    case 'crypto.sell.failed_after_resume':
+      // B26.3 (F2): after the holding message, Quidax ended the sale without a payout. The crypto is with Quidax and the
+      // sale is flagged for a person (sale-sent-after-failed / sale-failed-after-send), so it promises follow-up, not a
+      // time.
+      return tradeUpdate(
+        kind,
+        trade,
+        'Crypto sale failed',
+        `Our payout partner could not complete your sale of ${decimalString(trade.cryptoAmount)} ${trade.cryptoCurrency}. Our team is following up with them to return the ${trade.cryptoCurrency} to your wallet, and we will update you.`,
       );
     default: {
       const unreachable: never = kind;

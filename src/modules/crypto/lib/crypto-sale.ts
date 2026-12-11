@@ -126,6 +126,24 @@ const NOTIFY_ON: Partial<Record<CryptoSaleState, TradeNotificationKind>> = {
   REFUNDED: 'crypto.sell.refunded',
 };
 
+/**
+ * What the customer is told when a sale has just MOVED to `state`. A sale a late verified send reopened (F1,
+ * `saleReopenedAt` set) was already told "Crypto sale failed" and then "not over yet" (crypto.sell.resumed); a failure
+ * now is a new fact, so it has its own kind (B26.3 F2). crypto.sell.failed again would be deduplicated (one notification
+ * per kind and trade) and the customer would hear nothing. The other moves after a reopen (processing, completed,
+ * refunded) have never been sent for the sale, because a send failure only fails a sale before Quidax reports it
+ * received. Pure, O(1).
+ */
+export function saleMoveNotificationKind(
+  state: CryptoSaleState,
+  saleReopenedAt: Date | null,
+): TradeNotificationKind | undefined {
+  if (state === CryptoSaleState.FAILED && saleReopenedAt !== null) {
+    return 'crypto.sell.failed_after_resume';
+  }
+  return NOTIFY_ON[state];
+}
+
 /** The fields one move writes: the state, the derived status, and completion for a payout. */
 function moveData(
   target: CryptoSaleState,
@@ -326,9 +344,14 @@ function isQuidaxSellStatus(value: string): value is QuidaxSellStatus {
   return Object.hasOwn(SELL_MAPPING, value);
 }
 
+/** Quidax's sell status in the one form the mapping reads and providerFinalStatus stores: trimmed, lower case. O(length). */
+export function normaliseQuidaxSellStatus(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
 /** O(1). Anything undocumented goes to a person and moves nothing. */
 export function mapQuidaxSellStatus(raw: string): QuidaxSaleMapping {
-  const status = raw.trim().toLowerCase();
+  const status = normaliseQuidaxSellStatus(raw);
   return isQuidaxSellStatus(status)
     ? SELL_MAPPING[status]
     : { kind: 'hold', review: 'provider-status-unrecognised' };
@@ -405,7 +428,7 @@ export async function applyQuidaxSaleRecord(
     }
     const current = await tx.cryptoTradeTransaction.findUniqueOrThrow({
       where: { id: trade.id },
-      select: { saleState: true, status: true },
+      select: { saleState: true, status: true, saleReopenedAt: true },
     });
     const state = current.saleState;
     if (state === null) {
@@ -429,14 +452,22 @@ export async function applyQuidaxSaleRecord(
       data: { providerStatus: record.status, providerSyncedAt: now },
     });
     // N4: Quidax ended this sale. Write-once (the first final status stands), and only from a record that is this
-    // sale's own: reopenSentSale must never forget it because a later fetch answered something else.
+    // sale's own (a mismatch maps to 'hold'): reopenSentSale must never forget it because a later fetch answered
+    // something else. Stored in the mapping's form (B26.3), so " Failed " and "failed" are one status.
     if (mapping.kind === 'move' && isFinalSaleState(mapping.target)) {
       await tx.cryptoTradeTransaction.updateMany({
         where: { id: trade.id, providerFinalStatus: null },
-        data: { providerFinalStatus: record.status },
+        data: { providerFinalStatus: normaliseQuidaxSellStatus(record.status) },
       });
     }
-    return { state, status: current.status, moved, review, flagged };
+    return {
+      state,
+      status: current.status,
+      moved,
+      review,
+      flagged,
+      saleReopenedAt: current.saleReopenedAt,
+    };
   });
 
   const line = `quidax sale ${trade.reference} (${trade.sequenceId ?? 'no merchant ref'}) quidax=${record.status}${mismatch ? ` mismatch=${mismatch}` : ''} state=${outcome.state}`;
@@ -444,7 +475,9 @@ export async function applyQuidaxSaleRecord(
     logger.warn(`${line}: flagged for review (${outcome.review})`);
   else if (outcome.moved) logger.log(`${line}: moved`);
 
-  const kind = outcome.moved ? NOTIFY_ON[outcome.state] : undefined;
+  const kind = outcome.moved
+    ? saleMoveNotificationKind(outcome.state, outcome.saleReopenedAt)
+    : undefined;
   if (kind) {
     await bestEffort(
       logger,
@@ -533,8 +566,10 @@ export type SaleSendResult = {
   state: CryptoSaleState;
   /** Set when the outcome contradicts what we or Quidax already recorded, and the sale was flagged now. */
   flagged: ReviewReason | null;
-  /** N3: the sale was FAILED and this verified send reopened it (F1); the customer must hear that it is going ahead. */
+  /** N3: the sale was FAILED and this verified send reopened it (F1); the customer must hear that it is not over. */
   reopened: boolean;
+  /** B26.3 F2: when the sale was reopened before this outcome (saleMoveNotificationKind), or null. */
+  saleReopenedAt: Date | null;
 };
 
 /** The review reason for a sale whose send OpenXSwitch verified as sent after the sale was failed (F1). */
@@ -560,7 +595,13 @@ export async function applySaleSendOutcome(
 ): Promise<SaleSendResult | null> {
   const sale = await tx.cryptoTradeTransaction.findUnique({
     where: { cryptoTransactionId },
-    select: { id: true, userId: true, reference: true, saleState: true },
+    select: {
+      id: true,
+      userId: true,
+      reference: true,
+      saleState: true,
+      saleReopenedAt: true,
+    },
   });
   if (!sale || sale.saleState === null) return null;
   const target =
@@ -613,6 +654,7 @@ export async function applySaleSendOutcome(
     state,
     flagged,
     reopened,
+    saleReopenedAt: sale.saleReopenedAt,
   };
 }
 
@@ -649,6 +691,8 @@ async function reopenSentSale(
       ...moveData(CryptoSaleState.CRYPTO_SENT, now),
       // Due now, so the next requery run asks Quidax where the crypto stands.
       nextReconcileAt: now,
+      // B26.3 F2: the customer has now been told "failed" then "not over"; a later failure gets its own notice.
+      saleReopenedAt: now,
     },
   });
   return count === 1;
@@ -673,7 +717,7 @@ export async function notifySaleSendOutcome(
   const kind: TradeNotificationKind | undefined = result.reopened
     ? 'crypto.sell.resumed'
     : result.moved
-      ? NOTIFY_ON[result.state]
+      ? saleMoveNotificationKind(result.state, result.saleReopenedAt)
       : undefined;
   if (!kind) return;
   await bestEffort(

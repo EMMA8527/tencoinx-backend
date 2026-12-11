@@ -496,10 +496,10 @@ model PayoutAccount {
   createdAt     DateTime          @default(now()) @map("created_at") @db.Timestamptz
   updatedAt     DateTime?         @updatedAt @map("updated_at") @db.Timestamptz
 
-  userId           String            @map("user_id") @db.Uuid
-  paymentMethodId  String            @map("payment_method_id") @db.Uuid
-  user             User              @relation(fields: [userId], references: [id], onDelete: Restrict)
-  paymentMethod    PaymentMethod     @relation(fields: [paymentMethodId], references: [id], onDelete: Restrict)
+  userId           String                   @map("user_id") @db.Uuid
+  paymentMethodId  String                   @map("payment_method_id") @db.Uuid
+  user             User                     @relation(fields: [userId], references: [id], onDelete: Restrict)
+  paymentMethod    PaymentMethod            @relation(fields: [paymentMethodId], references: [id], onDelete: Restrict)
   fiatTransactions FiatTransaction[]
   // B26: the sales paid out to this account (Quidax pays it directly; no ledger row).
   cryptoSales      CryptoTradeTransaction[]
@@ -1332,12 +1332,18 @@ model CryptoTradeTransaction {
   completedAt DateTime? @map("completed_at") @db.Timestamptz
 
   // B70: Quidax's own status, exactly as last fetched from its API (never from a webhook body), and when that was.
-  providerStatus   String?   @map("provider_status")
-  providerSyncedAt DateTime? @map("provider_synced_at") @db.Timestamptz
-  // B26.2 (N4): the first status Quidax's API reported that ends a sale (crypto-sale.ts, SELL_MAPPING), exactly as
-  // fetched. Write-once: providerStatus is overwritten by every fetch, this never is, so "Quidax ended this sale" cannot
-  // be forgotten by a later answer. A FAILED sale is reopened by a late verified send (F1) only while this is null.
-  providerFinalStatus String? @map("provider_final_status")
+  providerStatus      String?   @map("provider_status")
+  providerSyncedAt    DateTime? @map("provider_synced_at") @db.Timestamptz
+  // B26.2 (N4): the first status Quidax's API reported that ends a sale (crypto-sale.ts, SELL_MAPPING), trimmed and
+  // lower-cased as the mapping reads it (B26.3). Write-once (enforced in the app only, FINDINGS B131): providerStatus is
+  // overwritten by every fetch, this never is, so "Quidax ended this sale" cannot be forgotten by a later answer. A
+  // FAILED sale is reopened by a late verified send (F1) only while this is null.
+  providerFinalStatus String?   @map("provider_final_status")
+  // B26.3 (F2): when a late verified send last reopened this FAILED sale (crypto-sale.ts reopenSentSale, F1). Set only
+  // there, never cleared. Non-null means the customer was told the sale failed and then that it was not over
+  // (crypto.sell.resumed), so a later failure is announced as crypto.sell.failed_after_resume, not the deduplicated
+  // crypto.sell.failed.
+  saleReopenedAt      DateTime? @map("sale_reopened_at") @db.Timestamptz
 
   // B70 requery (the withdrawal reconciler's machinery): open buys are re-fetched when due; every inconclusive look pushes
   // the next one out, and after RECONCILE_MAX_ATTEMPTS, or anything that cannot fix itself, needsReview sends it to a

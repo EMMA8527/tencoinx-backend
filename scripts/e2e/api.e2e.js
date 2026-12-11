@@ -4634,67 +4634,101 @@ async function main() {
     check('B26 property (4000 cases): gross-up sends exactly amount + fee at token precision; send - fee = amount; the fee is the quoted fee', grossBad.length === 0, grossBad.slice(0, 3));
     check('B26 property (4000 cases): gross-up refuses a fee finer than the token, a fee in another token, an unreadable fee, an amount finer than the token', refusedBad.length === 0, refusedBad.slice(0, 3));
 
-    // B26.2 N1 (supersedes the B26.1 F4 property): with the KYC first name F, middle names M (a multiset, maybe empty)
-    // and last name L, a bank name matches when it is F..L, L..F or L F.. and every other word is one of M (missing
-    // middle names allowed, extra or repeated ones never). Separators, case and accents never matter.
+    // B26.3 (supersedes the B26.2 N1 property; F1 dropped the L..F layout). With the KYC first name F, middle names M (a
+    // multiset of words, maybe empty, maybe with a repeat) and last name L, each a run of one or more words, a bank name
+    // matches exactly when its words are F X L or L F X, X any arrangement of a sub-multiset of M. The oracle ENUMERATES
+    // every accepted word sequence (it shares nothing with the util's prefix/suffix scan) and namesMatch must agree with
+    // membership, for candidates built from both layouts, the dropped L..F layout, mutations of them, and random 1-, 2- and
+    // longer sequences of the KYC words, with the KYC words made to collide on purpose: first = last, first = a middle
+    // name, last = a middle name, a middle name twice in the record. Separators, case and accents never matter.
     // A rule that throws counts as a wrong answer (a failed check), never a crashed section.
     const vn = (first, middle, last) => { try { return sale.verifiedNameFromParts(first, middle, last); } catch { return undefined; } };
     const nm = (verified, candidate) => { try { return sale.namesMatch(verified, candidate); } catch { return undefined; } };
-    const WORDS = ['ada', 'obi', 'chukwuemeka', 'ngozi', 'oluwaseun', 'adebayo', 'fatima', 'bello', 'john', 'doe', 'ifeoma', 'okafor', 'tunde', 'adewale', 'emeka', 'bola'];
+    const WORDS = ['ada', 'obi', 'chukwuemeka', 'ngozi', 'oluwaseun', 'adebayo', 'fatima', 'bello', 'john', 'doe', 'ifeoma', 'okafor', 'tunde', 'adewale', 'emeka', 'bola', 'mary', 'jane'];
     const shuffle = (xs) => { const a = [...xs]; for (let i = a.length - 1; i > 0; i--) { const j = int(i + 1); [a[i], a[j]] = [a[j], a[i]]; } return a; };
     const ACCENTS = { a: 'á', e: 'é', o: 'ọ̀', u: 'ú', i: 'í' };
     const accent = (t) => (int(4) ? t : t.replace(/[aeiou]/, (v) => ACCENTS[v]));
     const cased = (t) => { const a = accent(t); return int(2) ? a.toUpperCase() : a[0].toUpperCase() + a.slice(1); };
-    const SEPARATORS = [' ', '  ', ', ', ' , ', '. ', ' - '];
+    const SEPARATORS = [' ', '  ', ', ', ' , ', '. ', ' - ', '-'];
     const styled = (tokens) => tokens.map(cased).reduce((out, t, i) => (i === 0 ? t : out + SEPARATORS[int(SEPARATORS.length)] + t), '');
     const subset = (xs) => shuffle(xs).slice(0, int(xs.length + 1));
     const BUSINESS = ['ventures', 'enterprises', 'global', 'stores', 'limited'];
+    // Every arrangement of every sub-multiset of `words` (as space-joined keys). O(sum of k! C(m,k)); m <= 4 here.
+    const arrangements = (words) => { const out = new Set(); const walk = (left, acc) => { out.add(acc.join(' ')); left.forEach((w, i) => walk([...left.slice(0, i), ...left.slice(i + 1)], [...acc, w])); }; walk(words, []); return [...out]; };
+    const acceptedBy = (F, M, L) => { const out = new Set(); for (const x of arrangements(M)) { const X = x ? x.split(' ') : []; out.add([...F, ...X, ...L].join(' ')); out.add([...L, ...F, ...X].join(' ')); } return out; };
+    const COLLISIONS = ['none', 'first=last', 'first=middle', 'last=middle', 'middle-twice'];
     let nameBad = [];
+    let oracleBad = [];
+    const tally = { true: 0, false: 0, shortOverlap: 0 };
     for (let i = 0; i < 3000; i++) {
       const picked = shuffle(WORDS);
-      const kyc = picked.slice(0, 2 + int(4)); // F, 0-3 middle names, L
-      const [F, L, M] = [kyc[0], kyc[kyc.length - 1], kyc.slice(1, -1)];
-      const [spare, spare2] = picked.slice(kyc.length);
+      const take = (n) => picked.splice(0, n);
+      let F = take(1 + (int(3) === 0 ? 1 : 0)); // one or two words
+      let L = take(1 + (int(3) === 0 ? 1 : 0));
+      let M = [];
+      for (let k = int(4); k > 0 && M.length < 4; k--) M.push(...take(M.length < 3 && int(4) === 0 ? 2 : 1)); // 0-3 middle names, some two-word
+      M = M.slice(0, 4);
+      const collision = COLLISIONS[int(COLLISIONS.length)];
+      if (collision === 'first=last') L = [...F];
+      if (collision === 'first=middle') { if (M.length) F = [M[int(M.length)]]; else M = [...F]; }
+      if (collision === 'last=middle') { if (M.length) L = [M[int(M.length)]]; else M = [...L]; }
+      if (collision === 'middle-twice') { if (M.length < 4) M.push(M.length ? M[int(M.length)] : take(1)[0]); if (M.length < 2) M.push(M[0]); }
+      const [spare] = take(1);
       const suffix = BUSINESS[int(BUSINESS.length)];
-      const verified = vn(cased(F), M.length ? styled(M) : (int(2) ? null : '  '), cased(L));
-      const cases = [
-        [[F, ...shuffle(M), L], true], // given name first; middle order free
-        [[L, ...shuffle(M), F], true], // surname first, reversed
-        [[L, F, ...shuffle(M)], true], // surname, given name, middle names (the common Nigerian bank layout)
-        [[F, ...subset(M), L], true], // middle names missing
-        [[L, F, ...subset(M)], true],
-        [[L, F], true],
-        [[F, ...M, spare, L], false], // a middle name that is not the KYC one
-        [[L, F, ...M, spare], false], // ... after the given name ("DOE JOHN VENTURES" shape)
-        [[L, F, spare], false],
-        [[spare, L], false], // a relative: same surname, another first name (a father's or a sister's account)
-        [[L, spare, ...M], false],
-        [[spare, ...M, L], false],
-        [[F, ...M, L, suffix], false], // a business suffix
-        [[suffix, F, ...M, L], false], // a business prefix
-        [[L, F, ...M, suffix], false], // surname first with a business word after
-        [[...M, L], false], // the first name dropped
-        [[F, ...M], false], // the last name dropped
-        [[spare, spare2], false], // disjoint
-        [[F], false], // a lone first name
-        [[L], false],
-        [[], false], // empty
+      const verified = vn(styled(F), M.length ? styled(shuffle(M)) : (int(2) ? null : '  '), styled(L));
+      const accepted = acceptedBy(F, M, L);
+      const pool = [...F, ...M, ...L, spare];
+      const valid = [[...F, ...subset(M), ...L], [...L, ...F, ...subset(M)], [...F, ...shuffle(M), ...L], [...L, ...F, ...shuffle(M)], [...L, ...F]];
+      const built = [
+        ...valid,
+        [...L, ...shuffle(M), ...F], // the dropped L..F layout
+        [...L, ...subset(M), ...F],
+        [...F, ...M, spare, ...L], // a word that is not a KYC middle name
+        [...L, ...F, ...M, spare],
+        [...L, ...F, ...M, ...M], // every middle name twice
+        [spare, ...L],
+        [...F, ...M, ...L, suffix],
+        [suffix, ...F, ...M, ...L],
+        [...M, ...L], [...F, ...M], [...F], [...L], [],
       ];
-      if (M.length) cases.push([[F, M[0], M[0], ...M.slice(1), L], false]); // a KYC middle name twice
-      if (M.length) cases.push([[L, M[0], F], true]); // L..F with a KYC middle name between
-      for (const [tokens, want] of cases) {
-        const candidate = styled(tokens);
-        if (nm(verified, candidate) !== want) nameBad.push({ verified: verified?.full, candidate, want });
+      const mutate = (ws) => { const a = [...ws]; const at = int(a.length + 1); switch (int(4)) { case 0: a.splice(at, 0, pool[int(pool.length)]); break; case 1: a.splice(Math.min(at, a.length - 1), 1); break; case 2: if (a.length > 1) { const j = Math.min(at, a.length - 2); [a[j], a[j + 1]] = [a[j + 1], a[j]]; } break; default: a.reverse(); } return a; };
+      const randomShort = (n) => Array.from({ length: n }, () => [...M, ...M, ...F, ...L, spare][int(2 * M.length + F.length + L.length + 1)]);
+      const candidates = [...built, ...valid.map(mutate), ...valid.map(mutate).map(mutate), randomShort(1), randomShort(1), randomShort(2), randomShort(2), randomShort(2), randomShort(3 + int(4))];
+      for (const ws of valid) if (!accepted.has(ws.join(' '))) oracleBad.push({ F, M, L, ws }); // the oracle accepts what we built valid
+      for (const ws of candidates) {
+        const want = accepted.has(ws.join(' '));
+        tally[want] += 1;
+        if (ws.length <= 2 && ws.some((w) => M.includes(w))) tally.shortOverlap += 1;
+        const candidate = ws.length ? styled(ws) : '';
+        const got = nm(verified, candidate);
+        if (got !== want) nameBad.push({ collision, F, M, L, candidate, want, got });
       }
     }
-    check('B26.2 N1 property (3000 KYC names, random case, accents and separators): F..L, L..F and L F.. match when every other word is a KYC middle name (any order, any missing); an extra, repeated or relative\'s name, a business word, a dropped first or last name, disjoint, lone and empty names never match', nameBad.length === 0, nameBad.slice(0, 5));
+    check('B26.3 N1 property (3000 KYC names: multi-word first and last names, first = last or = a middle name, a middle name repeated in the record; random case, accents and separators): namesMatch accepts exactly F X L and L F X (X any arrangement of a sub-multiset of the KYC middle names), checked against an enumerating oracle over the layouts, the dropped L..F layout, mutations, and 1-, 2- and longer candidates that overlap the middle names',
+      nameBad.length === 0 && oracleBad.length === 0 && tally.true > 10000 && tally.false > 10000 && tally.shortOverlap > 1000,
+      { wrong: nameBad.length, sample: nameBad.slice(0, 5), oracleBad: oracleBad.slice(0, 3), tally });
 
     // The reviewer's cases, by name. KYC (Dojah's parts): Tunde | Adewale | Okafor.
     const tunde = vn('Tunde', 'Adewale', 'Okafor');
     const tundeNoMiddle = vn('Tunde', null, 'Okafor');
-    check('B26.2 N1: the surname-first bank names "OKAFOR TUNDE ADEWALE" and "OKAFOR, TUNDE ADEWALE" match the KYC name Tunde Adewale Okafor (so do "OKAFOR TUNDE", "TUNDE ADEWALE OKAFOR", "Okafor Adewale Tunde")',
-      ['OKAFOR TUNDE ADEWALE', 'OKAFOR, TUNDE ADEWALE', 'OKAFOR TUNDE', 'TUNDE ADEWALE OKAFOR', 'Okafor Adewale Tunde', 'okafor,tunde,adewale'].every((c) => nm(tunde, c)),
-      ['OKAFOR TUNDE ADEWALE', 'OKAFOR, TUNDE ADEWALE', 'OKAFOR TUNDE', 'TUNDE ADEWALE OKAFOR', 'Okafor Adewale Tunde', 'okafor,tunde,adewale'].map((c) => [c, nm(tunde, c)]));
+    check('B26.2 N1: the surname-first bank names "OKAFOR TUNDE ADEWALE" and "OKAFOR, TUNDE ADEWALE" match the KYC name Tunde Adewale Okafor (so do "OKAFOR TUNDE", "TUNDE ADEWALE OKAFOR")',
+      ['OKAFOR TUNDE ADEWALE', 'OKAFOR, TUNDE ADEWALE', 'OKAFOR TUNDE', 'TUNDE ADEWALE OKAFOR', 'okafor,tunde,adewale'].every((c) => nm(tunde, c)),
+      ['OKAFOR TUNDE ADEWALE', 'OKAFOR, TUNDE ADEWALE', 'OKAFOR TUNDE', 'TUNDE ADEWALE OKAFOR', 'okafor,tunde,adewale'].map((c) => [c, nm(tunde, c)]));
+    // B26.3 F1: father and son. Son: Tunde | Adewale | Okafor, bank "OKAFOR TUNDE ADEWALE". Father: Adewale | Tunde | Okafor,
+    // bank "OKAFOR ADEWALE TUNDE" (both printed L F M). The dropped L..F layout read each one's account as the other's.
+    const father = vn('Adewale', 'Tunde', 'Okafor');
+    const crossed = [[tunde, 'OKAFOR ADEWALE TUNDE'], [tunde, 'OKAFOR, ADEWALE TUNDE'], [tunde, 'Okafor Adewale Tunde'], [father, 'OKAFOR TUNDE ADEWALE'], [father, 'OKAFOR, TUNDE ADEWALE']];
+    check('B26.3 F1: a parent\'s account is refused in both directions (KYC Tunde | Adewale | Okafor vs the father\'s "OKAFOR ADEWALE TUNDE", and KYC Adewale | Tunde | Okafor vs the son\'s "OKAFOR TUNDE ADEWALE"), while each still matches his own account and "L F" with nothing between',
+      crossed.every(([v, c]) => v && nm(v, c) === false) && nm(tunde, 'OKAFOR TUNDE ADEWALE') === true && nm(father, 'OKAFOR ADEWALE TUNDE') === true
+      && nm(tunde, 'OKAFOR TUNDE') === true && nm(father, 'OKAFOR ADEWALE') === true && nm(tundeNoMiddle, 'OKAFOR TUNDE') === true,
+      crossed.map(([v, c]) => [v?.full, c, nm(v, c)]));
+    // B26.3 F3: a word with letters but no Latin token is a word the rule cannot read: refused, wherever it sits and
+    // whatever separates it. Punctuation-only "words" and accented Latin still match.
+    const unreadableWords = [[tunde, 'OKAFOR TUNDE ВЕНЧУРС'], [tunde, 'OKAFOR,TUNDE,ВЕНЧУРС'], [tunde, 'ВЕНЧУРС OKAFOR TUNDE'], [tunde, 'TUNDE ADEWALE OKAFOR 有限公司'],
+      [tunde, 'OKAFOR TUNDE ADEWALE شركة'], [tunde, 'OKAFOR-TUNDE-Ω'], [vn('Tunde', 'Иван', 'Okafor'), 'OKAFOR TUNDE ИВАН']];
+    check('B26.3 F3: a bank name with a non-Latin word ("OKAFOR TUNDE ВЕНЧУРС", comma-joined, leading, CJK, Arabic, Greek, even one equal to a non-Latin KYC middle name) never matches; "OKAFOR - TUNDE , ADEWALE" and accented Latin still do',
+      unreadableWords.every(([v, c]) => v && nm(v, c) === false) && nm(tunde, 'OKAFOR - TUNDE , ADEWALE') === true && nm(tunde, 'Ọ̀KÀFỌ̀R, TÚNDÉ') === true,
+      unreadableWords.map(([v, c]) => [v?.full, c, nm(v, c)]));
     const refusals = [
       [tunde, 'OKAFOR CHUKWUMA'], [tunde, 'CHUKWUMA OKAFOR'], [tunde, 'OKAFOR CHUKWUMA TUNDE'], // the father's account
       [tunde, 'NGOZI ADEWALE OKAFOR'], [tunde, 'OKAFOR NGOZI ADEWALE'], [tunde, 'OKAFOR NGOZI'], // the sister's
@@ -5076,6 +5110,7 @@ async function main() {
     };
     const tLost = await lostSend(20); // 21 held
     const tLost2 = await lostSend(10); // 11 held
+    const evFail = notifyEvents.length;
     await reconciler.runOnce();
     const [tLostFailed, tLost2Failed] = await Promise.all([fresh(tLost), fresh(tLost2)]);
     check('B26.1 F1 setup: OpenXSwitch with no record of a day-old send, the reconciler fails the send and its sale (FAILED), releasing the hold',
@@ -5093,15 +5128,21 @@ async function main() {
       tReopened.cryptoTransaction.status === 'success' && (await held(fay)).equals(0) && (await assetOf(fay)).balance.equals(29)
       && !notifyEvents.slice(evLate).some((e) => e.cryptoTransactionId === tLost.cryptoTransactionId),
       { send: tReopened.cryptoTransaction.status, held: String(await held(fay)), balance: String((await assetOf(fay)).balance) });
-    // B26.2 N3: the customer was told the sale failed (crypto.sell.failed, when the reconciler failed it); the reopen tells
-    // them, once, that it is going ahead after all.
+    // B26.2 N3, reworded in B26.3 F2: the customer was told the sale failed (crypto.sell.failed, when the reconciler failed
+    // it); the reopen tells them, once, that it is not over: a holding message that claims only what OpenXSwitch verified.
     let resumedContent = null;
     try { resumedContent = dist('services/notification/notification-content').tradeNotificationContent('crypto.sell.resumed', tReopened); } catch (error) { resumedContent = { error: String(error) }; }
-    check('B26.2 N3: a reopened sale tells the customer once that it is going ahead (crypto.sell.resumed), not that it failed again; the message says the earlier failure no longer holds',
-      notified(evLate, 'crypto.sell.resumed', tLost) === 1 && notified(evLate, 'crypto.sell.failed', tLost) === 0
-      && resumedContent?.title === 'Crypto sale going ahead' && /going ahead/.test(resumedContent?.body) && /ignore our earlier message that it failed/i.test(resumedContent?.body)
-      && resumedContent.body.includes(`${tLost.cryptoAmount.toFixed()} USDT`) && resumedContent.metaData?.event === 'crypto.sell.resumed' && resumedContent.push?.title === 'Crypto sale going ahead',
-      { events: notifyEvents.slice(evLate).filter((e) => e.tradeId === tLost.id).map((e) => e.kind), resumedContent });
+    const kindsSince = (from, trade) => notifyEvents.slice(from).filter((e) => e.tradeId === trade.id).map((e) => e.kind);
+    const failedThenLate = kindsSince(evFail, tLost);
+    check('B26.3 F2 (N3): the customer hears "failed" exactly once when the reconciler fails the sale, then exactly one crypto.sell.resumed when the late verified send reopens it, and nothing else',
+      JSON.stringify(failedThenLate) === JSON.stringify(['crypto.sell.failed', 'crypto.sell.resumed']) && notified(evFail, 'crypto.sell.failed', tLost) === 1 && notified(evLate, 'crypto.sell.failed', tLost) === 0,
+      failedThenLate);
+    const resumedBody = resumedContent?.body ?? '';
+    check('B26.3 F2: the reopened-sale notice is a holding message: it says the earlier failure message is not the end, that the crypto was sent to our payout partner and that we are confirming the sale with them; it never says the crypto reached them, that the sale is going ahead, or that anything will be paid',
+      resumedContent?.title === 'Update on your crypto sale' && resumedContent.push?.title === 'Update on your crypto sale' && resumedContent.metaData?.event === 'crypto.sell.resumed'
+      && /told you earlier that your sale of .* failed/.test(resumedBody) && /was sent to our payout partner/.test(resumedBody) && /confirming the sale with them/.test(resumedBody) && /will update you/.test(resumedBody)
+      && resumedBody.includes(`${tLost.cryptoAmount.toFixed()} USDT`) && !/reach|going ahead|ignore|paid|pay |payment|good news/i.test(`${resumedContent.title} ${resumedBody}`),
+      resumedContent);
     const evLate2 = notifyEvents.length;
     await sendOutcome(tLost2Failed, 'success', '18');
     await sendOutcome(await fresh(tLost2), 'success', '18'); // the same verified answer delivered again
@@ -5122,6 +5163,35 @@ async function main() {
     check('B26.1 F1 requery: one Quidax has not finished keeps being looked at with backoff, never capped (attempts 12, next look later), and keeps its reason',
       tHeldF1.saleState === 'CRYPTO_SENT' && tHeldF1.reviewReason === 'sale-sent-after-failed' && tHeldF1.reconcileAttempts === 12 && tHeldF1.nextReconcileAt.getTime() > Date.now()
       && quidax.getCalls.slice(getsF1).some((c) => c.ref === tLost2.sequenceId), { state: tHeldF1.saleState, reason: tHeldF1.reviewReason, attempts: tHeldF1.reconcileAttempts });
+    // B26.3 F2: the reopened sale tLost2 (told "failed", then the holding message) is then ended by Quidax (account_expired).
+    // The customer must hear it, once, through its own kind: crypto.sell.failed is already used up for this trade.
+    sellOrder(await fresh(tLost2), 'account_expired');
+    const evAfterResume = notifyEvents.length;
+    const expiredHook = await quidaxWebhook(sellEvent(tLost2, 'sell_transaction.failed'));
+    const tExpired = await fresh(tLost2);
+    const afterResumeKey = `crypto.sell.failed_after_resume:${tLost2.id}`;
+    const afterResumeRow = await waitFor(() => prisma.notification.findUnique({ where: { dedupeKey: afterResumeKey } }));
+    check('B26.3 F2: a reopened sale that Quidax then ends (account_expired) moves to FAILED and the customer gets crypto.sell.failed_after_resume exactly once (in-app row written, "Crypto sale failed"); no second crypto.sell.failed',
+      expiredHook.status === 200 && tExpired.saleState === 'FAILED' && tExpired.providerFinalStatus === 'account_expired' && tExpired.saleReopenedAt !== null && tExpired.needsReview
+      && JSON.stringify(kindsSince(evAfterResume, tLost2)) === JSON.stringify(['crypto.sell.failed_after_resume'])
+      && afterResumeRow?.title === 'Crypto sale failed' && /could not complete your sale of 10 USDT/.test(afterResumeRow?.body ?? '') && /return the USDT to your wallet/.test(afterResumeRow?.body ?? ''),
+      { hook: expiredHook.status, state: tExpired.saleState, final: tExpired.providerFinalStatus, reopenedAt: tExpired.saleReopenedAt, kinds: kindsSince(evAfterResume, tLost2), row: afterResumeRow && { title: afterResumeRow.title, body: afterResumeRow.body } });
+    // The same answer again: the identical webhook (a replay), then the same order re-fetched under another event name and
+    // by the requery. Nothing more is sent.
+    const evAgain = notifyEvents.length;
+    await quidaxWebhook(sellEvent(tLost2, 'sell_transaction.failed'));
+    await quidaxWebhook(sellEvent(tLost2, 'sell_transaction.processing'));
+    await prisma.cryptoTradeTransaction.update({ where: { id: tLost2.id }, data: { nextReconcileAt: new Date(Date.now() - 60_000) } });
+    await reconciler.runOnce();
+    check('B26.3 F2: the same Quidax answer delivered again (replayed webhook, another event name, the requery) sends nothing more; one in-app row',
+      kindsSince(evAgain, tLost2).length === 0 && (await prisma.notification.count({ where: { dedupeKey: afterResumeKey } })) === 1 && (await fresh(tLost2)).saleState === 'FAILED',
+      kindsSince(evAgain, tLost2));
+    // A sale that was never reopened still gets the plain crypto.sell.failed when Quidax fails it (the kind depends on the
+    // reopen, not on the review flag).
+    check('B26.3 F2: the kind is chosen from the reopen alone: FAILED after a reopen is failed_after_resume, FAILED without one is crypto.sell.failed, other moves are unchanged',
+      sale.saleMoveNotificationKind?.('FAILED', new Date()) === 'crypto.sell.failed_after_resume' && sale.saleMoveNotificationKind?.('FAILED', null) === 'crypto.sell.failed'
+      && sale.saleMoveNotificationKind?.('PAID_OUT', new Date()) === 'crypto.sell.completed' && sale.saleMoveNotificationKind?.('REFUNDED', new Date()) === 'crypto.sell.refunded'
+      && sale.saleMoveNotificationKind?.('QUIDAX_RECEIVED', new Date()) === 'crypto.sell.processing' && sale.saleMoveNotificationKind?.('CRYPTO_SENT', new Date()) === undefined);
     // A FAILED that Quidax itself reported (cancelled) stands: the late send is flagged, not reopened.
     await resetLimits();
     const tCancel = await tradeOf(await sell(fay, { amount: 12 }));
@@ -5156,6 +5226,36 @@ async function main() {
     // Another event name, so it is not a replay (receipts are per event and order); the facts come from the re-fetched order.
     check('B26.2 N4: the first final status stands (write-once): a later, different final answer does not replace it',
       await (async () => { sellOrder(tEnded, 'failed'); await quidaxWebhook(sellEvent(tEnded, 'sell_transaction.successful')); const t = await fresh(tEnded); return t.providerFinalStatus === 'cancelled' && t.providerStatus === 'failed'; })());
+
+    // B26.3: providerFinalStatus is stored in the mapping's form (trimmed, lower case), whatever spelling reaches
+    // applyQuidaxSaleRecord; and (N4) a fetched record that is not this sale's (saleOrderMismatch) never sets it.
+    const saleDeps = { prisma, notifications: app.get(NotificationService), logger: new (require('@nestjs/common').Logger)('e2e-sale') };
+    await resetLimits();
+    const tSpelled = await tradeOf(await sell(nan, { amount: 11 }));
+    const spelledRecord = { publicId: tSpelled.transactionId, merchantReference: tSpelled.sequenceId, mode: 'sell', status: '  Cancelled ', fromCurrency: 'usdt', toCurrency: 'ngn', fromAmount: tSpelled.cryptoAmount.toFixed(), toAmount: tSpelled.fiatAmount.toFixed(), errorMessage: null, cryptoDeposit: null, fiatPayout: null };
+    let spelled = null;
+    try { await sale.applyQuidaxSaleRecord(saleDeps, tSpelled, spelledRecord); spelled = await fresh(tSpelled); } catch (error) { spelled = { error: String(error) }; }
+    check('B26.3: providerFinalStatus is stored trimmed and lower-cased, as mapQuidaxSellStatus reads it ("  Cancelled " -> "cancelled")',
+      spelled?.saleState === 'FAILED' && spelled.providerFinalStatus === 'cancelled', { state: spelled?.saleState, final: spelled?.providerFinalStatus, error: spelled?.error });
+    await resetLimits();
+    const tOther = await tradeOf(await sell(nan, { amount: 13 }));
+    const mismatches = [
+      ['reference', { merchantReference: 'tcx-sell-someone-else' }], ['public-id', { publicId: 'qdx-someone-else' }], ['mode', { mode: 'buy' }],
+      ['crypto-currency', { fromCurrency: 'btc' }], ['fiat-currency', { toCurrency: 'ghs' }], ['amount', { fromAmount: '13.5' }],
+    ];
+    const mismatchSeen = [];
+    for (const [why, change] of mismatches) {
+      for (const status of ['completed', 'failed', 'cancelled', 'refunded', 'account_expired']) {
+        const record = { publicId: tOther.transactionId, merchantReference: tOther.sequenceId, mode: 'sell', status, fromCurrency: 'usdt', toCurrency: 'ngn', fromAmount: tOther.cryptoAmount.toFixed(), toAmount: tOther.fiatAmount.toFixed(), errorMessage: null, cryptoDeposit: null, fiatPayout: null, ...change };
+        try { await sale.applyQuidaxSaleRecord(saleDeps, await fresh(tOther), record); } catch (error) { mismatchSeen.push({ why, status, error: String(error) }); }
+        const row = await fresh(tOther);
+        if (row.providerFinalStatus !== null || row.saleState !== 'SENDING') mismatchSeen.push({ why, status, final: row.providerFinalStatus, state: row.saleState });
+      }
+    }
+    const tOtherAfter = await fresh(tOther);
+    check('B26.3 N4: a fetched record that is not this sale\'s (each saleOrderMismatch reason, with every final status) never sets providerFinalStatus and never moves the sale; it is flagged provider-record-mismatch',
+      mismatchSeen.length === 0 && tOtherAfter.providerFinalStatus === null && tOtherAfter.saleState === 'SENDING' && tOtherAfter.needsReview && tOtherAfter.reviewReason === 'provider-record-mismatch',
+      { seen: mismatchSeen.slice(0, 5), final: tOtherAfter.providerFinalStatus, reason: tOtherAfter.reviewReason });
 
     // ---- F2 (with B114): a refusal after the Quidax order is placed never uses up the customer's key.
     let dupRefused = false;
@@ -5356,6 +5456,14 @@ async function main() {
       && [tunOtherMiddle, tunFather, tunSister].every((r) => r.status === 400 && /does not match your verified name/.test(r.body.message))
       && (await prisma.payoutAccount.count({ where: { userId: tun.userId } })) === 1,
       { kyc: tunKyc.status, name: tunProfile.identityVerifiedName, own: tunOwn.body, refused: [tunOtherMiddle, tunFather, tunSister].map((r) => r.status) });
+    // B26.3 F1 and F3 over HTTP: the father's surname-first account, and the own name plus a non-Latin word, are refused.
+    flw.accountNames.set('3100000025', 'OKAFOR ADEWALE TUNDE');
+    const tunFatherReversed = await addBank(tun, '3100000025', 'OKAFOR ADEWALE TUNDE');
+    flw.accountNames.set('3100000026', 'OKAFOR, TUNDE ADEWALE ВЕНЧУРС');
+    const tunNonLatin = await addBank(tun, '3100000026', 'Tunde Okafor');
+    check('B26.3 F1 + F3: adding the father\'s account "OKAFOR ADEWALE TUNDE" and the account "OKAFOR, TUNDE ADEWALE ВЕНЧУРС" is refused (400) for KYC TUNDE | ADEWALE | OKAFOR; nothing is stored',
+      [tunFatherReversed, tunNonLatin].every((r) => r.status === 400 && /does not match your verified name/.test(r.body.message)) && (await prisma.payoutAccount.count({ where: { userId: tun.userId } })) === 1,
+      [tunFatherReversed, tunNonLatin].map((r) => [r.status, r.body?.message]));
     await deposit(tun.email, 5000);
     flw.payoutMode = 'accept';
     await resetLimits();
@@ -5378,7 +5486,15 @@ async function main() {
 
     // ---- B26.2 N1 (c): a display name without parts cannot be stored, and if one were read it fails closed.
     const nameUtil = dist('utils/name-match.util');
-    const dbRefuses = async (data) => { try { await prisma.userProfile.update({ where: { userId: tun.userId }, data }); return false; } catch { return true; } };
+    // Refused BY THE CHECK: SQLSTATE 23514 naming user_profiles_verified_name_parts_check (the pg adapter's error cause).
+    // Any other error (a bad column, a type error) or no error at all is not a refusal by the constraint.
+    const dbWrite = async (data) => {
+      try { await prisma.userProfile.update({ where: { userId: tun.userId }, data }); return 'ok'; } catch (error) {
+        const cause = error?.cause;
+        return cause?.code === '23514' && String(cause?.message ?? '').includes('"user_profiles_verified_name_parts_check"') ? 'check' : 'other';
+      }
+    };
+    const dbRefuses = async (data) => (await dbWrite(data)) === 'check';
     const refusedNoParts = await dbRefuses({ ...NO_KYC_NAME, identityVerifiedName: 'Tunde Okafor' });
     const refusedDrift = await dbRefuses({ ...kycNameCols('TUNDE', 'ADEWALE', 'OKAFOR'), identityVerifiedName: 'TUNDE OKAFOR' });
     const refusedNoLast = await dbRefuses({ ...kycNameCols('TUNDE', null, 'OKAFOR'), identityVerifiedLastName: null });
@@ -5386,6 +5502,10 @@ async function main() {
     const readNoParts = nameUtil.readStoredVerifiedName?.({ ...NO_KYC_NAME, identityVerifiedName: 'Tunde Okafor' });
     const readDrift = nameUtil.readStoredVerifiedName?.({ ...kycNameCols('TUNDE', 'ADEWALE', 'OKAFOR'), identityVerifiedName: 'TUNDE OKAFOR' });
     const readNone = nameUtil.readStoredVerifiedName?.(NO_KYC_NAME);
+    const allowsValid = [await dbWrite(kycNameCols('TUNDE', 'ADEWALE', 'OKAFOR')), await dbWrite(NO_KYC_NAME), await dbWrite(kycNameCols('TUNDE', 'ADEWALE', 'OKAFOR'))].every((r) => r === 'ok');
+    const otherErrorIsNotARefusal = (await dbWrite({ identityVerifiedName: 12 })) === 'other';
+    check('B26.3 F4: the refusal checks count only the CHECK itself (SQLSTATE 23514 naming user_profiles_verified_name_parts_check): valid writes pass, and another kind of error is not counted as a refusal',
+      allowsValid && otherErrorIsNotARefusal, { allowsValid, otherErrorIsNotARefusal });
     check('B26.2 N1: the database refuses a verified name without its parts, one that differs from its parts, a missing last name and a blank middle name (user_profiles_verified_name_parts_check); the reader fails closed on both shapes (unreadable, never split)',
       refusedNoParts && refusedDrift && refusedNoLast && refusedBlankMiddle && readNoParts?.kind === 'unreadable' && readDrift?.kind === 'unreadable' && readNone?.kind === 'none',
       { refusedNoParts, refusedDrift, refusedNoLast, refusedBlankMiddle, readNoParts, readDrift, readNone });

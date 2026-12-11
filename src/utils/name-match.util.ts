@@ -119,7 +119,8 @@ export function verifiedNameColumns(
 /**
  * A name as comparable tokens: Unicode NFKD with the combining marks removed ("Adébáyọ̀" -> "adebayo"), lower case, every
  * run of non-alphanumerics a separator ("O'Neil-Ade" -> "o", "neil", "ade"; "OKAFOR, TUNDE" -> "okafor", "tunde").
- * Non-Latin scripts produce no tokens, so such a name never matches anything (fail closed). Pure, O(length).
+ * Non-Latin scripts produce no tokens: a verified name without Latin first and last names never matches, and a candidate
+ * with a non-Latin word is refused outright (hasWordWithoutLatinToken). Pure, O(length).
  */
 export function nameTokens(name: string | null | undefined): string[] {
   return (name ?? '')
@@ -128,6 +129,22 @@ export function nameTokens(name: string | null | undefined): string[] {
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .filter(Boolean);
+}
+
+/**
+ * B26.3 F3: whether `name` has a word that contains letters but yields no Latin token ("OKAFOR TUNDE ВЕНЧУРС",
+ * "OKAFOR,TUNDE,ВЕНЧУРС"). nameTokens drops such a word silently, so a candidate carrying it could otherwise match on
+ * its Latin words alone; it is a word the rule cannot read, so the match is refused (fail closed). A word is a run of
+ * letters, marks and digits: spaces, commas, hyphens and any other separator split words, as in nameTokens.
+ *
+ * Not covered, by design of the token rule: one word mixing scripts ("TUNDEВЕНЧУРС") still yields its Latin part.
+ * Pure, O(length).
+ */
+function hasWordWithoutLatinToken(name: string): boolean {
+  for (const word of name.split(/[^\p{L}\p{M}\p{N}]+/u)) {
+    if (/\p{L}/u.test(word) && nameTokens(word).length === 0) return true;
+  }
+  return false;
 }
 
 /** Whether `tokens` starts at `offset` with exactly `run`. O(run). */
@@ -160,24 +177,33 @@ function isSubMultiset(
  * Let F, M and L be the tokens of the verified first, middle and last names (M a multiset, possibly empty). The candidate
  * matches when it is laid out as one of
  *   A. F ... L   (given name first)
- *   B. L ... F   (surname first, reversed)
  *   C. L F ...   (surname, given name, then the rest; the common Nigerian bank layout, "OKAFOR TUNDE ADEWALE")
  * with F and L each a contiguous run at its fixed place, and every other token ("...") one of the KYC middle names: a
  * sub-multiset of M. So middle names may be missing or reordered, but never added. A word that is not a KYC middle name
  * (a relative's name, a business word: "DOE JOHN VENTURES", "John Doe Ventures", a different middle name) is refused,
  * and so is a dropped first or last name. Case, accents, commas and other punctuation never matter (nameTokens). A
- * verified name whose first or last name has no Latin letters or digits, and an empty candidate, never match.
+ * verified name whose first or last name has no Latin letters or digits, an empty candidate, and a candidate with a word
+ * that has letters but no Latin token (B26.3 F3) never match.
+ *
+ * Why there is no "L ... F" layout (B26.3 F1): with middle names between the surname and the given name it reads a
+ * parent's account as the child's. KYC Tunde | Adewale | Okafor and the father's bank name "OKAFOR ADEWALE TUNDE"
+ * (Adewale | Tunde | Okafor, printed L F M) would match as L M F, and the reverse holds for the father. "L F" with nothing
+ * between is layout C. A bank that prints SURNAME MIDDLE FIRST is therefore refused: fail closed by choice (B128).
  *
  * Why the old "one middle token more or less" allowance is gone (B26.1 -> B26.2): it existed only because the stored KYC
  * name had lost its middle names, so the bank's middle name could not be checked. With the middle names stored, an
  * extra word is a different name, and "missing" is already covered by the sub-multiset rule.
  *
- * Pure. O(c + f + m + l) for c candidate tokens: three layouts, each a prefix/suffix comparison and one counting pass.
+ * What no rule can catch (FINDINGS B133): a stranger with the same first and last name whose bank omits the middle name.
+ *
+ * Pure. O(c + f + m + l) for c candidate tokens: two layouts, each a prefix/suffix comparison and one counting pass, and
+ * one scan of the candidate for unreadable words.
  */
 export function namesMatch(verified: VerifiedName, candidate: string): boolean {
   const f = nameTokens(verified.first);
   const l = nameTokens(verified.last);
   if (f.length === 0 || l.length === 0) return false;
+  if (hasWordWithoutLatinToken(candidate)) return false;
   const c = nameTokens(candidate);
   const n = c.length;
   if (n < f.length + l.length) return false;
@@ -190,7 +216,6 @@ export function namesMatch(verified: VerifiedName, candidate: string): boolean {
   // [the run at the start, the run at the end or null, the tokens left over]
   const layouts: readonly [readonly string[], readonly string[] | null][] = [
     [f, l], // A
-    [l, f], // B
     [[...l, ...f], null], // C
   ];
   return layouts.some(([head, tail]) => {
