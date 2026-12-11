@@ -23,6 +23,10 @@ import { FlutterWaveService } from '../../services/flutterwave/flutterwave.servi
 import { PayoutAccountRecord } from '../../common/types/payout-account-delegate.types';
 import { generateReference, maskAccountNumber } from '../../utils/money.util';
 import {
+  BANK_ACCOUNT_NAME_MISMATCH,
+  namesMatch,
+} from '../../utils/name-match.util';
+import {
   DepositMethodKey,
   RecipientSearchKey,
   SEND_PLATFORM_FEE_PERCENT,
@@ -304,6 +308,9 @@ export class PayService {
       payoutAccount.methodType,
     );
     this.assertWithdrawMethodSupported(ctx.countryCode, withdrawMethod);
+    if (withdrawMethod === 'bank_transfer') {
+      await this.assertBankAccountInVerifiedName(userId, payoutAccount);
+    }
 
     const amount = parsePayAmount(dto.amount);
     if (
@@ -1174,6 +1181,37 @@ export class PayService {
         return PayTxMethod.MOBILE_MONEY;
       default:
         return PayTxMethod.BANK_TRANSFER;
+    }
+  }
+
+  /**
+   * B110: a bank withdrawal pays only an account in the customer's verified (KYC) name, by the one shared rule
+   * (namesMatch). Checked at withdrawal time, not only when the account was added, so an account added before the rule
+   * (or under an older, looser one) cannot be paid until it passes; the stored name is the one the bank resolved when
+   * the account was added. Refused before anything is debited. O(1): one profile read.
+   *
+   * It needs the verified name, not a current "verified" flag: the name is written only by an approved verification,
+   * and it is the reference for whose account this is. Whether a customer may withdraw at all is the KYC tier rule
+   * (B38), not this one.
+   */
+  private async assertBankAccountInVerifiedName(
+    userId: string,
+    payoutAccount: PayoutAccountRecord,
+  ): Promise<void> {
+    const kyc = await this.prisma.userProfile.findUnique({
+      where: { userId },
+      select: { identityVerifiedName: true },
+    });
+    if (!kyc?.identityVerifiedName?.trim()) {
+      throw new BadRequestException(
+        'Verify your identity before withdrawing to a bank account',
+      );
+    }
+    if (!namesMatch(kyc.identityVerifiedName, payoutAccount.accountName)) {
+      this.logger.warn(
+        `Withdrawal refused for user ${userId}: payout account ${payoutAccount.id} is not in the verified name`,
+      );
+      throw new BadRequestException(BANK_ACCOUNT_NAME_MISMATCH);
     }
   }
 

@@ -1213,7 +1213,8 @@ model TradeableAsset {
   decimals    Int     @default(6)
   logoUrl     String? @map("logo_url")
   buyEnabled  Boolean @default(true) @map("buy_enabled")
-  sellEnabled Boolean @default(true) @map("sell_enabled")
+  /// B108: off until an admin turns it on for a sandbox-tested asset (D-011). Never on by default.
+  sellEnabled Boolean @default(false) @map("sell_enabled")
   sortOrder   Int     @default(0) @map("sort_order")
 
   blockchains TradeableAssetBlockchain[]

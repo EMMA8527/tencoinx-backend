@@ -157,3 +157,12 @@ export type QuidaxOffRampLookup =
   | { kind: 'found'; record: QuidaxOffRampRecord }
   | { kind: 'not-found' }
   | { kind: 'unclear'; reason: string };
+
+/**
+ * B26.1 / B109: Quidax's non-binding sell price (GET purchase_quotes/sell). Plain decimal strings, checked: `fiatAmount`
+ * is positive; `fee` (Quidax's blockchain processing fee estimate) is null when absent or unreadable.
+ */
+export interface QuidaxSellQuote {
+  fiatAmount: string;
+  fee: string | null;
+}

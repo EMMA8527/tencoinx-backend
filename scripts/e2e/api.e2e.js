@@ -150,6 +150,8 @@ const flw = {
   listMode: 'normal', // normal | error | ignore-filter
   onReject: null, // runs before a refusal is answered
   verifyDown: false, // verify answers 503 (B78)
+  accountNames: new Map(), // B110: account number -> the name POST /accounts/resolve answers
+  resolveCalls: [],
 };
 
 function jsonResponse(status, body) {
@@ -200,6 +202,12 @@ async function flutterwaveFetch(url, init) {
     const transfer = { id, reference: body.reference, amount: body.amount, currency: body.currency, status: 'NEW', complete_message: '', narration: body.narration, requires_approval: 0, is_approved: 1 };
     flw.transfers.set(String(id), transfer);
     return jsonResponse(200, { status: 'success', message: 'Transfer Queued Successfully', data: { ...transfer, fee: 10.75 } });
+  }
+  if (route === '/accounts/resolve' && init?.method === 'POST') {
+    // B26.1 B110: the name the bank holds for an account (flw.accountNames: number -> name; default 'E2E Tester').
+    const body = JSON.parse(init.body);
+    flw.resolveCalls.push(body);
+    return jsonResponse(200, { status: 'success', message: 'Account details fetched', data: { account_number: body.account_number, account_name: flw.accountNames.get(body.account_number) ?? 'E2E Tester' } });
   }
   if (route === '/direct-transfers' && init?.method === 'POST') {
     const body = JSON.parse(init.body);
@@ -273,7 +281,7 @@ const { PrismaService } = dist('prisma/prisma.service');
 const { MailService } = dist('services/mail/mail.service');
 const { TermiiService } = dist('services/termii/termii.service');
 const { DojahService } = dist('services/dojah/dojah.service');
-const { QuidaxService } = dist('services/quidax/quidax.service');
+const { QuidaxService, QuidaxRequestError } = dist('services/quidax/quidax.service');
 const { OpenXSwitchService } = dist('services/openxswitch/openxswitch.service');
 const { OpenXSwitchChains } = dist('services/openxswitch/openxswitch-chains');
 const { FlutterWaveService } = dist('services/flutterwave/flutterwave.service');
@@ -298,7 +306,10 @@ const oxs = { withdrawCalls: [], withdrawMode: 'accept', withdrawDelayMs: 0, led
 const quidax = { initiateCalls: 0, confirmedRefs: [], buyCurrencies: [], buyCurrencyOverride: null, orders: new Map(), getCalls: [], getFails: null,
   // B26 sales: every initiateSell input, every bank-account attach, the name Quidax resolves per account number (default
   // 'E2E Tester'), the deposit address answer, and Quidax's sell orders (merchant reference -> GET off_ramp_transaction).
-  sellInits: [], bankAttaches: [], accountNames: new Map(), sellConfirm: null, sellOrders: new Map() };
+  sellInits: [], bankAttaches: [], accountNames: new Map(), sellConfirm: null, sellOrders: new Map(),
+  // B26.1: every merchant reference an off-ramp order was initiated with (a reused one is refused, as a real provider
+  // would: F2), every GET purchase_quotes/sell query (B109), and an override for its answer.
+  sellRefs: new Set(), sellQuoteCalls: [], sellQuoteAnswer: null };
 const notifyEvents = []; // every NotificationService.notify event, in order
 const fcm = { sent: [], deadTokens: new Set(), failAll: false }; // the FCM stub (PushService.messaging)
 let dojahEntity = null;
@@ -513,12 +524,28 @@ async function boot() {
     blockchain_fee: '0.000000000000000001',
   });
   qdx.initiateBuy = async (input) => { quidax.initiateCalls++; quidax.buyCurrencies.push(input.currency); return { status: 'ok', message: 'ok', data: rampTransaction(input, 'buy') }; };
-  qdx.initiateSell = async (input) => { quidax.initiateCalls++; quidax.sellInits.push(input); return { status: 'ok', message: 'ok', data: rampTransaction(input, 'sell') }; };
+  qdx.initiateSell = async (input) => {
+    quidax.initiateCalls++;
+    quidax.sellInits.push(input);
+    // B26.1 F2: stricter than the docs promise. Quidax says a merchant_reference must never be reused; this fake refuses it.
+    if (quidax.sellRefs.has(input.merchantReference)) throw new QuidaxRequestError('Merchant reference has already been used', 400);
+    quidax.sellRefs.add(input.merchantReference);
+    return { status: 'ok', message: 'ok', data: rampTransaction(input, 'sell') };
+  };
   qdx.confirmBuy = async (ref) => (quidax.confirmedRefs.push(ref), { status: 'ok', message: 'ok', data: { public_id: ref, account_name: 'Quidax Collections', account_number: '9900112233', bank_name: 'Test Bank', reference: `PAY-${ref.slice(-8)}`, amount: '16000', amount_expected: '16050', processor_fee: '50' } });
   qdx.resolveBankCode = async () => '058';
   // B70 requery: GET /api/v1/merchants/on_ramp_transaction/{merchant_reference}, at the HTTP client, so the app's parsing
   // and checks run. quidax.orders: merchant reference -> Quidax's record; quidax.getFails: the error to throw instead.
   qdx.client.get = async (urlPath, config) => {
+    // B26.1 B109: GET /api/v1/merchants/purchase_quotes/sell?token&currency&token_amount&token_network, the documented
+    // non-binding price: the order's own price (amount x 1550) less Quidax's 50 fee, unless overridden.
+    if (urlPath.startsWith('/api/v1/merchants/purchase_quotes/sell?')) {
+      const query = new URL(urlPath, 'https://ramp-be.quidax.io').searchParams;
+      quidax.sellQuoteCalls.push({ ...Object.fromEntries(query), privateKey: config?.headers?.['x-private-key'] });
+      if (quidax.sellQuoteAnswer) return quidax.sellQuoteAnswer;
+      const toAmount = new Prisma.Decimal(query.get('token_amount')).times(1550).minus(50);
+      return { status: 'ok', message: 'Fiat currency amount retrieved', data: { fee: '50.0', to_amount: toAmount.toFixed(2) } };
+    }
     // B26: GET /api/v1/merchants/off_ramp_transaction/{merchant_reference} answers from quidax.sellOrders.
     const match = /^\/api\/v1\/merchants\/(on|off)_ramp_transaction\/(.+)$/.exec(urlPath);
     if (!match) throw { status: 404, message: { status: 'not_found', message: 'Not found', data: null } };
@@ -634,8 +661,9 @@ async function seed() {
   });
   await prisma.paymentMethod.create({ data: { methodType: 'BANK_TRANSFER', displayName: 'Bank transfer' } });
   await prisma.exchangeRate.create({ data: { currency: 'NGN', buy: '1600.5', sell: '1580.25', source: 'YELLOWCARD' } });
+  // B108: selling is off by default (the schema default is false); the e2e turns it on explicitly for USDT.
   await prisma.tradeableAsset.create({
-    data: { symbol: 'USDT', name: 'Tether', decimals: 6, blockchains: { create: [{ blockchain: 'tron', displayName: 'Tron (TRC20)' }] } },
+    data: { symbol: 'USDT', name: 'Tether', decimals: 6, sellEnabled: true, blockchains: { create: [{ blockchain: 'tron', displayName: 'Tron (TRC20)' }] } },
   });
 }
 
@@ -731,6 +759,10 @@ async function signIn(email, userAgent = USER_AGENT) {
 
 async function addPayoutAccount(userId, currency = 'NGN') {
   const method = await prisma.paymentMethod.findFirstOrThrow();
+  // B110: a bank withdrawal pays only an account in the customer's verified (KYC) name. A fixture account is
+  // 'E2E Tester', so a customer with no verified name gets that one (the name only: the verified flag is left to the
+  // KYC checks); one who has a verified name keeps it.
+  await prisma.userProfile.updateMany({ where: { userId, identityVerifiedName: null }, data: { identityVerifiedName: 'E2E Tester' } });
   return prisma.payoutAccount.create({
     data: { userId, paymentMethodId: method.id, accountName: 'E2E Tester', accountNumber: '0123456789', bankName: 'Test Bank', bankCode: '058', currencyCode: currency, countryCode: 'NG', isVerified: true, isDefault: true },
   });
@@ -4578,7 +4610,7 @@ async function main() {
       const decimals = int(19);
       const amount = decimalOf(int(decimals + 1));
       const fee = int(10) === 0 ? D(0) : decimalOf(int(decimals + 1));
-      const g = sale.grossUpForNetworkFee({ amount, fee: fee.toFixed(), feeToken: int(2) ? 'usdt' : null, token: 'USDT', decimals });
+      const g = sale.grossUpForNetworkFee({ amount, fee: fee.toFixed(), feeToken: int(2) ? 'usdt' : ' USDT ', token: 'USDT', decimals });
       const exactSum = new X(amount.toFixed()).plus(fee.toFixed());
       if (g.kind !== 'ok' || g.send.toFixed() !== exactSum.toFixed() || new X(g.send.toFixed()).minus(g.fee.toFixed()).toFixed() !== amount.toFixed() || g.send.decimalPlaces() > decimals || g.send.lessThan(amount) || !g.fee.equals(fee)) grossBad.push({ amount: amount.toFixed(), fee: fee.toFixed(), decimals, g });
       // Refusals: a fee finer than the token, in another token, unreadable, or an amount finer than the token.
@@ -4591,30 +4623,46 @@ async function main() {
     check('B26 property (4000 cases): gross-up sends exactly amount + fee at token precision; send - fee = amount; the fee is the quoted fee', grossBad.length === 0, grossBad.slice(0, 3));
     check('B26 property (4000 cases): gross-up refuses a fee finer than the token, a fee in another token, an unreadable fee, an amount finer than the token', refusedBad.length === 0, refusedBad.slice(0, 3));
 
-    const WORDS = ['ada', 'obi', 'chukwuemeka', 'ngozi', 'oluwaseun', 'adebayo', 'fatima', 'bello', 'john', 'doe', 'ifeoma', 'okafor'];
+    // B26.1 F4: the name rule is positional. With the verified name F M.. L: F..L, L..F and L F M.. (dropping, never
+    // adding, a middle name) match; the middle may differ by one name; F and L are always required at a fixed end.
+    const WORDS = ['ada', 'obi', 'chukwuemeka', 'ngozi', 'oluwaseun', 'adebayo', 'fatima', 'bello', 'john', 'doe', 'ifeoma', 'okafor', 'tunde', 'adewale'];
     const shuffle = (xs) => { const a = [...xs]; for (let i = a.length - 1; i > 0; i--) { const j = int(i + 1); [a[i], a[j]] = [a[j], a[i]]; } return a; };
-    const styled = (tokens) => shuffle(tokens).map((t) => (int(2) ? t.toUpperCase() : t[0].toUpperCase() + t.slice(1))).join(int(2) ? ' ' : ',  ');
+    const styled = (tokens) => tokens.map((t) => (int(2) ? t.toUpperCase() : t[0].toUpperCase() + t.slice(1))).join(int(2) ? ' ' : ',  ');
+    const BUSINESS = ['ventures', 'enterprises', 'global', 'stores', 'limited'];
     let nameBad = [];
     for (let i = 0; i < 3000; i++) {
-      const base = shuffle(WORDS).slice(0, 2 + int(2));
-      const extra = WORDS.filter((w) => !base.includes(w));
-      const one = [...base, extra[0]];
-      const two = [...base, extra[0], extra[1]];
-      const disjoint = extra.slice(2, 2 + base.length);
+      const picked = shuffle(WORDS);
+      const kyc = picked.slice(0, 2 + int(3)); // F, 0-2 middle names, L
+      const [F, L, M] = [kyc[0], kyc[kyc.length - 1], kyc.slice(1, -1)];
+      const spare = picked.slice(kyc.length);
+      const suffix = BUSINESS[int(BUSINESS.length)];
       const cases = [
-        [styled(base), styled(base), true], // reorder, case, separators
-        [styled(base), styled(one), true], // one middle name more
-        [styled(one), styled(base), true], // symmetric
-        [styled(base), styled(two), false], // two names more: a business name around it
-        [styled(base), styled(disjoint), false],
-        [styled(base), styled([base[0]]), false], // a lone first name
-        [styled(base), '', false],
-        ['', '', false],
+        [styled(kyc), styled([F, ...shuffle(M), L]), true], // given name first; middle order, case, separators free
+        [styled(kyc), styled([L, ...shuffle(M), F]), true], // surname first, reversed
+        [styled(kyc), styled([L, F, ...shuffle(M)]), true], // surname, given name, middle names
+        [styled(kyc), styled([F, ...M, spare[0], L]), true], // one middle name more
+        [styled(kyc), styled([F, ...M, spare[0], spare[1], L]), false], // two more
+        [styled(kyc), styled([F, ...M, L, suffix]), false], // a business suffix
+        [styled(kyc), styled([suffix, F, ...M, L]), false], // a business prefix
+        [styled(kyc), styled([L, F, ...M, suffix]), false], // surname first with a trailing extra word
+        [styled(kyc), styled([...M, L]), false], // the first name dropped
+        [styled(kyc), styled([F, ...M]), false], // the last name dropped
+        [styled(kyc), styled(spare.slice(0, kyc.length)), false],
+        [styled(kyc), styled([F]), false], // a lone first name
+        [styled(kyc), '', false],
+        ['', styled(kyc), false],
       ];
+      if (M.length) cases.push([styled(kyc), styled([F, ...M.slice(1), L]), true]); // one middle name fewer
+      if (M.length >= 2) cases.push([styled(kyc), styled([F, L]), false]); // two middle names fewer
       for (const [a, b, want] of cases) if (sale.namesMatch(a, b) !== want) nameBad.push({ a, b, want });
     }
-    check('B26 property (3000 cases): the name rule ignores order, case and punctuation, allows one middle name, refuses two extra names, a lone first name, disjoint and empty names', nameBad.length === 0, nameBad.slice(0, 5));
-    check('B26: the name rule folds accents (Adébáyọ̀ Ọ̀kàfọ̀ = ADEBAYO OKAFO) and treats one-word names as exact only', sale.namesMatch('Adébáyọ̀ Ọ̀kàfọ̀', 'OKAFO ADEBAYO') && sale.namesMatch('Madonna', 'MADONNA') && !sale.namesMatch('Madonna', 'Madonna Ciccone'));
+    check('B26.1 F4 property (3000 KYC names): the name rule accepts F..L, L..F and L F.. with one middle name more or fewer; refuses two more, a business prefix or suffix, a dropped first or last name, disjoint, lone and empty names', nameBad.length === 0, nameBad.slice(0, 5));
+    check('B26.1 F4: "Tunde Adewale Okafor" does not match "Adewale Okafor" (first name dropped); "John Doe" does not match "John Doe Ventures" or "DOE JOHN VENTURES"; "Okafor Tunde Adewale" and "OKAFOR TUNDE" do match',
+      !sale.namesMatch('Tunde Adewale Okafor', 'Adewale Okafor') && !sale.namesMatch('John Doe', 'John Doe Ventures') && !sale.namesMatch('John Doe', 'DOE JOHN VENTURES')
+      && sale.namesMatch('Tunde Adewale Okafor', 'Okafor Tunde Adewale') && sale.namesMatch('Tunde Adewale Okafor', 'OKAFOR TUNDE'),
+      ['Adewale Okafor', 'John Doe Ventures', 'DOE JOHN VENTURES', 'Okafor Tunde Adewale', 'OKAFOR TUNDE'].map((c) => sale.namesMatch(c.includes('Doe') || c.includes('DOE') ? 'John Doe' : 'Tunde Adewale Okafor', c)));
+    check('B26: the name rule folds accents (Adébáyọ̀ Ọ̀kàfọ̀ = OKAFO ADEBAYO); one-word and non-Latin names never match (fail closed)',
+      sale.namesMatch('Adébáyọ̀ Ọ̀kàfọ̀', 'OKAFO ADEBAYO') && !sale.namesMatch('Madonna', 'MADONNA') && !sale.namesMatch('Madonna', 'Madonna Ciccone') && !sale.namesMatch('张伟 李娜', '张伟 李娜'));
 
     const STATES = ['SENDING', 'CRYPTO_SENT', 'QUIDAX_RECEIVED', 'NEEDS_ATTENTION', 'PAID_OUT', 'FAILED', 'REFUNDED'];
     let machineBad = [];
@@ -4672,7 +4720,8 @@ async function main() {
     /** OpenXSwitch's own record of a sale's send, and its signed webhook naming it. */
     const sendOutcome = async (trade, status, balance) => {
       const row = trade.cryptoTransaction;
-      const id = row.providerTransactionId;
+      // A send whose answer never came back (no provider id stored) is found by our row id, its idempotencyKey (F1).
+      const id = row.providerTransactionId ?? `oxs-tx-late-${row.id}`;
       const at = oxs.ledger.findIndex((t) => t.id === id); if (at >= 0) oxs.ledger.splice(at, 1);
       oxs.ledger.push({ id, refId: row.reference, idempotencyKey: row.id, walletId: (await prisma.cryptoWallet.findUnique({ where: { id: row.cryptoWalletId } })).walletId, txType: 'outgoing', status,
         tokenSymbol: 'USDT', tokenName: 'Tether', isNative: false, decimals: 6, blockchain: 'tron', amount: { formatted: row.amount.toFixed(), raw: '1' }, totalAmount: null,
@@ -4949,6 +4998,255 @@ async function main() {
       await prisma.cryptoTradeTransaction.update({ where: { id: t1.id }, data: { cryptoSendAmount: '14' } });
     } catch { shapeRefused = true; }
     check('B26: the database refuses a sale that would send less than Quidax must receive', shapeRefused);
+
+    // =================================================================================================================
+    // B26.1: the B26 review (F1-F7) and the Lead's calls (B108, B109, B110)
+    // =================================================================================================================
+    const D2 = (v) => new Prisma.Decimal(v);
+    const parkOpen = async () => {
+      await prisma.cryptoTransaction.updateMany({ where: { type: 'WITHDRAW', status: 'pending', needsReview: false }, data: { needsReview: true, reviewReason: 'e2e-parked' } });
+      await prisma.cryptoTradeTransaction.updateMany({ where: { status: { in: ['PENDING', 'PROCESSING'] }, needsReview: false }, data: { needsReview: true, reviewReason: 'e2e-parked' } });
+    };
+    const assetOf = (who) => prisma.cryptoWalletAsset.findFirstOrThrow({ where: { cryptoWalletId: who.wallet.id } });
+
+    // ---- F1: the reviewer's sequence. The send's answer is lost; a day later OpenXSwitch has no record, so the
+    // reconciler fails the send and the sale; then OpenXSwitch's verified answer says it was sent after all.
+    await parkOpen();
+    const fay = await seller('b261_fay', { balance: '50' });
+    const lostSend = async (amount) => {
+      await resetLimits();
+      oxs.withdrawMode = 'timeout';
+      const response = await sell(fay, { amount });
+      oxs.withdrawMode = 'accept';
+      const trade = await tradeOf(response);
+      await prisma.cryptoTransaction.update({ where: { id: trade.cryptoTransactionId }, data: { createdAt: new Date(Date.now() - 25 * 60 * 60_000), nextReconcileAt: new Date(Date.now() - 60_000) } });
+      return trade;
+    };
+    const tLost = await lostSend(20); // 21 held
+    const tLost2 = await lostSend(10); // 11 held
+    await reconciler.runOnce();
+    const [tLostFailed, tLost2Failed] = await Promise.all([fresh(tLost), fresh(tLost2)]);
+    check('B26.1 F1 setup: OpenXSwitch with no record of a day-old send, the reconciler fails the send and its sale (FAILED), releasing the hold',
+      tLostFailed.saleState === 'FAILED' && tLostFailed.cryptoTransaction.status === 'failed' && tLost2Failed.saleState === 'FAILED' && (await held(fay)).equals(0),
+      { states: [tLostFailed.saleState, tLost2Failed.saleState], sends: [tLostFailed.cryptoTransaction.status, tLost2Failed.cryptoTransaction.status] });
+    const evLate = notifyEvents.length;
+    const logsLate = capturedLogs.length;
+    const late1 = await sendOutcome(tLostFailed, 'success', '29');
+    const tReopened = await fresh(tLost);
+    check('B26.1 F1: the send verified as sent after the sale failed reopens the sale (CRYPTO_SENT, status PENDING) and flags it sale-sent-after-failed; logged at error, never silent',
+      late1.status === 200 && tReopened.saleState === 'CRYPTO_SENT' && tReopened.status === 'PENDING' && tReopened.needsReview && tReopened.reviewReason === 'sale-sent-after-failed'
+      && capturedLogs.slice(logsLate).some((l) => l.startsWith('ERROR') && l.includes(`sale ${tLost.reference}`) && l.includes('sale-sent-after-failed')),
+      { late1: late1.status, state: tReopened.saleState, reason: tReopened.reviewReason });
+    check('B26.1 F1: the holds stay consistent: the send is settled (success, no hold), the balance is OpenXSwitch\'s verified one (29), and the customer gets no withdrawal notification for it',
+      tReopened.cryptoTransaction.status === 'success' && (await held(fay)).equals(0) && (await assetOf(fay)).balance.equals(29)
+      && !notifyEvents.slice(evLate).some((e) => e.cryptoTransactionId === tLost.cryptoTransactionId),
+      { send: tReopened.cryptoTransaction.status, held: String(await held(fay)), balance: String((await assetOf(fay)).balance) });
+    await sendOutcome(tLost2Failed, 'success', '18');
+    // The requery: the flagged sale is still looked at. One Quidax has paid; one Quidax still holds past the attempt cap.
+    sellOrder(tReopened, 'completed', { fiat_payout: { public_id: 'fp-f1', amount: tLost.fiatAmount.toFixed(), status: 'completed', currency: 'ngn', processor_fee: '50' } });
+    sellOrder(await fresh(tLost2), 'pending');
+    await prisma.cryptoTradeTransaction.update({ where: { id: tLost.id }, data: { createdAt: new Date(Date.now() - 20 * 60_000) } });
+    await prisma.cryptoTradeTransaction.update({ where: { id: tLost2.id }, data: { createdAt: new Date(Date.now() - 2 * 60 * 60_000), reconcileAttempts: 11 } });
+    const evF1Req = notifyEvents.length;
+    const getsF1 = quidax.getCalls.length;
+    const runF1 = await reconciler.runOnce();
+    const [tPaidF1, tHeldF1] = await Promise.all([fresh(tLost), fresh(tLost2)]);
+    check('B26.1 F1 requery: the reopened, flagged sale is re-fetched from Quidax and settled (PAID_OUT, notified once); the flag stays for the person',
+      runF1.ran && tPaidF1.saleState === 'PAID_OUT' && tPaidF1.needsReview && tPaidF1.reviewReason === 'sale-sent-after-failed' && quidax.getCalls.slice(getsF1).some((c) => c.ref === tLost.sequenceId)
+      && notified(evF1Req, 'crypto.sell.completed', tLost) === 1, { state: tPaidF1.saleState, reason: tPaidF1.reviewReason, run: runF1.sale });
+    check('B26.1 F1 requery: one Quidax has not finished keeps being looked at with backoff, never capped (attempts 12, next look later), and keeps its reason',
+      tHeldF1.saleState === 'CRYPTO_SENT' && tHeldF1.reviewReason === 'sale-sent-after-failed' && tHeldF1.reconcileAttempts === 12 && tHeldF1.nextReconcileAt.getTime() > Date.now()
+      && quidax.getCalls.slice(getsF1).some((c) => c.ref === tLost2.sequenceId), { state: tHeldF1.saleState, reason: tHeldF1.reviewReason, attempts: tHeldF1.reconcileAttempts });
+    // A FAILED that Quidax itself reported (cancelled) stands: the late send is flagged, not reopened.
+    await resetLimits();
+    const tCancel = await tradeOf(await sell(fay, { amount: 12 }));
+    sellOrder(tCancel, 'cancelled');
+    await quidaxWebhook(sellEvent(tCancel, 'sell_transaction.failed'));
+    const cancelled = await fresh(tCancel);
+    await sendOutcome(cancelled, 'success', '12');
+    const tCancelAfter = await fresh(tCancel);
+    check('B26.1 F1: a sale Quidax itself ended (cancelled) stays FAILED when its send is verified later; the flag becomes sale-sent-after-failed (overriding sale-failed-after-send)',
+      cancelled.saleState === 'FAILED' && cancelled.reviewReason === 'sale-failed-after-send' && tCancelAfter.saleState === 'FAILED' && tCancelAfter.needsReview
+      && tCancelAfter.reviewReason === 'sale-sent-after-failed' && tCancelAfter.cryptoTransaction.status === 'success', { before: cancelled.reviewReason, state: tCancelAfter.saleState, reason: tCancelAfter.reviewReason });
+
+    // ---- F2 (with B114): a refusal after the Quidax order is placed never uses up the customer's key.
+    let dupRefused = false;
+    const dupRef = `tcx-sell-dup-${randomUUID()}`;
+    await qdx.initiateSell({ amount: '1', token: 'USDT', currency: 'NGN', network: 'tron', merchantReference: dupRef, customer: { email: 'x@e2e.test', first_name: 'A', last_name: 'B' } });
+    try { await qdx.initiateSell({ amount: '1', token: 'USDT', currency: 'NGN', network: 'tron', merchantReference: dupRef, customer: { email: 'x@e2e.test', first_name: 'A', last_name: 'B' } }); } catch (error) { dupRefused = error instanceof QuidaxRequestError; }
+    check('B26.1 F2 (the e2e Quidax): a merchant reference used twice is refused, as a real provider would', dupRefused);
+    const gus = await seller('b261_gus', { balance: '15.5' });
+    const gusKey = randomUUID();
+    const initsF2 = quidax.sellInits.length;
+    const sendsF2 = oxs.withdrawCalls.length;
+    const lib2 = app.get(OpenXSwitchService).client;
+    await resetLimits();
+    const rShort = await sell(gus, { idempotencyKey: gusKey }); // 15.5 covers 15, not 15 + 1
+    await prisma.cryptoWalletAsset.updateMany({ where: { cryptoWalletId: gus.wallet.id }, data: { balance: '100' } });
+    await resetLimits();
+    let feeQuotes = 0;
+    const rMoving = await withPatched(lib2, 'estimateWithdrawFee', async () => ({ fee: feeQuotes++ === 0 ? '1' : '1.2', token: 'USDT', feeInUSD: '1' }), () => sell(gus, { idempotencyKey: gusKey }));
+    await resetLimits();
+    const rOtherToken = await withPatched(lib2, 'estimateWithdrawFee', async () => ({ fee: '3', token: 'TRX', feeInUSD: '0.3' }), () => sell(gus, { idempotencyKey: gusKey }));
+    quidax.accountNames.set(gus.account.accountNumber, 'Someone Else Entirely');
+    await resetLimits();
+    const rResolved = await sell(gus, { idempotencyKey: gusKey });
+    quidax.accountNames.set(gus.account.accountNumber, 'OBI ADA');
+    await resetLimits();
+    const rQuidaxName = await withPatched(qdx, 'addOffRampBankAccount', RealQuidax.prototype.addOffRampBankAccount, () => withPatched(qdx.client, 'post', async () => { throw { status: 400, message: { status: 'bad_request', message: 'Name does not match', data: null } }; }, () => sell(gus, { idempotencyKey: gusKey })));
+    await resetLimits();
+    const rPrice = await sell(gus, { idempotencyKey: gusKey, minFiatAmount: '99999999' });
+    const refusalsF2 = [rShort, rMoving, rOtherToken, rResolved, rQuidaxName, rPrice].map((r) => r.status);
+    const nothingAfterRefusals = (await held(gus)).equals(0) && (await prisma.cryptoTradeTransaction.count({ where: { userId: gus.userId } })) === 0 && oxs.withdrawCalls.length === sendsF2;
+    await resetLimits();
+    const rRetry = await sell(gus, { idempotencyKey: gusKey });
+    const tGus = await tradeOf(rRetry);
+    const refsF2 = quidax.sellInits.slice(initsF2).map((i) => i.merchantReference);
+    check('B26.1 F2: after each refusal that follows the Quidax order (fee shortfall 400, fee moving 503, fee in another token 400, Quidax name 400 twice, price floor 409), nothing is held or recorded and a retry with the SAME key goes through (201)',
+      JSON.stringify(refusalsF2) === JSON.stringify([400, 503, 400, 400, 400, 409]) && nothingAfterRefusals && rRetry.status === 201 && (await held(gus)).equals(16),
+      { refusals: refusalsF2, retry: rRetry.status, body: rRetry.body?.message });
+    await resetLimits();
+    const rReplay = await sell(gus, { idempotencyKey: gusKey });
+    check('B26.1 F2: each attempt gave Quidax a fresh merchant reference (7 distinct); the sale stores its own attempt\'s as sequenceId and the key\'s hash as transactionGroupReference, and the key now replays it',
+      refsF2.length === 7 && new Set(refsF2).size === 7 && refsF2.every((r) => /^tcx-sell-[0-9a-f]{32}$/.test(r)) && tGus?.sequenceId === refsF2.at(-1)
+      && /^tcx-sell-[0-9a-f]{32}$/.test(tGus.transactionGroupReference ?? '') && tGus.transactionGroupReference !== tGus.sequenceId
+      && rReplay.status === 201 && rReplay.body.data.reference === tGus.reference && quidax.sellInits.length === initsF2 + 7,
+      { refs: refsF2.length, distinct: new Set(refsF2).size, sequenceId: tGus?.sequenceId, group: tGus?.transactionGroupReference });
+
+    // ---- F3: price protection.
+    const hal = await seller('b261_hal');
+    const sendsF3 = oxs.withdrawCalls.length;
+    await resetLimits();
+    const tooLow = await sell(hal, { minFiatAmount: '23250.01' }); // the order pays 15 x 1550 = 23250
+    const nothingF3 = (await held(hal)).equals(0) && (await prisma.cryptoTradeTransaction.count({ where: { userId: hal.userId } })) === 0 && oxs.withdrawCalls.length === sendsF3;
+    check('B26.1 F3: a sale Quidax prices below the customer\'s minFiatAmount is refused (409, says the price moved) before anything is held, recorded or sent',
+      tooLow.status === 409 && /price moved/.test(tooLow.body.message) && /23250\.00 NGN/.test(tooLow.body.message) && nothingF3, tooLow.body);
+    await resetLimits();
+    const atFloor = await sell(hal, { minFiatAmount: '23250' });
+    const badMins = [];
+    for (const minFiatAmount of ['1e5', '0', '12.345', '-5', ' 100', '']) { await resetLimits(); badMins.push((await sell(hal, { minFiatAmount })).status); }
+    await resetLimits();
+    const numericMin = await sell(hal, { minFiatAmount: 100 });
+    check('B26.1 F3: a payout exactly at the minimum goes through (201); a minFiatAmount that is not a plain decimal string with at most 2 places is refused by validation (422), and zero by the service (400)',
+      atFloor.status === 201 && JSON.stringify(badMins) === JSON.stringify([422, 400, 422, 422, 422, 422]) && numericMin.status === 422, { atFloor: atFloor.status, badMins, numeric: numericMin.status });
+
+    // ---- B109: the sell quote is Quidax's non-binding price; no order is placed.
+    const jo = await seller('b261_jo');
+    const initsQ = quidax.sellInits.length;
+    const quoteRowsQ = await prisma.quidaxRampQuote.count();
+    const quoteCallsQ = quidax.sellQuoteCalls.length;
+    const sq = await api('GET', '/crypto/trade-quote?action=sell&token=USDT&network=tron&amount=15', { token: jo.token });
+    const qCall = quidax.sellQuoteCalls[quoteCallsQ];
+    check('B26.1 B109: a sell quote places no Quidax order and stores no quote row; it asks GET purchase_quotes/sell (usdt, ngn, 15, trc20) with the private key',
+      sq.status === 200 && quidax.sellInits.length === initsQ && (await prisma.quidaxRampQuote.count()) === quoteRowsQ && quidax.sellQuoteCalls.length === quoteCallsQ + 1
+      && qCall?.token === 'usdt' && qCall.currency === 'ngn' && qCall.token_amount === '15' && qCall.token_network === 'trc20' && qCall.privateKey === SECRETS.quidaxPrivateKey,
+      { status: sq.status, body: sq.body, call: qCall, inits: quidax.sellInits.length - initsQ });
+    check('B26.1 B109: the sell quote is marked indicative, keeps every field (rateId and merchantReference null: no order), and reports the 1.5% tolerance and the floor (23200 x 0.985 = 22852.00)',
+      sq.body?.data?.indicative === true && sq.body.data.priceTolerancePercent === '1.5' && sq.body.data.minFiatAmount === '22852.00' && sq.body.data.fiatAmountExact === '23200'
+      && sq.body.data.fiatAmount === 23200 && sq.body.data.cryptoAmountExact === '15' && sq.body.data.netReceived === 23200 && sq.body.data.rateId === null && sq.body.data.merchantReference === null,
+      sq.body?.data);
+    await resetLimits();
+    const fromQuote = await sell(jo, { minFiatAmount: sq.body?.data?.minFiatAmount });
+    quidax.sellQuoteAnswer = { status: 'ok', message: 'ok', data: { fee: '50', to_amount: 'abc' } };
+    const unreadableQuote = await api('GET', '/crypto/trade-quote?action=sell&token=USDT&network=tron&amount=15', { token: jo.token });
+    quidax.sellQuoteAnswer = null;
+    check('B26.1 B109 + F3: a sale sent with the quote\'s minFiatAmount goes through (201); an unreadable Quidax quote is a 502',
+      fromQuote.status === 201 && unreadableQuote.status === 502, { fromQuote: fromQuote.body?.message, unreadable: unreadableQuote.status });
+
+    // ---- F5: a fee estimate that does not name its token is unreadable, never taken as the sold token.
+    const noTokenUnits = [null, undefined, '', '  ', 7].map((feeToken) => { try { return sale.grossUpForNetworkFee({ amount: D2(15), fee: '1', feeToken, token: 'USDT', decimals: 6 }).reason ?? 'ok'; } catch (error) { return `threw ${error.name}`; } });
+    await resetLimits();
+    const sendsF5 = oxs.withdrawCalls.length;
+    const noTokenSale = await withPatched(lib2, 'estimateWithdrawFee', async () => ({ fee: '1', feeInUSD: '1' }), () => sell(hal));
+    check('B26.1 F5: a fee estimate with no token (null, missing, blank, not text) is fee-unreadable; the sale is refused (400) and nothing is sent',
+      noTokenUnits.every((r) => r === 'fee-unreadable') && noTokenSale.status === 400 && /cannot price the network fee/.test(noTokenSale.body.message) && oxs.withdrawCalls.length === sendsF5,
+      { noTokenUnits, sale: noTokenSale.body });
+
+    // ---- F6: the available balance is exact at Decimal(38,18), as the gross-up is.
+    const { CryptoService: CryptoServiceF6 } = dist('modules/crypto/crypto.service');
+    const cryptoSvc = app.get(CryptoServiceF6, { strict: false });
+    const exactAvail = await cryptoSvc.availableBalance(prisma, gus.wallet.id, D2('100000000000000.000000000000000002'), 'USDT'); // gus holds 16
+    const exactNone = await cryptoSvc.availableBalance(prisma, hal.wallet.id, D2('12345.123456789012345678'), 'USDT'); // hal holds 16 (atFloor)
+    check('B26.1 F6: available = balance - holds exactly beyond 20 significant digits (100000000000000.000000000000000002 - 16; 12345.123456789012345678 - 16)',
+      exactAvail.toFixed() === '99999999999984.000000000000000002' && exactNone.toFixed() === '12329.123456789012345678', { exactAvail: exactAvail.toFixed(), exactNone: exactNone.toFixed() });
+
+    // ---- F7: a malformed Quidax answer (a field that is not text) is a 502, never a 500, and nothing is sent.
+    const kim = await seller('b261_kim');
+    const sendsF7 = oxs.withdrawCalls.length;
+    const realInitiateSell = qdx.initiateSell;
+    await resetLimits();
+    const badInit = await withPatched(qdx, 'initiateSell', async (input) => { const answer = await realInitiateSell(input); return { ...answer, data: { ...answer.data, from_currency: 7 } }; }, () => sell(kim));
+    await resetLimits();
+    const badAttach = await withPatched(qdx, 'addOffRampBankAccount', async (ref, bankCode, accountNumber) => ({ status: 'ok', message: 'ok', data: { public_id: `acct-${ref}`, status: 'active', metadata: { account_number: accountNumber, bank_code: bankCode, account_name: { first: 'Ada' } } } }), () => sell(kim));
+    await resetLimits();
+    quidax.sellConfirm = { address: 1234567890123 };
+    const badDeposit = await sell(kim);
+    quidax.sellConfirm = { currency: ['usdt'] };
+    await resetLimits();
+    const badCurrency = await sell(kim);
+    quidax.sellConfirm = null;
+    const statusesF7 = [badInit, badAttach, badDeposit, badCurrency].map((r) => r.status);
+    check('B26.1 F7: a Quidax answer with a non-text currency, account name, deposit address or deposit currency is a 502 (not a 500); nothing is held, recorded or sent',
+      statusesF7.every((st) => st === 502) && (await held(kim)).equals(0) && (await prisma.cryptoTradeTransaction.count({ where: { userId: kim.userId } })) === 0 && oxs.withdrawCalls.length === sendsF7,
+      statusesF7);
+
+    // ---- B108: selling is off unless an admin turns it on.
+    const b108 = await prisma.tradeableAsset.create({ data: { symbol: 'B108X', name: 'B108 default', blockchains: { create: [{ blockchain: 'tron', displayName: 'Tron' }] } } });
+    const [rawB108] = await prisma.$queryRaw`INSERT INTO tradeable_assets (id, symbol, name) VALUES (${randomUUID()}::uuid, 'B108Y', 'B108 raw') RETURNING sell_enabled, buy_enabled`;
+    await resetLimits();
+    const sellB108 = await sell(hal, { token: 'B108X' });
+    await prisma.tradeableAssetBlockchain.deleteMany({ where: { tradeableAssetId: b108.id } });
+    await prisma.tradeableAsset.deleteMany({ where: { symbol: { in: ['B108X', 'B108Y'] } } });
+    check('B26.1 B108: a tradeable asset created without the flag cannot be sold (sellEnabled false, by Prisma and by the database default; buying stays on by default); selling it is a 400',
+      b108.sellEnabled === false && b108.buyEnabled === true && rawB108?.sell_enabled === false && rawB108?.buy_enabled === true && sellB108.status === 400 && /not available to sell/.test(sellB108.body.message),
+      { prisma: b108.sellEnabled, raw: rawB108, sale: sellB108.body });
+
+    // ---- B110: fiat payout accounts are in the verified (KYC) name, by the same rule as sales.
+    const addBank = (who, accountNumber, accountName = 'Typed Name') => api('POST', '/profile/bank-account', { token: who.token, body: { bankCode: '058', bankName: 'Test Bank', accountNumber, accountName, currency: 'NGN' } });
+    const lee = await signUpAndIn('b261_lee', 'ng_ngn');
+    flw.accountNames.set('3100000001', 'ADE LEE');
+    const leeUnverified = await addBank(lee, '3100000001', 'ADE LEE');
+    await prisma.userProfile.update({ where: { userId: lee.userId }, data: { identityVerified: true, identityVerifiedName: 'Lee Ade' } });
+    const leeOwn = await addBank(lee, '3100000001', 'anything typed');
+    flw.accountNames.set('3100000002', 'Someone Else');
+    const leeOther = await addBank(lee, '3100000002', 'Someone Else');
+    flw.accountNames.set('3100000003', 'Lee Ade Ventures');
+    const leeBusiness = await addBank(lee, '3100000003', 'Lee Ade Ventures');
+    check('B26.1 B110: adding a bank account needs a verified identity (400); one the bank names in the KYC name (any order) is added under the bank\'s name, whatever was typed (201)',
+      leeUnverified.status === 400 && /Verify your identity/.test(leeUnverified.body.message) && leeOwn.status === 201 && leeOwn.body.data?.accountName === 'ADE LEE',
+      { unverified: leeUnverified.body, own: leeOwn.body });
+    check('B26.1 B110: an account the bank names otherwise, or a business name around the KYC name, is refused (400) even when the typed name matches the bank\'s, and the bank\'s name is not echoed back',
+      leeOther.status === 400 && /does not match your verified name/.test(leeOther.body.message) && !JSON.stringify(leeOther.body).includes('Someone')
+      && leeBusiness.status === 400 && !JSON.stringify(leeBusiness.body).includes('Ventures') && (await prisma.payoutAccount.count({ where: { userId: lee.userId } })) === 1,
+      { other: leeOther.body, business: leeBusiness.body });
+    const leeActivity = await prisma.userAuditLog.findFirst({ where: { userId: lee.userId, action: 'PAYOUT_ACCOUNT_ADDED' }, orderBy: { createdAt: 'desc' } });
+    check('B26.1 B110: the activity log names the added account masked, never the full number', leeActivity && !leeActivity.description.includes('3100000001') && leeActivity.description.includes('0001'), leeActivity?.description);
+    const nia = await signUpAndIn('b261_nia', 'ng_ngn');
+    await prisma.userProfile.update({ where: { userId: nia.userId }, data: { identityVerified: true, identityVerifiedName: '张伟 李娜' } });
+    flw.accountNames.set('3100000004', '张伟 李娜');
+    const niaNonLatin = await addBank(nia, '3100000004', '张伟 李娜');
+    check('B26.1 B110: a non-Latin verified name never matches (fail closed), even against the identical bank name', niaNonLatin.status === 400 && /does not match your verified name/.test(niaNonLatin.body.message), niaNonLatin.body);
+    // Withdrawals: an account added before the rule, in another name, is not paid; the customer's own one is.
+    const ola = await signUpAndIn('b261_ola', 'ng_ngn');
+    const olaOwn = await addPayoutAccount(ola.userId); // 'E2E Tester', and the verified name 'E2E Tester'
+    const methodB110 = await prisma.paymentMethod.findFirstOrThrow();
+    const olaLegacy = await prisma.payoutAccount.create({ data: { userId: ola.userId, paymentMethodId: methodB110.id, accountName: 'Somebody Else', accountNumber: '3100000005', bankName: 'Test Bank', bankCode: '058', currencyCode: 'NGN', countryCode: 'NG', isVerified: true, isDefault: false } });
+    await deposit(ola.email, 5000);
+    const olaBalance = await balanceOf(ola.userId);
+    flw.payoutMode = 'accept';
+    const payoutsB110 = flw.payoutCalls.length;
+    await resetLimits();
+    const toLegacy = await api('POST', '/pay/withdraw', { token: ola.token, body: { amount: '1000', payoutAccountId: olaLegacy.id, pin: PIN } });
+    const legacyNothing = (await balanceOf(ola.userId)).equals(olaBalance) && flw.payoutCalls.length === payoutsB110 && (await prisma.fiatTransaction.count({ where: { userId: ola.userId, type: 'WITHDRAW' } })) === 0;
+    await resetLimits();
+    const toOwn = await api('POST', '/pay/withdraw', { token: ola.token, body: { amount: '1000', payoutAccountId: olaOwn.id, pin: PIN } });
+    await prisma.userProfile.update({ where: { userId: ola.userId }, data: { identityVerifiedName: null } });
+    await resetLimits();
+    const noName = await api('POST', '/pay/withdraw', { token: ola.token, body: { amount: '1000', payoutAccountId: olaOwn.id, pin: PIN } });
+    check('B26.1 B110: a bank withdrawal to an account not in the verified name (added before the rule) is refused (400) before any debit or payout; to the customer\'s own account it goes through; with no verified name it is refused',
+      toLegacy.status === 400 && /does not match your verified name/.test(toLegacy.body.message) && legacyNothing && (toOwn.status === 201 || toOwn.status === 200)
+      && noName.status === 400 && /Verify your identity/.test(noName.body.message), { legacy: toLegacy.body, own: toOwn.status, noName: noName.body });
+    await prisma.fiatTransaction.updateMany({ where: { userId: ola.userId, type: 'WITHDRAW', status: { in: ['PENDING', 'PROCESSING'] } }, data: { needsReview: true, reviewReason: 'e2e-parked' } });
     quidax.sellOrders.clear();
   });
 

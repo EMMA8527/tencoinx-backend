@@ -49,3 +49,38 @@ export function fiatPercentage(
     .dividedBy(100)
     .toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
 }
+
+/**
+ * Enough significant digits for any sum or difference of two Decimal(38,18) values, so neither is ever rounded.
+ * Prisma.Decimal itself rounds every operation to 20 significant digits, which a Decimal(38,18) amount can exceed
+ * (12345.123456789012345678 has 23).
+ */
+const EXACT_PRECISION = 80;
+const ExactDecimal = Prisma.Decimal.clone({ precision: EXACT_PRECISION });
+
+/**
+ * a + b, exactly. Taken at EXACT_PRECISION and read back through its plain string, which the Prisma.Decimal
+ * constructor stores unrounded. O(digits).
+ */
+export function exactPlus(
+  a: Prisma.Decimal,
+  b: Prisma.Decimal | number,
+): Prisma.Decimal {
+  return new Prisma.Decimal(
+    new ExactDecimal(a.toFixed())
+      .plus(new ExactDecimal(typeof b === 'number' ? b : b.toFixed()))
+      .toFixed(),
+  );
+}
+
+/** a - b, exactly (see exactPlus). O(digits). */
+export function exactMinus(
+  a: Prisma.Decimal,
+  b: Prisma.Decimal | number,
+): Prisma.Decimal {
+  return new Prisma.Decimal(
+    new ExactDecimal(a.toFixed())
+      .minus(new ExactDecimal(typeof b === 'number' ? b : b.toFixed()))
+      .toFixed(),
+  );
+}

@@ -24,6 +24,11 @@ import { OtpService } from '../../services/otp/otp.service';
 import { TermiiService } from '../../services/termii/termii.service';
 import { normalizePhoneNumber } from '../../utils/phone.util';
 import { formatUserName } from '../../utils/user-name.util';
+import { maskAccountNumber } from '../../utils/money.util';
+import {
+  BANK_ACCOUNT_NAME_MISMATCH,
+  namesMatch,
+} from '../../utils/name-match.util';
 import { cleanJson } from '../../utils/text.util';
 import {
   DEFAULT_MOBILE_MONEY_PROVIDERS,
@@ -354,9 +359,18 @@ export class ProfileService {
     const accountNumber = dto.accountNumber.trim();
     const bankCode = dto.bankCode.trim();
     const bankName = dto.bankName.trim();
-    const accountName = dto.accountName.trim();
     const currency = dto.currency.trim().toUpperCase() || ctx.currencyCode;
     const paymentMethodType = PaymentMethodType.BANK_TRANSFER;
+
+    // B110: a bank payout account must be in the customer's verified (KYC) name, by the one shared rule (namesMatch),
+    // which fails closed on an empty, one-word or non-Latin name. The name the customer typed (dto.accountName) is not
+    // compared: once the bank's name is checked against the KYC name, what was typed adds nothing.
+    const verifiedName = await this.verifiedIdentityName(userId);
+    if (!verifiedName) {
+      throw new BadRequestException(
+        'Verify your identity before adding a bank account',
+      );
+    }
 
     const resolved = await this.flutterWave.resolveAccount(
       accountNumber,
@@ -365,12 +379,9 @@ export class ProfileService {
 
     const verifiedAccountName = resolved.accountName;
 
-    if (!this.namesLikelyMatch(accountName, verifiedAccountName)) {
-      throw new BadRequestException({
-        message: 'Account name does not match the name on bank records',
-        providedName: accountName,
-        resolvedAccountName: verifiedAccountName,
-      });
+    // The bank's name for the account is not echoed back: it belongs to whoever owns the account, maybe not this caller.
+    if (!namesMatch(verifiedName, verifiedAccountName)) {
+      throw new BadRequestException(BANK_ACCOUNT_NAME_MISMATCH);
     }
 
     const existing = await this.prisma.payoutAccount.findFirst({
@@ -446,7 +457,7 @@ export class ProfileService {
       await logUserActivity(tx, {
         userId,
         action: USER_ACTIVITY.PAYOUT_ACCOUNT_ADDED,
-        description: `Bank account added: ${created.bankName} ${created.accountNumber}`,
+        description: `Bank account added: ${created.bankName} ${maskAccountNumber(created.accountNumber)}`,
       });
 
       return created;
@@ -1091,34 +1102,14 @@ export class ProfileService {
     return `${prefixDigits}${digits}`;
   }
 
-  private namesLikelyMatch(
-    providedName: string,
-    verifiedName: string,
-  ): boolean {
-    const normalize = (value: string) =>
-      value
-        .toLowerCase()
-        .replace(/[^a-z0-9\s]/g, ' ')
-        .split(/\s+/)
-        .filter(Boolean)
-        .sort()
-        .join(' ');
-
-    const provided = normalize(providedName);
-    const verified = normalize(verifiedName);
-
-    if (!provided || !verified) {
-      return true;
-    }
-
-    if (provided === verified) {
-      return true;
-    }
-
-    const providedParts = new Set(provided.split(' '));
-    const verifiedParts = verified.split(' ');
-    const overlap = verifiedParts.filter((part) => providedParts.has(part));
-
-    return overlap.length >= 2 || overlap.length === verifiedParts.length;
+  /** The verified (KYC) name, or null when the identity is not verified or carries no name. O(1). */
+  private async verifiedIdentityName(userId: string): Promise<string | null> {
+    const kyc = await this.prisma.userProfile.findUnique({
+      where: { userId },
+      select: { identityVerified: true, identityVerifiedName: true },
+    });
+    return kyc?.identityVerified && kyc.identityVerifiedName?.trim()
+      ? kyc.identityVerifiedName
+      : null;
   }
 }

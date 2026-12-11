@@ -41,7 +41,13 @@ export type ReviewReason =
    */
   | 'sale-failed-after-send'
   /** B26: OpenXSwitch says the sale's send failed, but Quidax already reported the crypto as received. */
-  | 'sale-send-conflict';
+  | 'sale-send-conflict'
+  /**
+   * B26.1 F1: OpenXSwitch verified the sale's send as sent after the sale had been failed. The crypto left for Quidax.
+   * Overriding: whatever the sale was flagged with before, this is what a person must see first. The sale requery keeps
+   * looking at a sale flagged this way while it is open (withdrawal-reconciler.service.ts).
+   */
+  | 'sale-sent-after-failed';
 
 type ReviewDb = Pick<
   Prisma.TransactionClient,
@@ -56,6 +62,8 @@ const OVERRIDING_REASONS: ReadonlySet<ReviewReason> = new Set([
   'paid-after-refund',
   // B2.3 F3: replaces chain-mismatch, which a later matching delivery lifts automatically; a record conflict must not be.
   'record-conflict',
+  // B26.1 F1: the customer was told the sale failed, and the crypto has since left.
+  'sale-sent-after-failed',
 ]);
 
 /** Which rows a flag with this reason may write: unflagged rows, plus, for an overriding reason, rows flagged otherwise. */

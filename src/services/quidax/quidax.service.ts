@@ -22,6 +22,7 @@ import {
   QuidaxPayoutAccount,
   QuidaxResourceResponse,
   QuidaxRampResponse,
+  QuidaxSellQuote,
 } from './quidax.interfaces';
 
 const QUIDAX_BASE_URL = 'https://ramp-be.quidax.io';
@@ -160,6 +161,42 @@ export class QuidaxService {
         merchant_reference: input.merchantReference,
       },
     );
+  }
+
+  /**
+   * B26.1 / B109: Quidax's price for selling `amount` of `token`, WITHOUT placing an order: GET
+   * /api/v1/merchants/purchase_quotes/sell?token&currency&token_amount&token_network (docs.quidax.io/reference/
+   * purchase-quotes-sell). Answers `{ fee, to_amount }`; to_amount is the payout estimate in `currency`. Indicative only:
+   * Quidax states no validity period, and the order placed later is priced again (sellCrypto compares it with the
+   * customer's minFiatAmount). A 502 when the answer is not a plain positive amount. O(1) beyond the one call.
+   */
+  async getSellQuote(input: {
+    amount: string;
+    token: string;
+    currency: string;
+    network: string;
+  }): Promise<QuidaxSellQuote> {
+    this.assertNgnCurrency(input.currency);
+    const query = new URLSearchParams({
+      token: input.token.toLowerCase(),
+      currency: input.currency.toLowerCase(),
+      token_amount: input.amount,
+      token_network: this.resolveNetwork(input.network),
+    });
+    const response = await this.request<unknown>(
+      'GET',
+      `/api/v1/merchants/purchase_quotes/sell?${query.toString()}`,
+    );
+    const data =
+      isRecord(response) && response.status === 'ok' && isRecord(response.data)
+        ? response.data
+        : null;
+    const fiatAmount = data ? amount(data.to_amount) : null;
+    if (!data || fiatAmount === null || !/[1-9]/.test(fiatAmount)) {
+      this.logger.error('Quidax sell quote unreadable');
+      throw new BadGatewayException('Quidax returned an unreadable sell quote');
+    }
+    return { fiatAmount, fee: amount(data.fee) };
   }
 
   async confirmBuy(

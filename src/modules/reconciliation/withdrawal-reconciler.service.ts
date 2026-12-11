@@ -46,6 +46,7 @@ import {
   applySaleSendOutcome,
   isFinalSaleState,
   notifySaleSendOutcome,
+  SALE_SENT_AFTER_FAILED,
   syncQuidaxSale,
 } from '../crypto/lib/crypto-sale';
 import {
@@ -158,7 +159,17 @@ type ScanRow = {
   nextReconcileAt: Date;
   reconcileAttempts: number;
   reconcileNoBalanceLooks?: number;
+  reviewReason?: string | null;
 };
+
+/**
+ * The sales the requery looks at: not with a person, or flagged `sale-sent-after-failed` (F1). Such a sale was reopened
+ * because its crypto left after we failed it, and only Quidax's record can say where it ended; the person reviewing
+ * needs that record, so the requery keeps fetching it (with backoff, never capped) until the sale is final.
+ */
+const SALE_SCAN_REVIEWABLE = {
+  OR: [{ needsReview: false }, { reviewReason: SALE_SENT_AFTER_FAILED }],
+} satisfies Prisma.CryptoTradeTransactionWhereInput;
 type Cursor = { nextReconcileAt: Date; id: string } | null;
 type Kind = 'fiat' | 'crypto' | 'buy' | 'sale' | 'charge';
 type ScanResult = { counts: Counts; stopped: 'lease-lost' | null };
@@ -346,7 +357,10 @@ export class WithdrawalReconcilerService {
                       TransactionStatus.PROCESSING,
                     ],
                   },
-                  ...this.dueWhere(now, config, cursor),
+                  // F1: a reopened sale is flagged for a person AND still looked at, so Quidax's record keeps reaching it.
+                  // AND, not a spread: the cursor condition is an OR of its own.
+                  AND: [SALE_SCAN_REVIEWABLE],
+                  ...this.dueWindow(now, config, cursor),
                 },
                 orderBy: [{ nextReconcileAt: 'asc' }, { id: 'asc' }],
                 take,
@@ -405,8 +419,12 @@ export class WithdrawalReconcilerService {
   ): Prisma.FiatTransactionWhereInput &
     Prisma.CryptoTransactionWhereInput &
     Prisma.CryptoTradeTransactionWhereInput {
+    return { needsReview: false, ...this.dueWindow(now, config, cursor) };
+  }
+
+  /** dueWhere without the review condition: old enough, due, and after the cursor. */
+  private dueWindow(now: Date, config: ReconcileSettings, cursor: Cursor) {
     return {
-      needsReview: false,
       nextReconcileAt: { lte: now },
       createdAt: { lt: new Date(now.getTime() - config.staleAfterMs) },
       ...this.afterCursor(cursor),
@@ -549,8 +567,13 @@ export class WithdrawalReconcilerService {
     config: ReconcileSettings,
   ): ReviewReason | null {
     switch (kind) {
-      case 'buy':
       case 'sale':
+        // F1: a reopened sale is with a person already; it keeps its backoff instead of a second flag.
+        if (row.reviewReason === SALE_SENT_AFTER_FAILED) return null;
+        return attempt >= config.maxAttempts
+          ? 'still-open-after-max-attempts'
+          : null;
+      case 'buy':
       case 'charge':
         return attempt >= config.maxAttempts
           ? 'still-open-after-max-attempts'
@@ -590,8 +613,13 @@ export class WithdrawalReconcilerService {
         });
         return;
       case 'buy':
-      case 'sale':
         await this.prisma.cryptoTradeTransaction.updateMany({ where, data });
+        return;
+      case 'sale':
+        await this.prisma.cryptoTradeTransaction.updateMany({
+          where: { id, ...SALE_SCAN_REVIEWABLE },
+          data,
+        });
         return;
       case 'charge':
         await this.prisma.pendingCharge.updateMany({
@@ -1179,7 +1207,9 @@ export class WithdrawalReconcilerService {
       };
     }
     const { state, moved, review } = synced.result;
-    if (review) return { kind: 'review', reason: review };
+    // F1: a reopened sale is already with a person; a further reason is logged and it stays in the scan (backoff).
+    if (review && row.reviewReason !== SALE_SENT_AFTER_FAILED)
+      return { kind: 'review', reason: review };
     if (isFinalSaleState(state)) {
       return {
         kind: 'closed',

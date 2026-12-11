@@ -758,7 +758,7 @@ CREATE TABLE "tradeable_assets" (
     "decimals" INTEGER NOT NULL DEFAULT 6,
     "logo_url" TEXT,
     "buy_enabled" BOOLEAN NOT NULL DEFAULT true,
-    "sell_enabled" BOOLEAN NOT NULL DEFAULT true,
+    "sell_enabled" BOOLEAN NOT NULL DEFAULT false,
     "sort_order" INTEGER NOT NULL DEFAULT 0,
     "modified_by" TEXT,
     "created_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,

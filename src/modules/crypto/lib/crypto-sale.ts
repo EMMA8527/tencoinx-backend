@@ -17,7 +17,7 @@ import {
   type ChainIndex,
 } from '../../../services/openxswitch/openxswitch-chains';
 import { bestEffort } from '../../../utils/best-effort.util';
-import { parseDecimal } from '../../../utils/decimal.util';
+import { exactPlus, parseDecimal } from '../../../utils/decimal.util';
 import {
   flagTradeForReview,
   type ReviewReason,
@@ -34,7 +34,8 @@ import {
  *   requires. Decimal throughout, at the token's precision; a fee we cannot represent or read refuses the sale.
  * - The sale state only moves forward (SALE_RANK), through one conditional UPDATE per move (claim-once), so replays, a
  *   webhook racing the requery and out-of-order events move it once and never back. A final state never changes; a
- *   different final state from Quidax goes to a person.
+ *   different final state from Quidax goes to a person. One exception, F1 (reopenSentSale): a FAILED that rested only
+ *   on our belief that the send did not happen is reopened to CRYPTO_SENT when OpenXSwitch verifies it did, and flagged.
  * - Facts about the sale come from Quidax's API (the order re-fetched by OUR merchant reference) and from OpenXSwitch's
  *   verified withdrawal outcome, never from a webhook body or the client.
  * - Notifications are sent after the commit, once per (kind, trade).
@@ -165,7 +166,7 @@ export type GrossUp =
  *
  * Invariant on `ok`: send = amount + fee, send - fee = amount exactly, fee >= 0, and send has at most `decimals` places.
  * Refused, and nothing is sent, when:
- * - the fee is not a non-negative plain number (`fee-unreadable`);
+ * - the fee is not a non-negative plain number, or the estimate does not name the fee's token (`fee-unreadable`, F5);
  * - the fee is charged in another token (`fee-token-differs`): OpenXSwitch would not take it out of the send, and whether
  *   it is then deducted elsewhere is not documented, so Quidax could receive the wrong amount;
  * - the fee has more places than the token (`fee-not-representable`): rounding it either way would make Quidax receive
@@ -191,80 +192,31 @@ export function grossUpForNetworkFee(input: {
   if (!fee || fee.isNegative()) {
     return { kind: 'refused', reason: 'fee-unreadable' };
   }
-  const feeToken = input.feeToken?.trim().toUpperCase() || token.toUpperCase();
+  // F5: a fee estimate that does not name its token is unreadable, never assumed to be in the token sold.
+  const feeToken =
+    typeof input.feeToken === 'string'
+      ? input.feeToken.trim().toUpperCase()
+      : '';
+  if (!feeToken) return { kind: 'refused', reason: 'fee-unreadable' };
   if (feeToken !== token.toUpperCase()) {
     return { kind: 'refused', reason: 'fee-token-differs' };
   }
   if (fee.decimalPlaces() > decimals) {
     return { kind: 'refused', reason: 'fee-not-representable' };
   }
-  // Exact: Prisma.Decimal rounds every operation to 20 significant digits, which a Decimal(38,18) amount can exceed
-  // (12345.123456789012345678 has 23). The sum is taken at EXACT_PRECISION and read back through its plain string, which
-  // the Prisma.Decimal constructor stores unrounded.
-  const send = new Prisma.Decimal(
-    new ExactDecimal(amount.toFixed()).plus(fee.toFixed()).toFixed(),
-  );
-  return { kind: 'ok', send, fee };
+  // Exact: Prisma.Decimal rounds every operation to 20 significant digits, which a Decimal(38,18) amount can exceed.
+  return { kind: 'ok', send: exactPlus(amount, fee), fee };
 }
-
-/** Enough significant digits for any sum of two Decimal(38,18) values, so it is never rounded. */
-const EXACT_PRECISION = 80;
-const ExactDecimal = Prisma.Decimal.clone({ precision: EXACT_PRECISION });
 
 // ---------------------------------------------------------------------------------------------------------------------
-// The name rule
+// The name rule: one shared rule for sales and fiat payout accounts (F4, B110), in utils/name-match.util.ts.
 // ---------------------------------------------------------------------------------------------------------------------
 
-/**
- * A name as comparable tokens: Unicode NFKD with the combining marks removed ("Adébáyọ̀" -> "adebayo"), lower case, every
- * run of non-alphanumerics a separator ("O'Neil-Ade" -> "o", "neil", "ade"). Pure, O(length).
- */
-export function nameTokens(name: string): string[] {
-  return name
-    .normalize('NFKD')
-    .replace(/\p{M}+/gu, '')
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter(Boolean);
-}
-
-/**
- * B26: whether a bank account's name is the customer's verified (KYC) name. Quidax requires the payout account's name
- * to match the customer it was given and documents no rule, so ours is strict and order-insensitive:
- * - both names, as tokens (nameTokens), are non-empty;
- * - one name's tokens are a sub-multiset of the other's (word order and case never matter; "DOE JOHN" is "John Doe");
- * - they differ by at most one token (a middle name one record carries and the other does not), and the shorter has at
- *   least two tokens, so a lone shared first name, or a business name around the customer's, never matches.
- * Pure, O(n) in the number of tokens (a count map). An empty or one-word name matches only itself exactly.
- */
-export function namesMatch(verified: string, candidate: string): boolean {
-  const a = nameTokens(verified);
-  const b = nameTokens(candidate);
-  if (!a.length || !b.length) return false;
-  const [small, large] = a.length <= b.length ? [a, b] : [b, a];
-  if (large.length - small.length > 1) return false;
-  if (small.length < 2 && small.length !== large.length) return false;
-  const counts = new Map<string, number>();
-  for (const token of large) counts.set(token, (counts.get(token) ?? 0) + 1);
-  for (const token of small) {
-    const left = counts.get(token) ?? 0;
-    if (left === 0) return false;
-    counts.set(token, left - 1);
-  }
-  return true;
-}
-
-/**
- * The customer Quidax compares the payout account against, from the verified name ("First Last" as Dojah reported it):
- * the first word is the first name, the rest the last name. Null when the name has fewer than two words.
- */
-export function splitVerifiedName(
-  name: string | null | undefined,
-): { firstName: string; lastName: string } | null {
-  const words = (name ?? '').trim().split(/\s+/).filter(Boolean);
-  if (words.length < 2) return null;
-  return { firstName: words[0], lastName: words.slice(1).join(' ') };
-}
+export {
+  nameTokens,
+  namesMatch,
+  splitVerifiedName,
+} from '../../../utils/name-match.util';
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The chain rule (B95)
@@ -571,17 +523,35 @@ export type SaleSendResult = {
   reference: string;
   moved: boolean;
   state: CryptoSaleState;
-  /** Set when the outcome contradicts what Quidax already said, and the sale was flagged now. */
+  /** Set when the outcome contradicts what we or Quidax already recorded, and the sale was flagged now. */
   flagged: ReviewReason | null;
 };
+
+/** The review reason for a sale whose send OpenXSwitch verified as sent after the sale was failed (F1). */
+export const SALE_SENT_AFTER_FAILED: ReviewReason = 'sale-sent-after-failed';
+
+/**
+ * The Quidax statuses that put a sale in a final state (SELL_MAPPING). A FAILED sale whose stored providerStatus is one
+ * of these was ended by Quidax's own record, not by our send failing.
+ */
+const QUIDAX_FINAL_STATUSES: readonly string[] = Object.entries(SELL_MAPPING)
+  .filter(
+    ([, mapping]) =>
+      mapping.kind === 'move' && isFinalSaleState(mapping.target),
+  )
+  .map(([status]) => status);
 
 /**
  * Moves the sale a crypto withdrawal belongs to, from OpenXSwitch's verified outcome of that withdrawal (or our own
  * definite knowledge that nothing was sent). Runs INSIDE the caller's transaction, under its wallet lock, so the
- * withdrawal row and the sale move together. O(1): a lookup by the unique cryptoTransactionId, a conditional update.
+ * withdrawal row and the sale move together. O(1): a lookup by the unique cryptoTransactionId, conditional updates.
  * - succeeded: SENDING -> CRYPTO_SENT.
  * - failed: SENDING / CRYPTO_SENT -> FAILED (the withdrawal's FAILED status has released the hold). A failure after
  *   Quidax reported the crypto received is a contradiction: flagged `sale-send-conflict`, nothing moved.
+ * - succeeded on a FAILED sale (F1): the withdrawal row itself goes failed -> success by design (STATUS_RANK: the
+ *   reconciler fails a send OpenXSwitch had no record of only to release our hold, and a later verified success still
+ *   completes it). The crypto has left for Quidax's deposit address, so the sale is always flagged
+ *   `sale-sent-after-failed`, never silent. See reopenSentSale for when it also moves.
  */
 export async function applySaleSendOutcome(
   tx: Pick<Prisma.TransactionClient, 'cryptoTradeTransaction'>,
@@ -607,8 +577,8 @@ export async function applySaleSendOutcome(
     },
     data: moveData(target, now),
   });
-  const moved = count === 1;
-  const state = moved
+  let moved = count === 1;
+  let state = moved
     ? target
     : ((
         await tx.cryptoTradeTransaction.findUniqueOrThrow({
@@ -626,6 +596,14 @@ export async function applySaleSendOutcome(
     const reason: ReviewReason = 'sale-send-conflict';
     if (await flagTradeForReview(tx, sale.id, reason)) flagged = reason;
   }
+  if (!moved && outcome === 'succeeded' && state === CryptoSaleState.FAILED) {
+    if (await reopenSentSale(tx, sale.id, now)) {
+      moved = true;
+      state = CryptoSaleState.CRYPTO_SENT;
+    }
+    if (await flagTradeForReview(tx, sale.id, SALE_SENT_AFTER_FAILED))
+      flagged = SALE_SENT_AFTER_FAILED;
+  }
   return {
     tradeId: sale.id,
     userId: sale.userId,
@@ -636,6 +614,44 @@ export async function applySaleSendOutcome(
   };
 }
 
+/**
+ * F1: FAILED -> CRYPTO_SENT, the one move against SALE_RANK, and only when the FAILED was OUR inference about the send
+ * (the send was refused, or OpenXSwitch had no record of it) and Quidax has reported no final status of its own. Why
+ * this does not break the monotonic rule: the rule is that a verified fact is never undone. Here the only fact behind
+ * FAILED was "the send did not happen", and OpenXSwitch's verified success has just disproved it, exactly as it moves
+ * the withdrawal row failed -> success. Keeping FAILED would be worse than wrong: Quidax is about to pay the customer
+ * for crypto it received, and a FAILED sale is out of the requery and answers any Quidax final status as a conflict, so
+ * our record could never learn the truth. Back at CRYPTO_SENT, the requery and the webhook apply Quidax's record
+ * forward as for any sale; the `sale-sent-after-failed` flag keeps it in front of a person, and the requery still looks
+ * at it while flagged (the reconciler's sale scan).
+ *
+ * A FAILED that Quidax reported (failed, cancelled, abandoned, expired; or a refund) stands: Quidax's record is the fact
+ * there, and the flag alone sends it to a person. Conditional UPDATE, so a Quidax final status landing at the same
+ * moment wins and this does nothing (Postgres re-checks the WHERE on the changed row). O(1).
+ */
+async function reopenSentSale(
+  tx: Pick<Prisma.TransactionClient, 'cryptoTradeTransaction'>,
+  tradeId: string,
+  now: Date,
+): Promise<boolean> {
+  const { count } = await tx.cryptoTradeTransaction.updateMany({
+    where: {
+      id: tradeId,
+      saleState: CryptoSaleState.FAILED,
+      OR: [
+        { providerStatus: null },
+        { providerStatus: { notIn: [...QUIDAX_FINAL_STATUSES] } },
+      ],
+    },
+    data: {
+      ...moveData(CryptoSaleState.CRYPTO_SENT, now),
+      // Due now, so the next requery run asks Quidax where the crypto stands.
+      nextReconcileAt: now,
+    },
+  });
+  return count === 1;
+}
+
 /** After the commit: the customer hears about a sale the send failed. Never throws. */
 export async function notifySaleSendOutcome(
   deps: Pick<SaleDeps, 'notifications' | 'logger'>,
@@ -644,7 +660,9 @@ export async function notifySaleSendOutcome(
   if (!result) return;
   if (result.flagged) {
     deps.logger.error(
-      `sale ${result.reference}: OpenXSwitch reports the send failed after Quidax reported the crypto received; flagged ${result.flagged}`,
+      result.flagged === SALE_SENT_AFTER_FAILED
+        ? `sale ${result.reference}: OpenXSwitch reports the send succeeded after the sale had failed; state=${result.state}; flagged ${result.flagged}`
+        : `sale ${result.reference}: OpenXSwitch reports the send failed after Quidax reported the crypto received; flagged ${result.flagged}`,
     );
   }
   const kind = result.moved ? NOTIFY_ON[result.state] : undefined;

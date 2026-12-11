@@ -6,6 +6,7 @@ import {
   IsOptional,
   IsIn,
   IsUUID,
+  Matches,
   MaxLength,
 } from 'class-validator';
 import { Type } from 'class-transformer';
@@ -98,6 +99,24 @@ export class SellCryptoDto {
   @IsUUID()
   @IsOptional()
   payoutAccountId?: string;
+
+  @ApiProperty({
+    required: false,
+    type: String,
+    example: '15715.27',
+    description:
+      'B26.1 (additive): price protection. The least the bank payout may be, in the wallet currency, as a plain ' +
+      'decimal string with at most 2 places. Quidax prices the order when the sale is placed; if it would pay less ' +
+      'than this, the sale is refused (409) before any crypto is held or sent. Send the `minFiatAmount` of the sell ' +
+      'quote the customer saw (GET /crypto/trade-quote), which is its indicative payout less `priceTolerancePercent`.',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(/^\d{1,20}(?:\.\d{1,2})?$/, {
+    message:
+      'minFiatAmount must be a plain decimal string with at most 2 decimal places',
+  })
+  minFiatAmount?: string;
 
   @ApiProperty()
   @IsString()
