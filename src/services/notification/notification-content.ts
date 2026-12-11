@@ -306,14 +306,15 @@ export function tradeNotificationContent(
         `We told you earlier that your sale of ${decimalString(trade.cryptoAmount)} ${trade.cryptoCurrency} failed, but we have since confirmed that the ${trade.cryptoCurrency} was sent to our payout partner. We are confirming the sale with them and will update you as soon as we hear back.`,
       );
     case 'crypto.sell.failed_after_resume':
-      // B26.3 (F2): after the holding message, Quidax ended the sale without a payout. The crypto is with Quidax and the
-      // sale is flagged for a person (sale-sent-after-failed / sale-failed-after-send), so it promises follow-up, not a
-      // time.
+      // B26.3 (F2), worded neutrally in B27: after the holding message, the reopened sale ended FAILED without a payout.
+      // That is usually Quidax ending the order, but it can also be OpenXSwitch contradicting itself, so it names no
+      // party. The sale is flagged for a person (sale-sent-after-failed / sale-failed-after-send), so it promises
+      // follow-up, not a time.
       return tradeUpdate(
         kind,
         trade,
         'Crypto sale failed',
-        `Our payout partner could not complete your sale of ${decimalString(trade.cryptoAmount)} ${trade.cryptoCurrency}. Our team is following up with them to return the ${trade.cryptoCurrency} to your wallet, and we will update you.`,
+        `Your sale of ${decimalString(trade.cryptoAmount)} ${trade.cryptoCurrency} could not be completed. Our team is following up to return your ${trade.cryptoCurrency}, and we will update you.`,
       );
     default: {
       const unreachable: never = kind;

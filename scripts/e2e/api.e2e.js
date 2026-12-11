@@ -233,6 +233,8 @@ globalThis.fetch = async (input, init) => {
 // ---------------------------------------------------------------------------------------------------------------------
 const ROOT = path.resolve(__dirname, '../..');
 const dist = (file) => require(path.join(ROOT, 'dist', file));
+/** A dist module that may not exist in the build under test (an older export): its exports, or {} when it is missing. */
+const optionalDist = (file) => { try { return dist(file); } catch (error) { if (error?.code === 'MODULE_NOT_FOUND') return {}; throw error; } };
 /**
  * B26.2 (N1): the stored KYC name is the display string plus Dojah's parts (utils/name-match.util.ts; the CHECK
  * user_profiles_verified_name_parts_check keeps them together). kycNameColsOf is a fixture shorthand only ("A B C" is
@@ -317,7 +319,9 @@ const quidax = { initiateCalls: 0, confirmedRefs: [], buyCurrencies: [], buyCurr
   sellInits: [], bankAttaches: [], accountNames: new Map(), sellConfirm: null, sellOrders: new Map(),
   // B26.1: every merchant reference an off-ramp order was initiated with (a reused one is refused, as a real provider
   // would: F2), every GET purchase_quotes/sell query (B109), and an override for its answer.
-  sellRefs: new Set(), sellQuoteCalls: [], sellQuoteAnswer: null };
+  sellRefs: new Set(), sellQuoteCalls: [], sellQuoteAnswer: null,
+  // B27 (B97): every initiateBuy input, so a check can see which address an order was placed for.
+  buyInits: [] };
 const notifyEvents = []; // every NotificationService.notify event, in order
 const fcm = { sent: [], deadTokens: new Set(), failAll: false }; // the FCM stub (PushService.messaging)
 let dojahEntity = null;
@@ -531,7 +535,7 @@ async function boot() {
     status: 'pending',
     blockchain_fee: '0.000000000000000001',
   });
-  qdx.initiateBuy = async (input) => { quidax.initiateCalls++; quidax.buyCurrencies.push(input.currency); return { status: 'ok', message: 'ok', data: rampTransaction(input, 'buy') }; };
+  qdx.initiateBuy = async (input) => { quidax.initiateCalls++; quidax.buyCurrencies.push(input.currency); quidax.buyInits.push(input); return { status: 'ok', message: 'ok', data: rampTransaction(input, 'buy') }; };
   qdx.initiateSell = async (input) => {
     quidax.initiateCalls++;
     quidax.sellInits.push(input);
@@ -5174,7 +5178,8 @@ async function main() {
     check('B26.3 F2: a reopened sale that Quidax then ends (account_expired) moves to FAILED and the customer gets crypto.sell.failed_after_resume exactly once (in-app row written, "Crypto sale failed"); no second crypto.sell.failed',
       expiredHook.status === 200 && tExpired.saleState === 'FAILED' && tExpired.providerFinalStatus === 'account_expired' && tExpired.saleReopenedAt !== null && tExpired.needsReview
       && JSON.stringify(kindsSince(evAfterResume, tLost2)) === JSON.stringify(['crypto.sell.failed_after_resume'])
-      && afterResumeRow?.title === 'Crypto sale failed' && /could not complete your sale of 10 USDT/.test(afterResumeRow?.body ?? '') && /return the USDT to your wallet/.test(afterResumeRow?.body ?? ''),
+      // B27: worded neutrally (it can also follow OpenXSwitch contradicting itself), so it names no party.
+      && afterResumeRow?.title === 'Crypto sale failed' && /^Your sale of 10 USDT could not be completed\. Our team is following up to return your USDT/.test(afterResumeRow?.body ?? '') && !/payout partner|Quidax|OpenXSwitch/i.test(afterResumeRow?.body ?? ''),
       { hook: expiredHook.status, state: tExpired.saleState, final: tExpired.providerFinalStatus, reopenedAt: tExpired.saleReopenedAt, kinds: kindsSince(evAfterResume, tLost2), row: afterResumeRow && { title: afterResumeRow.title, body: afterResumeRow.body } });
     // The same answer again: the identical webhook (a replay), then the same order re-fetched under another event name and
     // by the requery. Nothing more is sent.
@@ -5510,6 +5515,181 @@ async function main() {
       refusedNoParts && refusedDrift && refusedNoLast && refusedBlankMiddle && readNoParts?.kind === 'unreadable' && readDrift?.kind === 'unreadable' && readNone?.kind === 'none',
       { refusedNoParts, refusedDrift, refusedNoLast, refusedBlankMiddle, readNoParts, readDrift, readNone });
     quidax.sellOrders.clear();
+  });
+
+  await section('B27: buys deliver only to the buyer\'s own wallet (B97, D-014)', async () => {
+    await resetLimits();
+    const kim = await signUpAndIn('kim_b27e2e', 'ng_ngn');
+    const victim = await signUpAndIn('vic_b27e2e', 'ng_ngn');
+    const victimWallet = await prisma.cryptoWallet.create({ data: { userId: victim.userId, refId: 'ref-vic', walletId: `oxs-wallet-vic-${randomUUID()}`, chain: 'tron', protocol: 'TRC20', address: 'TVictimOwnTronAddressB27e2e000001' } });
+    const buy = (extra = {}, idempotencyKey = randomUUID()) => api('POST', '/crypto/buy', { token: kim.token, body: { idempotencyKey, amount: 5000, token: 'USDT', network: 'tron', pin: PIN, ...extra } });
+    const kimTrades = () => prisma.cryptoTradeTransaction.findMany({ where: { userId: kim.userId, type: 'BUY_CRYPTO' }, orderBy: { createdAt: 'asc' } });
+
+    const initsBefore = quidax.buyInits.length;
+    const plain = await buy();
+    const kimWallet = await prisma.cryptoWallet.findUnique({ where: { userId_chain: { userId: kim.userId, chain: 'tron' } } });
+    const placed = quidax.buyInits.slice(initsBefore);
+    const [firstTrade] = await kimTrades();
+    check('B97: a buy with no destination is placed for the buyer\'s own wallet on that chain, found by user id (created on first use); the order and the stored trade carry its address',
+      plain.status === 201 && kimWallet && kimWallet.address && placed.length === 1 && placed[0].walletAddress === kimWallet.address && firstTrade?.walletAddress === kimWallet.address,
+      { status: plain.status, body: plain.body, wallet: kimWallet?.address, placed: placed.map((i) => i.walletAddress), stored: firstTrade?.walletAddress });
+
+    const refusals = [
+      ['another customer\'s wallet address', { walletAddress: victimWallet.address }],
+      ['an outside address', { walletAddress: 'TOutsideAddressNobodyOwnsB27e2e00' }],
+      ['the buyer\'s own address in another case (Tron is case-sensitive)', { walletAddress: kimWallet.address.toLowerCase() }],
+    ];
+    for (const [label, extra] of refusals) {
+      const initiateBefore = quidax.initiateCalls;
+      const tradesBefore = (await kimTrades()).length;
+      const refused = await buy(extra);
+      check(`B97: a buy naming ${label} is refused (400) before any Quidax order is placed, and nothing is stored`,
+        refused.status === 400 && /delivered to your own TenCoinX wallet/.test(refused.body.message) && quidax.initiateCalls === initiateBefore && (await kimTrades()).length === tradesBefore,
+        { status: refused.status, body: refused.body, initiated: quidax.initiateCalls - initiateBefore });
+    }
+    const initiateBeforeId = quidax.initiateCalls;
+    const byWalletId = await buy({ walletId: victimWallet.id });
+    check('B97: a buy naming another customer\'s wallet id is refused (422, an unknown field) and no order is placed',
+      byWalletId.status === 422 && /walletId should not exist/.test(JSON.stringify(byWalletId.body)) && quidax.initiateCalls === initiateBeforeId, { status: byWalletId.status, body: byWalletId.body });
+    const victimAddressUsed = quidax.buyInits.some((i) => i.walletAddress === victimWallet.address)
+      || (await prisma.cryptoTradeTransaction.count({ where: { walletAddress: victimWallet.address, type: 'BUY_CRYPTO' } })) > 0
+      || (await prisma.quidaxRampQuote.count({ where: { walletAddress: victimWallet.address } })) > 0;
+    check('B97: the other customer\'s address never reached Quidax, a trade or a stored quote', !victimAddressUsed);
+
+    const ownSent = await buy({ walletAddress: `  ${kimWallet.address} ` });
+    const lastInit = quidax.buyInits[quidax.buyInits.length - 1];
+    const emptySent = await buy({ walletAddress: '' });
+    const emptyInit = quidax.buyInits[quidax.buyInits.length - 1];
+    check('B97: an old client that sends the buyer\'s own address (spaces ignored), or an empty one, still buys, delivered to that wallet',
+      ownSent.status === 201 && lastInit?.walletAddress === kimWallet.address && emptySent.status === 201 && emptyInit?.walletAddress === kimWallet.address,
+      { own: ownSent.status, empty: emptySent.status, ownBody: ownSent.body, emptyBody: emptySent.body });
+
+    const quote = await api('GET', '/crypto/trade-quote?action=buy&token=USDT&network=tron&amount=7000&currency=NGN', { token: kim.token });
+    check('B97: a buy quote is priced for the buyer\'s own wallet', quote.status === 200 && quidax.buyInits[quidax.buyInits.length - 1]?.walletAddress === kimWallet.address, { status: quote.status });
+
+    const evm = '0x52908400098527886E0F7030069857D2E4169EE7';
+    const { isOwnWalletAddress = () => null } = optionalDist('modules/crypto/lib/buy-destination');
+    check('B97: isOwnWalletAddress: EVM hex ignores case (checksum), other formats match exactly, blanks never match',
+      isOwnWalletAddress(evm.toLowerCase(), evm) && isOwnWalletAddress(` ${evm} `, evm) && !isOwnWalletAddress(evm.replace('7030', '7031'), evm)
+      && isOwnWalletAddress('TAbcDEF', 'TAbcDEF') && !isOwnWalletAddress('tabcdef', 'TAbcDEF') && !isOwnWalletAddress('', '') && !isOwnWalletAddress('  ', 'TAbc'));
+  });
+
+  await section('B27: no crypto sell fee (B111, D-014); network fee and price floor unchanged', async () => {
+    const settings = app.get(PlatformSettingsService);
+    await prisma.platformSetting.update({ where: { key: 'default' }, data: { cryptoSellFeePercent: 5, cryptoBuyFeePercent: 1 } });
+    settings.cache = null;
+    try {
+      const stored = (await api('GET', '/rates/NGN')).body?.data;
+      const rates = await api('GET', '/crypto/trade-rates', { token: alice.token });
+      check('B111: with a 5% sell fee in the settings row, the trade sell rate is the market rate as is (the buy fee still applies)',
+        rates.status === 200 && Number(stored?.sell) === 1580.25 && rates.body.data.sell === 1580.25 && Math.abs(rates.body.data.buy - 1600.5 * 1.01) < 1e-9,
+        { stored, rates: rates.body });
+      const overview = await api('GET', '/user/overview', { token: alice.token });
+      check('B111: the home overview sell rate carries no sell fee', overview.status === 200 && overview.body.data.exchangeRate?.sell === 1580.25, overview.body?.data?.exchangeRate);
+      const platform = await api('GET', '/platform/settings');
+      check('B111: the public settings report cryptoSellFeePercent 0 whatever the row holds (field kept for shipped apps); the buy fee is unchanged',
+        platform.status === 200 && platform.body.data.cryptoSellFeePercent === 0 && platform.body.data.cryptoBuyFeePercent === 1, platform.body?.data);
+      const quote = await api('GET', '/crypto/trade-quote?action=sell&token=USDT&network=tron&amount=10', { token: alice.token });
+      check('B111: the sell quote is Quidax\'s payout as is (10 x 1550 - 50), and minFiatAmount is that less exactly 1.5%, rounded down',
+        quote.status === 200 && quote.body.data.fiatAmountExact === '15450' && quote.body.data.minFiatAmount === '15218.25' && quote.body.data.priceTolerancePercent === '1.5',
+        quote.body);
+    } finally {
+      await prisma.platformSetting.update({ where: { key: 'default' }, data: { cryptoSellFeePercent: 0, cryptoBuyFeePercent: 0.5 } });
+      settings.cache = null;
+    }
+    const sales = await prisma.cryptoTradeTransaction.findMany({ where: { type: 'SELL_CRYPTO' }, select: { fee: true, platformFee: true, platformFeeUSD: true, networkFee: true } });
+    check('B111: every recorded sale stores 0 platform fee and 0 fee; the network fee is still recorded',
+      sales.length > 0 && sales.every((t) => t.fee.isZero() && t.platformFee.isZero() && t.platformFeeUSD.isZero()) && sales.some((t) => t.networkFee.greaterThan(0)),
+      sales.slice(0, 5).map((t) => ({ fee: String(t.fee), platformFee: String(t.platformFee), networkFee: String(t.networkFee) })));
+    const column = await prisma.$queryRaw`SELECT column_default FROM information_schema.columns WHERE table_name = 'platform_settings' AND column_name = 'crypto_sell_fee_percent'`;
+    check('B111: the crypto_sell_fee_percent column is kept, defaulting to 0', column.length === 1 && /^0(\.0+)?$/.test(String(column[0].column_default)), column);
+  });
+
+  await section('B27: Quidax\'s own text never reaches the client (B130)', async () => {
+    const { QuidaxService: RealQuidax, QUIDAX_CLIENT_ERROR_MESSAGE } = dist('services/quidax/quidax.service');
+    const qdx = app.get(QuidaxService);
+    await resetLimits();
+    const buyer = await signUpAndIn('qtx_b27e2e', 'ng_ngn');
+    const buy = () => api('POST', '/crypto/buy', { token: buyer.token, body: { idempotencyKey: randomUUID(), amount: 5000, token: 'USDT', network: 'tron', pin: PIN } });
+    const providerText = 'Provider internal note for ops@quidax.example 08031234567';
+    const logsBefore = capturedLogs.length;
+    const refused = await withPatched(qdx, 'initiateBuy', RealQuidax.prototype.initiateBuy, () => withPatched(qdx.client, 'post', async () => { throw { status: 400, message: { status: 'bad_request', message: providerText, data: null } }; }, buy));
+    const refusedLogs = capturedLogs.slice(logsBefore).join('\n');
+    check('B130: a Quidax refusal is a 502 with the generic message; Quidax\'s text is not in the answer',
+      refused.status === 502 && refused.body.message === QUIDAX_CLIENT_ERROR_MESSAGE && !/Provider internal note|quidax\.example|08031234567/.test(JSON.stringify(refused.body)), refused);
+    check('B130: the provider text is kept in the log, masked by redactForLog', /Quidax POST request failed \(400\): Provider internal note for \[email\] \[number\]/.test(refusedLogs) && !refusedLogs.includes('08031234567'), refusedLogs.slice(-600));
+    const invalid = await withPatched(qdx, 'initiateBuy', RealQuidax.prototype.initiateBuy, () => withPatched(qdx.client, 'post', async () => ({ status: 'error', message: providerText, data: null }), buy));
+    check('B130: an answer that is not "ok" (assertSuccess) is a 502 with the generic message, not Quidax\'s',
+      invalid.status === 502 && invalid.body.message === QUIDAX_CLIENT_ERROR_MESSAGE && !/Provider internal note/.test(JSON.stringify(invalid.body)), invalid);
+  });
+
+  await section('B27: error reports carry no personal data or Postgres row quotes (B134)', async () => {
+    const Sentry = require('@sentry/node');
+    const scrub = optionalDist('common/observability/sentry-scrub');
+    // A real CHECK violation through the app's own Prisma client: the pg adapter's cause.detail quotes the failing row.
+    const victim = await signUpAndIn('row_b27e2e', 'ng_ngn');
+    // A fresh error each time: Sentry never reports the same exception object twice.
+    const checkViolation = async () => {
+      try {
+        await prisma.userProfile.update({ where: { userId: victim.userId }, data: { identityVerifiedFirstName: 'Sentryleakname', identityVerifiedLastName: null, identityVerifiedName: null, address: '12 Leak Street 08031234567' } });
+        return null;
+      } catch (error) {
+        return error;
+      }
+    };
+    const dbError = await checkViolation();
+    check('B134 (harness): a CHECK violation\'s cause.detail quotes the whole failing row', /Failing row contains \(.*Sentryleakname/.test(String(dbError?.cause?.detail)), dbError && { name: dbError.name, cause: dbError.cause && Object.keys(dbError.cause) });
+
+    // Sentry's own pipeline (client, integrations, normalisation, envelope), with a transport that only records.
+    const report = async (error, options) => {
+      const bodies = [];
+      const transport = (transportOptions) => Sentry.createTransport(transportOptions, async (request) => {
+        bodies.push(typeof request.body === 'string' ? request.body : Buffer.from(request.body).toString('utf8'));
+        return { statusCode: 200 };
+      });
+      const client = new Sentry.NodeClient({ dsn: 'https://public@sentry.e2e.invalid/1', transport, stackParser: Sentry.defaultStackParser, integrations: [Sentry.linkedErrorsIntegration(), Sentry.extraErrorDataIntegration({ depth: 6 })], normalizeDepth: 8, sendClientReports: false, ...options });
+      const scope = new Sentry.Scope();
+      scope.setClient(client);
+      client.init();
+      scope.setUser({ id: victim.userId, email: victim.email, ip_address: '10.9.8.7' });
+      scope.setExtra('profile', { phoneNumber: '+2348031234567', firstName: 'Sentryleakname', note: `call 08031234567 or ${victim.email}` });
+      scope.addBreadcrumb({ category: 'http', message: `GET /api/pay/search?email=${victim.email}`, data: { url: `https://api.e2e/x?phone=08031234567`, detail: 'Failing row contains (Sentryleakname)' } });
+      scope.captureException(error);
+      await client.flush(2_000);
+      await client.close(0);
+      return bodies.join('\n');
+    };
+    const leaks = /Failing row contains \([^[]|Sentryleakname|08031234567|2348031234567|10\.9\.8\.7|@e2e\.tencoinx\.test/;
+    const unscrubbed = await report(await checkViolation(), {});
+    check('B134 (control): without the scrubber, Sentry\'s report carries the failing row and the personal extras', unscrubbed.length > 0 && /Failing row contains \(/.test(unscrubbed) && /Sentryleakname/.test(unscrubbed), unscrubbed.slice(0, 400));
+    const scrubbed = scrub.SENTRY_PRIVACY_OPTIONS ? await report(await checkViolation(), { ...scrub.SENTRY_PRIVACY_OPTIONS }) : '';
+    check('B134: with SENTRY_PRIVACY_OPTIONS the same report is sent, still naming the constraint, without the row, names, phone, email or IP',
+      scrubbed.length > 0 && /violates check constraint/.test(scrubbed) && scrubbed.includes(victim.userId) && !leaks.test(scrubbed) && !/"detail"/.test(scrubbed),
+      (scrubbed.match(leaks) ?? []).concat(scrubbed.slice(0, 300)));
+
+    const event = {
+      event_id: 'e', type: undefined,
+      exception: { values: [{ type: 'Error', value: 'duplicate key value violates unique constraint "users_phone_key"\nKey (phone)=(+2348031234567) already exists.', stacktrace: { frames: [{ function: 'f', vars: { pin: '1234', phone: '0803' } }] } }] },
+      request: { method: 'POST', url: 'https://api.e2e/api/auth/signin?email=a%40b.co', data: { password: 'x', pin: '1234' }, query_string: 'email=a@b.co', cookies: { s: 'c' }, headers: { authorization: 'Bearer abc', 'x-ramp-signature': 'sig', 'user-agent': 'UA', cookie: 'c=1' } },
+      contexts: { os: { name: 'Darwin' }, Error: { cause: { detail: 'Failing row contains (x)', where: 'PL/pgSQL', code: '23514', nested: { deep: { phone_number: '+234' } } } } },
+      extra: { list: [{ email: 'a@b.co' }, 'ring 08031234567'] },
+      user: { id: 'u1', email: 'a@b.co', ip_address: '1.2.3.4' },
+    };
+    const before = JSON.stringify(event);
+    const out = scrub.scrubSentryEvent?.(event) ?? {};
+    const text = JSON.stringify(out);
+    check('B134: scrubSentryEvent is pure and drops detail/where, masks personal keys and values, cuts "Key (…)=(…)" values, strips the request body, cookies, query and auth headers, keeps the user id only and frame vars',
+      JSON.stringify(event) === before
+      && !/2348031234567|08031234567|a@b\.co|a%40b|1\.2\.3\.4|Bearer|"sig"|"password"|"1234"|Failing row|PL\/pgSQL|"\+234"/.test(text)
+      && out.exception?.values?.[0]?.value?.endsWith('Key (phone)=([redacted])') && out.request?.url === 'https://api.e2e/api/auth/signin' && out.request?.headers?.['user-agent'] === 'UA'
+      && out.request?.data === undefined && out.request?.cookies === undefined && JSON.stringify(out.user) === '{"id":"u1"}' && out.contexts?.os?.name === 'Darwin' && out.contexts?.Error?.cause?.code === '23514'
+      && out.exception?.values?.[0]?.stacktrace?.frames?.[0]?.vars === undefined && out.exception?.values?.[0]?.stacktrace?.frames?.[0]?.function === 'f',
+      out);
+    let deep = { leaf: 'deepestleafvalue' };
+    for (let i = 0; i < 40; i++) deep = { next: deep };
+    const crumb = scrub.scrubSentryBreadcrumb?.({ message: 'sent to a@b.co', data: { url: 'https://x/y?phone=08031234567#f', detail: 'Failing row contains (z)', deep } });
+    check('B134: scrubSentryBreadcrumb masks the message, drops detail, strips the URL query, and bounds depth',
+      crumb?.message === 'sent to [email]' && crumb?.data?.url === 'https://x/y' && !('detail' in (crumb?.data ?? { detail: 1 })) && !JSON.stringify(crumb).includes('deepestleafvalue') && JSON.stringify(crumb).includes('[redacted]'), crumb);
   });
 
   await section('Database errors never reach the client', async () => {

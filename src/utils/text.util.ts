@@ -45,10 +45,17 @@ const MAX_LOGGED_LENGTH = 200;
  */
 export function redactForLog(value: unknown): string {
   const text = typeof value === 'string' ? value : errorText(value);
+  return maskPersonalText(text).slice(0, MAX_LOGGED_LENGTH);
+}
+
+/**
+ * `text` with emails, and digit runs long enough to be a phone, account, BVN or NIN number, masked; not shortened. The
+ * one masking rule for logs (redactForLog) and error reports (sentry-scrub.ts). O(length).
+ */
+export function maskPersonalText(text: string): string {
   return text
     .replace(/[^\s@"'<>]+@[^\s@"'<>]+/g, '[email]')
-    .replace(/\d{6,}/g, '[number]')
-    .slice(0, MAX_LOGGED_LENGTH);
+    .replace(/\d{6,}/g, '[number]');
 }
 
 /** The `message` of an error or a provider's JSON error body, which HttpClient nests one level deeper. */

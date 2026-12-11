@@ -5,6 +5,7 @@ import {
   Injectable,
   Logger,
   BadGatewayException,
+  HttpException,
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
@@ -26,7 +27,11 @@ import {
 } from './dto/crypto-trade.dto';
 import { CryptoTransactionHistoryQueryDto } from './dto/crypto-transaction.dto';
 import { formatCryptoTransactionHistoryItem } from './utils/crypto-transaction-history.util';
-import { applyPlatformFeeToRate } from './utils/trade-rate.util';
+import { applyBuyFeeToRate } from './utils/trade-rate.util';
+import {
+  BUY_DESTINATION_NOT_OWN,
+  isOwnWalletAddress,
+} from './lib/buy-destination';
 import {
   CryptoSaleState,
   CryptoTradeTransaction,
@@ -1201,13 +1206,16 @@ export class CryptoService {
       'NGN'
     ).toUpperCase();
     const rate = await this.exchangeRateService.getRate(currency);
-    const { cryptoBuyFeePercent, cryptoSellFeePercent } = req.platformSettings;
 
     return {
       data: {
         ...rate,
-        buy: applyPlatformFeeToRate(rate.buy, cryptoBuyFeePercent, 'buy'),
-        sell: applyPlatformFeeToRate(rate.sell, cryptoSellFeePercent, 'sell'),
+        buy: applyBuyFeeToRate(
+          rate.buy,
+          req.platformSettings.cryptoBuyFeePercent,
+        ),
+        // B111 (D-014): no sell fee. Quidax pays the customer's bank directly, so there is nothing to take one from.
+        sell: rate.sell,
       },
     };
   }
@@ -1238,8 +1246,11 @@ export class CryptoService {
     const requested = this.tradeAmount(payload.amount, true, 'Amount');
     this.assertWithinLimit(requested, cryptoBuyMin, cryptoBuyMax, currency);
 
-    const wallet = await this.ensureWallet(user, network);
-    const walletAddress = payload.walletAddress || wallet.address;
+    const walletAddress = await this.buyDestination(
+      user,
+      network,
+      payload.walletAddress,
+    );
 
     const idempotencyReference = this.getMerchantReference(
       userId,
@@ -1430,6 +1441,42 @@ export class CryptoService {
         paymentReference: confirmation.data.reference,
       },
     };
+  }
+
+  /**
+   * B97 (D-014): the address a buy is delivered to: the caller's own wallet on `network`, found by user id and chain
+   * (created on first use, as for a quote, B74). Never an address from the request. A client that still sends
+   * `walletAddress` must name that same wallet, or the buy is refused (400) before any Quidax order is placed; an empty
+   * one is treated as absent. A wallet we cannot set up is a clear 503, not a generic 500.
+   */
+  private async buyDestination(
+    user: User,
+    network: string,
+    sentAddress: string | undefined,
+  ): Promise<string> {
+    let wallet: CryptoWallet;
+    try {
+      wallet = await this.ensureWallet(user, network);
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      this.logger.error(
+        `Buy refused: no ${network} wallet could be set up: ${redactForLog(error)}`,
+      );
+      throw new ServiceUnavailableException(
+        `We could not set up your ${network} wallet to receive this purchase. Please try again shortly.`,
+      );
+    }
+    if (!wallet.address.trim()) {
+      this.logger.error(`Buy refused: wallet ${wallet.id} has no address`);
+      throw new ServiceUnavailableException(
+        `Your ${network} wallet is not ready to receive this purchase. Please contact support.`,
+      );
+    }
+    const named = sentAddress?.trim();
+    if (named && !isOwnWalletAddress(named, wallet.address)) {
+      throw new BadRequestException(BUY_DESTINATION_NOT_OWN);
+    }
+    return wallet.address;
   }
 
   /**

@@ -58,15 +58,24 @@ interface QuidaxConfig {
 const ON_RAMP_LOOKUP_TIMEOUT_MS = 7_000;
 
 /**
+ * B130: what the client is told when Quidax refuses or answers badly. Quidax's own wording never reaches the client (it
+ * is the provider's text, and anything it echoes); it is kept only in a redactForLog log line.
+ */
+export const QUIDAX_CLIENT_ERROR_MESSAGE =
+  'Our trading partner could not process this request. Please try again shortly.';
+
+/**
  * A Quidax call that failed. `providerStatus` is Quidax's HTTP status when it answered (undefined for a network error or
- * a timeout), so a caller can tell a definite refusal from an unclear outcome. Still a 502 to the client by default.
+ * a timeout), so a caller can tell a definite refusal from an unclear outcome. `providerMessage` is Quidax's own text,
+ * for matching a documented refusal (addOffRampBankAccount) only: never sent to the client, and logged only through
+ * redactForLog. Still a 502 to the client by default, with the generic QUIDAX_CLIENT_ERROR_MESSAGE (B130).
  */
 export class QuidaxRequestError extends BadGatewayException {
   constructor(
-    message: string,
+    readonly providerMessage: string,
     readonly providerStatus: number | undefined,
   ) {
-    super(message);
+    super(QUIDAX_CLIENT_ERROR_MESSAGE);
   }
 }
 
@@ -362,7 +371,7 @@ export class QuidaxService {
       if (
         error instanceof QuidaxRequestError &&
         error.providerStatus === 400 &&
-        /name does not match/i.test(error.message)
+        /name does not match/i.test(error.providerMessage)
       ) {
         throw new QuidaxNameMismatchException();
       }
@@ -478,10 +487,11 @@ export class QuidaxService {
       response.data === null ||
       response.data === undefined
     ) {
+      // B130: Quidax's text goes to the log, masked; the client gets the generic message.
       const message =
         response?.message || 'Quidax returned an invalid response';
       this.logger.error(`Quidax response invalid: ${redactForLog(message)}`);
-      throw new BadGatewayException(message);
+      throw new BadGatewayException(QUIDAX_CLIENT_ERROR_MESSAGE);
     }
   }
 

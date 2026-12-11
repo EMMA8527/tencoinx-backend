@@ -31,12 +31,20 @@ export class BuyCryptoDto {
   @IsNotEmpty()
   network: string;
 
+  /**
+   * B97 (D-014): kept only so an old client that sends it is not refused as an unknown field. A buy is always delivered
+   * to the caller's own wallet on `network`, found on the server; this field never chooses the destination.
+   */
   @ApiProperty({
     required: false,
-    description: "Defaults to the user's wallet on the selected network",
+    deprecated: true,
+    description:
+      "Deprecated; leave it out. A buy is always delivered to the caller's own TenCoinX wallet on the selected network. " +
+      "If sent, it must be that wallet's address; any other address is refused (400). To send crypto elsewhere, withdraw it.",
   })
   @IsString()
   @IsOptional()
+  @MaxLength(256)
   walletAddress?: string;
 
   @ApiProperty()

@@ -52,11 +52,14 @@ const TRANSACTION_LIMIT_FIELDS = [
 ] as const;
 
 /** Percentages of the transaction amount. */
-const FEE_FIELDS = [
-  'fiatWithdrawFeePercent',
-  'cryptoBuyFeePercent',
-  'cryptoSellFeePercent',
-] as const;
+const FEE_FIELDS = ['fiatWithdrawFeePercent', 'cryptoBuyFeePercent'] as const;
+
+/**
+ * B111 (D-014): there is no crypto sell fee. Quidax pays the customer's bank directly, so the platform has nothing to take
+ * a fee from. `platform_settings.crypto_sell_fee_percent` is kept (the admin shows it; expand/contract, AGENTS.md §8),
+ * but it is never read: the public status always reports 0, so a shipped app that reads the field shows no fee.
+ */
+export const CRYPTO_SELL_FEE_PERCENT = 0;
 
 const FLAG_FIELDS = [
   ...PLATFORM_FEATURES,
@@ -70,7 +73,9 @@ export type PlatformStatus = Pick<
   PlatformSetting,
   (typeof FLAG_FIELDS)[number]
 > &
-  Record<(typeof NUMBER_FIELDS)[number], number>;
+  Record<(typeof NUMBER_FIELDS)[number], number> & {
+    cryptoSellFeePercent: typeof CRYPTO_SELL_FEE_PERCENT;
+  };
 
 @Injectable()
 export class PlatformSettingsService {
@@ -136,6 +141,7 @@ export class PlatformSettingsService {
       ...Object.fromEntries(
         NUMBER_FIELDS.map((field) => [field, record[field].toNumber()]),
       ),
+      cryptoSellFeePercent: CRYPTO_SELL_FEE_PERCENT,
     } as PlatformStatus;
   }
 }

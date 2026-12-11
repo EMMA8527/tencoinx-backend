@@ -29,7 +29,7 @@ import { ExchangeRateService } from 'src/services/exchange-rate/exchange-rate.se
 import { formatMoney, parseMoney } from 'src/utils/money.util';
 import { PayService } from '../pay/pay.service';
 import { CryptoService } from '../crypto/crypto.service';
-import { applyPlatformFeeToRate } from '../crypto/utils/trade-rate.util';
+import { applyBuyFeeToRate } from '../crypto/utils/trade-rate.util';
 import { PinAttemptService } from '../../common/security/pin-attempts.service';
 
 @Injectable()
@@ -127,16 +127,12 @@ export class UserService {
           rate && usdToLocal
             ? {
                 usdToLocal,
-                buy: applyPlatformFeeToRate(
+                buy: applyBuyFeeToRate(
                   rate.buy,
                   req.platformSettings.cryptoBuyFeePercent,
-                  'buy',
                 ),
-                sell: applyPlatformFeeToRate(
-                  rate.sell,
-                  req.platformSettings.cryptoSellFeePercent,
-                  'sell',
-                ),
+                // B111 (D-014): no sell fee; Quidax pays the customer's bank directly.
+                sell: rate.sell,
                 formatted: `1 USDT = ${fiat.symbol}${formattedRate}`,
                 usdFormatted: `1 USD = ${fiat.symbol}${formattedRate} ${fiat.currency}`,
                 updatedAt: rate.syncedAt,

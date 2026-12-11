@@ -677,7 +677,7 @@ CREATE TABLE "platform_settings" (
     "card_withdraw_max" DECIMAL(20,2) NOT NULL DEFAULT 5000,
     "fiat_withdraw_fee_percent" DECIMAL(7,4) NOT NULL DEFAULT 1.5,
     "crypto_buy_fee_percent" DECIMAL(7,4) NOT NULL DEFAULT 0.5,
-    "crypto_sell_fee_percent" DECIMAL(7,4) NOT NULL DEFAULT 0.5,
+    "crypto_sell_fee_percent" DECIMAL(7,4) NOT NULL DEFAULT 0,
     "flutterwave_base_url" TEXT,
     "flutterwave_secret_key" TEXT,
     "flutterwave_webhook_secret" TEXT,

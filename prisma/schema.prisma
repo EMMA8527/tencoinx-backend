@@ -1092,9 +1092,11 @@ model PlatformSetting {
 
   // Fees — percentages of the transaction amount, charged on top of it
   fiatWithdrawFeePercent Decimal @default(1.5) @map("fiat_withdraw_fee_percent") @db.Decimal(7, 4)
-  // Platform fee on crypto buy and sell, as a percentage of the fiat amount
+  // Platform fee on crypto buy, as a percentage of the fiat amount
   cryptoBuyFeePercent    Decimal @default(0.5) @map("crypto_buy_fee_percent") @db.Decimal(7, 4)
-  cryptoSellFeePercent   Decimal @default(0.5) @map("crypto_sell_fee_percent") @db.Decimal(7, 4)
+  // B111 (D-014): there is no sell fee (Quidax pays the customer's bank directly). Kept for the admin (expand/contract);
+  // the backend never reads it and reports 0 (CRYPTO_SELL_FEE_PERCENT).
+  cryptoSellFeePercent   Decimal @default(0) @map("crypto_sell_fee_percent") @db.Decimal(7, 4)
 
   // API keys — never returned by public endpoints
   // FlutterWave
