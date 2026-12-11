@@ -12,23 +12,40 @@ import {
 import { Type } from 'class-transformer';
 
 export class BuyCryptoDto {
+  @ApiProperty({
+    description: 'One per buy; the same key again replays the first answer.',
+  })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(128)
   idempotencyKey: string;
 
+  /**
+   * The fiat amount, in the wallet currency, as a JSON number (shipped apps send one). Safe as a number at this boundary:
+   * class-validator refuses NaN and Infinity, and the service turns it into a Decimal once (tradeAmount, via
+   * parseDecimal, which reads the number's shortest round-trip text, so 5000.1 is exactly 5000.1), then refuses anything
+   * not greater than zero, with more than 2 decimal places, or outside cryptoBuyMin..cryptoBuyMax. A value a client
+   * computed with float noise (300.00000000000006) is refused, never rounded. It is never used as a float afterwards.
+   */
   @ApiProperty()
   @IsNumber()
   @IsNotEmpty()
   amount: number;
 
-  @ApiProperty()
+  @ApiProperty({ example: 'USDT' })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(64)
   token: string;
 
-  @ApiProperty()
+  @ApiProperty({
+    description:
+      "The network's OpenXSwitch slug (preferred) or a name only one network answers to.",
+    example: 'tron',
+  })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(100)
   network: string;
 
   /**

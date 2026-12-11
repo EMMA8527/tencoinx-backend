@@ -5556,16 +5556,21 @@ async function main() {
       || (await prisma.quidaxRampQuote.count({ where: { walletAddress: victimWallet.address } })) > 0;
     check('B97: the other customer\'s address never reached Quidax, a trade or a stored quote', !victimAddressUsed);
 
-    const ownSent = await buy({ walletAddress: `  ${kimWallet.address} ` });
-    const lastInit = quidax.buyInits[quidax.buyInits.length - 1];
-    const emptySent = await buy({ walletAddress: '' });
-    const emptyInit = quidax.buyInits[quidax.buyInits.length - 1];
-    check('B97: an old client that sends the buyer\'s own address (spaces ignored), or an empty one, still buys, delivered to that wallet',
-      ownSent.status === 201 && lastInit?.walletAddress === kimWallet.address && emptySent.status === 201 && emptyInit?.walletAddress === kimWallet.address,
-      { own: ownSent.status, empty: emptySent.status, ownBody: ownSent.body, emptyBody: emptySent.body });
+    // B27.1: each request's own orders, counted, so a check never reads an order some other request placed.
+    const ordersOf = async (request) => {
+      const before = quidax.buyInits.length;
+      const response = await request();
+      return { response, orders: quidax.buyInits.slice(before) };
+    };
+    const own = await ordersOf(() => buy({ walletAddress: `  ${kimWallet.address} ` }));
+    const empty = await ordersOf(() => buy({ walletAddress: '' }));
+    check('B97: an old client that sends the buyer\'s own address (spaces ignored), or an empty one, still buys: exactly one order each, delivered to that wallet',
+      own.response.status === 201 && own.orders.length === 1 && own.orders[0].walletAddress === kimWallet.address
+      && empty.response.status === 201 && empty.orders.length === 1 && empty.orders[0].walletAddress === kimWallet.address,
+      { own: own.response.status, empty: empty.response.status, ownOrders: own.orders.length, emptyOrders: empty.orders.length, ownBody: own.response.body, emptyBody: empty.response.body });
 
-    const quote = await api('GET', '/crypto/trade-quote?action=buy&token=USDT&network=tron&amount=7000&currency=NGN', { token: kim.token });
-    check('B97: a buy quote is priced for the buyer\'s own wallet', quote.status === 200 && quidax.buyInits[quidax.buyInits.length - 1]?.walletAddress === kimWallet.address, { status: quote.status });
+    const quoted = await ordersOf(() => api('GET', '/crypto/trade-quote?action=buy&token=USDT&network=tron&amount=7000&currency=NGN', { token: kim.token }));
+    check('B97: a buy quote places exactly one order, priced for the buyer\'s own wallet', quoted.response.status === 200 && quoted.orders.length === 1 && quoted.orders[0].walletAddress === kimWallet.address, { status: quoted.response.status, orders: quoted.orders.length });
 
     const evm = '0x52908400098527886E0F7030069857D2E4169EE7';
     const { isOwnWalletAddress = () => null } = optionalDist('modules/crypto/lib/buy-destination');
@@ -5576,6 +5581,8 @@ async function main() {
 
   await section('B27: no crypto sell fee (B111, D-014); network fee and price floor unchanged', async () => {
     const settings = app.get(PlatformSettingsService);
+    // B27.1: put back exactly what the row held before this section, whatever that was.
+    const savedFees = await prisma.platformSetting.findUniqueOrThrow({ where: { key: 'default' }, select: { cryptoSellFeePercent: true, cryptoBuyFeePercent: true } });
     await prisma.platformSetting.update({ where: { key: 'default' }, data: { cryptoSellFeePercent: 5, cryptoBuyFeePercent: 1 } });
     settings.cache = null;
     try {
@@ -5593,10 +5600,27 @@ async function main() {
       check('B111: the sell quote is Quidax\'s payout as is (10 x 1550 - 50), and minFiatAmount is that less exactly 1.5%, rounded down',
         quote.status === 200 && quote.body.data.fiatAmountExact === '15450' && quote.body.data.minFiatAmount === '15218.25' && quote.body.data.priceTolerancePercent === '1.5',
         quote.body);
+      // B27.1: the sell fee in effect in the row the app reads (getRecord, uncached), and the rate the client gets is the
+      // market sell rate, exactly. On a build that still applied the fee (1a1e521) the rate is 7.5% lower.
+      await prisma.platformSetting.update({ where: { key: 'default' }, data: { cryptoSellFeePercent: 7.5 } });
+      settings.cache = null;
+      const rowFee = (await settings.getRecord()).cryptoSellFeePercent;
+      const marketSell = Number((await api('GET', '/rates/NGN')).body?.data?.sell);
+      settings.cache = null;
+      const clientRates = await api('GET', '/crypto/trade-rates', { token: alice.token });
+      const clientOverview = await api('GET', '/user/overview', { token: alice.token });
+      check('B111 (B27.1): with crypto_sell_fee_percent 7.5 in the settings row the app reads, the sell rate the client gets (trade rates and home overview) equals the market sell rate exactly',
+        String(rowFee) === '7.5' && Number.isFinite(marketSell) && marketSell > 0
+        && clientRates.status === 200 && clientRates.body.data.sell === marketSell && clientOverview.status === 200 && clientOverview.body.data.exchangeRate?.sell === marketSell,
+        { rowFee: String(rowFee), market: marketSell, rates: clientRates.body?.data?.sell, overview: clientOverview.body?.data?.exchangeRate?.sell });
     } finally {
-      await prisma.platformSetting.update({ where: { key: 'default' }, data: { cryptoSellFeePercent: 0, cryptoBuyFeePercent: 0.5 } });
+      await prisma.platformSetting.update({ where: { key: 'default' }, data: savedFees });
       settings.cache = null;
     }
+    const restoredFees = await prisma.platformSetting.findUniqueOrThrow({ where: { key: 'default' }, select: { cryptoSellFeePercent: true, cryptoBuyFeePercent: true } });
+    check('B111 (B27.1): the fees the row held before this section are restored exactly',
+      restoredFees.cryptoSellFeePercent.equals(savedFees.cryptoSellFeePercent) && restoredFees.cryptoBuyFeePercent.equals(savedFees.cryptoBuyFeePercent),
+      { before: { sell: String(savedFees.cryptoSellFeePercent), buy: String(savedFees.cryptoBuyFeePercent) }, after: { sell: String(restoredFees.cryptoSellFeePercent), buy: String(restoredFees.cryptoBuyFeePercent) } });
     const sales = await prisma.cryptoTradeTransaction.findMany({ where: { type: 'SELL_CRYPTO' }, select: { fee: true, platformFee: true, platformFeeUSD: true, networkFee: true } });
     check('B111: every recorded sale stores 0 platform fee and 0 fee; the network fee is still recorded',
       sales.length > 0 && sales.every((t) => t.fee.isZero() && t.platformFee.isZero() && t.platformFeeUSD.isZero()) && sales.some((t) => t.networkFee.greaterThan(0)),
@@ -5690,6 +5714,266 @@ async function main() {
     const crumb = scrub.scrubSentryBreadcrumb?.({ message: 'sent to a@b.co', data: { url: 'https://x/y?phone=08031234567#f', detail: 'Failing row contains (z)', deep } });
     check('B134: scrubSentryBreadcrumb masks the message, drops detail, strips the URL query, and bounds depth',
       crumb?.message === 'sent to [email]' && crumb?.data?.url === 'https://x/y' && !('detail' in (crumb?.data ?? { detail: 1 })) && !JSON.stringify(crumb).includes('deepestleafvalue') && JSON.stringify(crumb).includes('[redacted]'), crumb);
+  });
+
+  await section('B27.1: masking is linear and bounded (log redaction, error reports)', async () => {
+    const { Worker } = require('node:worker_threads');
+    /**
+     * Times `fn(input)` from a dist module in a worker thread, so a build whose masking is quadratic cannot hang the run:
+     * the worker is stopped after `limitMs`. The input is built in the worker (`repeat` copies of `unit`).
+     */
+    const timeInWorker = (file, fn, unit, repeat, limitMs = 5_000) => new Promise((resolve) => {
+      const worker = new Worker(`
+        const { parentPort, workerData } = require('node:worker_threads');
+        let mod; try { mod = require(workerData.file); } catch { mod = {}; }
+        const fn = mod[workerData.fn];
+        if (typeof fn !== 'function') parentPort.postMessage({ missing: true });
+        else {
+          const input = workerData.unit.repeat(workerData.repeat);
+          const started = process.hrtime.bigint();
+          const out = fn(input);
+          parentPort.postMessage({ ms: Number(process.hrtime.bigint() - started) / 1e6, outLength: String(out).length, inLength: input.length });
+        }`, { eval: true, workerData: { file: path.join(ROOT, 'dist', file), fn, unit, repeat } });
+      const timer = setTimeout(() => { worker.terminate(); resolve({ timedOut: true }); }, limitMs);
+      worker.once('message', (message) => { clearTimeout(timer); worker.terminate(); resolve(message); });
+      worker.once('error', (error) => { clearTimeout(timer); resolve({ error: String(error) }); });
+    });
+    const MB = 1_000_000;
+    const fast = (r) => typeof r.ms === 'number' && r.ms < 100;
+    const masked = await timeInWorker('utils/text.util', 'maskPersonalText', 'a', MB);
+    check('B27.1: maskPersonalText of 1 MB with no whitespace and no "@" finishes in under 100 ms (it was O(n²): 2.5 s at 40 KB)', fast(masked) && masked.outLength === MB, masked);
+    const maskedDigits = await timeInWorker('utils/text.util', 'maskPersonalText', 'ab1@', MB / 4);
+    check('B27.1: maskPersonalText of 1 MB of "ab1@" runs finishes in under 100 ms', fast(maskedDigits), maskedDigits);
+    // 10 MB of "a@a " is ~400 ms to mask even with linear patterns, so these two only pass if the input is bounded first.
+    const redacted = await timeInWorker('utils/text.util', 'redactForLog', 'a', MB);
+    const redactedLarge = await timeInWorker('utils/text.util', 'redactForLog', 'a@a ', (10 * MB) / 4);
+    check('B27.1: redactForLog of 1 MB, and of 10 MB of short emails, finishes in under 100 ms (bounded before masking) and returns at most 200 characters',
+      fast(redacted) && redacted.outLength <= 200 && fast(redactedLarge) && redactedLarge.outLength <= 200, { redacted, redactedLarge });
+    const scrubbed = await timeInWorker('common/observability/sentry-scrub', 'scrubText', 'a@a ', (10 * MB) / 4);
+    const scrubbedKeys = await timeInWorker('common/observability/sentry-scrub', 'scrubText', 'Key (', MB / 5);
+    check('B27.1: the error-report scrub of a 10 MB string of short emails, and of 1 MB of "Key (", finishes in under 100 ms and keeps at most ~10 KB',
+      // Bounded at 4,096 before masking; the shortest email (3 characters) becomes "[email]" (7), so at most ~2.4x that.
+      fast(scrubbed) && scrubbed.outLength <= 10_000 && fast(scrubbedKeys) && scrubbedKeys.outLength <= 10_000, { scrubbed, scrubbedKeys });
+
+    const { maskPersonalText = () => null, redactForLog } = optionalDist('utils/text.util');
+    // The B27 pattern, as a reference: the linear one must mask exactly what it masked.
+    const reference = (text) => text.replace(/[^\s@"'<>]+@[^\s@"'<>]+/g, '[email]').replace(/\d{6,}/g, '[number]');
+    const alphabet = ['a', 'Z', '1', '9', '@', '@', ' ', '\n', '\t', '"', "'", '<', '>', '.', '-', 'é', '😀'];
+    let seed = 20261211;
+    const random = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+    let differing = null;
+    for (let i = 0; i < 20_000 && !differing; i++) {
+      let text = '';
+      for (let j = Math.floor(random() * 30); j > 0; j--) text += alphabet[Math.floor(random() * alphabet.length)];
+      if (maskPersonalText(text) !== reference(text)) differing = { text, got: maskPersonalText(text), want: reference(text) };
+    }
+    check('B27.1: the linear email mask masks exactly what the B27 pattern did (20,000 random strings over an adversarial alphabet)', !differing, differing);
+    const cutEmail = redactForLog?.(`${'x'.repeat(790)} ada.obi@mail.example`);
+    const cutPhone = redactForLog?.(`${' '.repeat(796)}08031234567`);
+    check('B27.1: redactForLog never shows half an email or half a phone number cut at its bound',
+      typeof cutEmail === 'string' && !/ada|obi/.test(cutEmail) && typeof cutPhone === 'string' && !/0803/.test(cutPhone), { cutEmail, cutPhone });
+  });
+
+  await section('B27.1: error reports: key fragments, HTTP exchanges, every part of an event, fail closed (B134)', async () => {
+    const scrub = optionalDist('common/observability/sentry-scrub');
+    const options = scrub.SENTRY_PRIVACY_OPTIONS ?? {};
+    const PERSONAL = ['x-private-key', 'x-api-key', 'accessToken', 'refreshToken', 'fcmToken', 'newPassword', 'confirmPassword', 'transactionPin', 'newPin', 'otpCode', 'address', 'walletAddress', 'refundAddress', 'name', 'msisdn', 'mobile', 'to'];
+    const marked = Object.fromEntries(PERSONAL.map((key, i) => [key, `leakvalue${i}`]));
+    const safe = { chain: 'tron', network: 'trc20', status: 'failed', kind: 'buy', modelName: 'UserProfile' };
+    const event = { event_id: 'k1', extra: { ...marked, ...safe }, contexts: { custom: { nested: { ...marked } } }, breadcrumbs: [{ category: 'custom', data: { ...marked } }] };
+    const out = scrub.scrubSentryEvent?.(event) ?? {};
+    const notMasked = PERSONAL.filter((key) => out.extra?.[key] !== '[redacted]' || out.contexts?.custom?.nested?.[key] !== '[redacted]' || out.breadcrumbs?.[0]?.data?.[key] !== '[redacted]');
+    check('B27.1: personal keys are matched by fragment wherever they appear (extra, nested contexts, breadcrumb data): x-private-key, x-api-key, accessToken, refreshToken, fcmToken, newPassword, confirmPassword, transactionPin, newPin, otpCode, address, walletAddress, refundAddress, name, msisdn, mobile, to',
+      notMasked.length === 0 && !/leakvalue/.test(JSON.stringify(out)), { notMasked });
+    check('B27.1: safe keys are kept as they are (chain, network, status, kind, and the schema name modelName)',
+      Object.entries(safe).every(([key, value]) => out.extra?.[key] === value), out.extra);
+
+    const axiosError = {
+      message: 'Request failed with status code 400', name: 'AxiosError', code: 'ERR_BAD_REQUEST',
+      config: { url: 'https://ramp.example/api/v1/initiate', method: 'post', data: JSON.stringify({ customer: { first_name: 'Adaezeleak', last_name: 'Okonkwoleak', email: 'ada@mail.example' } }), headers: { 'x-private-key': 'sk_live_leak' } },
+      response: { status: 400, data: { message: 'bad', echo: { first_name: 'Adaezeleak' } } },
+    };
+    const axiosOut = scrub.scrubSentryEvent?.({ event_id: 'ax', contexts: { AxiosError: axiosError }, extra: { error: axiosError, raw: JSON.stringify({ first_name: 'Adaezeleak', last_name: 'Okonkwoleak', amount: 5000 }), form: 'first_name=Adaezeleak&last_name=Okonkwoleak&amount=5000' } }) ?? {};
+    const axiosText = JSON.stringify(axiosOut);
+    check('B27.1: an axios-shaped error loses its config (data with first_name/last_name, the x-private-key header) and response under contexts and extra; JSON and form text keeps only non-personal pairs',
+      !/Adaezeleak|Okonkwoleak|sk_live_leak|ada@mail/.test(axiosText) && axiosOut.contexts?.AxiosError?.code === 'ERR_BAD_REQUEST' && axiosOut.contexts?.AxiosError?.config === undefined
+      && axiosOut.extra?.error?.response === undefined && /"amount":5000/.test(axiosOut.extra?.raw ?? '') && /amount=5000/.test(axiosOut.extra?.form ?? ''),
+      axiosOut);
+
+    const full = scrub.scrubSentryEvent?.({
+      event_id: 'p3',
+      transaction: 'GET /api/pay/search?email=ada@mail.example',
+      tags: { email: 'ada@mail.example', route: '/api/x?phone=08031234567', release: 'r1', walletAddress: 'TLeakTagWallet' },
+      logentry: { message: 'signin for ada@mail.example', params: ['08031234567', { phone: 'p' }] },
+      exception: { values: [{ type: 'Error', value: 'x', mechanism: { type: 'generic', handled: true, data: { email: 'ada@mail.example', note: 'call 08031234567', handler: 'onRequest' } } }] },
+      breadcrumbs: [{ category: 'http', data: { url: 'https://x.example/y?a=1', 'http.query': 'phone=08031234567', 'http.fragment': 'frag-leak', method: 'GET', status_code: 200 } }],
+    }) ?? {};
+    const fullText = JSON.stringify(full);
+    const crumb = full.breadcrumbs?.[0]?.data ?? {};
+    check('B27.1: tags, logentry, transaction and exception mechanism data are scrubbed; breadcrumb http.query and http.fragment are dropped',
+      !/ada@mail|08031234567|TLeakTagWallet|frag-leak/.test(fullText) && full.tags?.email === '[redacted]' && full.tags?.release === 'r1' && full.transaction === 'GET /api/pay/search'
+      && full.logentry?.message === 'signin for [email]' && full.exception?.values?.[0]?.mechanism?.handled === true && full.exception?.values?.[0]?.mechanism?.data?.handler === 'onRequest'
+      && !('http.query' in crumb) && !('http.fragment' in crumb) && crumb.url === 'https://x.example/y' && crumb.status_code === 200,
+      full);
+
+    const transaction = options.beforeSendTransaction?.({
+      type: 'transaction', event_id: 't1', transaction: 'GET /api/x?email=ada@mail.example',
+      contexts: { trace: { trace_id: 'tr', span_id: 'sp', op: 'http.server', data: { 'url.full': 'https://api.example/x?phone=08031234567', 'http.query': 'phone=08031234567', 'http.target': '/x?email=ada@mail.example', 'http.route': '/x', 'http.request.header.authorization': 'Bearer leak' } } },
+      spans: [{ span_id: 's2', trace_id: 'tr', start_timestamp: 1, op: 'db.query', description: "SELECT * FROM users WHERE first_name = 'Sentryleakname'", data: { 'db.statement': "UPDATE users SET last_name = 'Sentryleakname'", 'db.system': 'postgresql' } }],
+      user: { id: 'u1', email: 'ada@mail.example' },
+    }, {});
+    const span = options.beforeSendSpan?.({ span_id: 's3', trace_id: 'tr', start_timestamp: 1, op: 'http.client', description: 'GET https://ramp.example/x?email=ada@mail.example', data: { 'url.full': 'https://ramp.example/x?email=ada@mail.example#f', 'url.query': 'email=ada@mail.example', 'http.response.status_code': 400 } });
+    const log = options.beforeSendLog?.({ level: 'info', message: 'signin ada@mail.example 08031234567', attributes: { 'user.email': 'ada@mail.example', 'user.id': 'u1', 'http.request.body': 'pin=1234' } });
+    const hooksText = JSON.stringify({ transaction, span, log });
+    check('B27.1: beforeSendTransaction, beforeSendSpan and beforeSendLog scrub span, transaction and log attributes (url.full without query, http.query dropped, SQL literals removed, header and body attributes dropped)',
+      transaction && span && log && !/ada@mail|08031234567|Sentryleakname|Bearer leak|pin=1234/.test(hooksText)
+      && transaction.contexts?.trace?.data?.['url.full'] === 'https://api.example/x' && transaction.contexts?.trace?.data?.['http.route'] === '/x' && !('http.query' in (transaction.contexts?.trace?.data ?? { 'http.query': 1 }))
+      && transaction.contexts?.trace?.span_id === 'sp' && transaction.spans?.[0]?.data?.['db.system'] === 'postgresql' && /first_name = '\?'/.test(transaction.spans?.[0]?.description ?? '')
+      && JSON.stringify(transaction.user) === '{"id":"u1"}' && span.description === 'GET https://ramp.example/x' && span.data?.['http.response.status_code'] === 400
+      && log.attributes?.['user.id'] === 'u1' && log.attributes?.['user.email'] === '[redacted]',
+      { transaction, span, log });
+
+    const rowCut = scrub.scrubText?.('new row violates check constraint "c"\nFailing row contains (id, Ada, Obi\nleaksurname 0803, x).\nmore');
+    const keyCut = scrub.scrubText?.('duplicate key value violates unique constraint "users_email_idx"\nKey (lower(email::text))=(ada@x.co\nleaktail) already exists.');
+    check('B27.1: the Postgres value cuts run to the end of the text (a value with a newline leaks nothing) and handle an expression index',
+      rowCut?.endsWith('Failing row contains ([redacted])') && !/leaksurname|0803|Obi/.test(rowCut ?? '') && keyCut?.endsWith('Key (lower(email::text))=([redacted])') && !/leaktail|ada@/.test(keyCut ?? ''),
+      { rowCut, keyCut });
+
+    const throwing = () => { const record = {}; Object.defineProperty(record, 'boom', { enumerable: true, get() { throw new Error('getter'); } }); return record; };
+    const logsBefore = capturedLogs.length;
+    const droppedEvent = options.beforeSend?.({ event_id: 'f1', extra: throwing() }, {});
+    const droppedTransaction = options.beforeSendTransaction?.({ type: 'transaction', event_id: 'f2', extra: throwing() }, {});
+    const droppedCrumb = options.beforeBreadcrumb?.({ message: 'm', data: throwing() });
+    const droppedLog = options.beforeSendLog?.({ level: 'info', message: 'm', attributes: throwing() });
+    const bareSpan = options.beforeSendSpan?.({ span_id: 'f5', trace_id: 'tr', start_timestamp: 1, description: 'GET https://x/?leak=1', data: throwing() });
+    const failLogs = capturedLogs.slice(logsBefore).join('\n');
+    check('B27.1: every hook fails closed: an event, transaction, breadcrumb or log whose scrub throws is dropped (null); a span keeps only its ids and timing; the failure is logged',
+      droppedEvent === null && droppedTransaction === null && droppedCrumb === null && droppedLog === null
+      && bareSpan?.span_id === 'f5' && bareSpan?.description === undefined && JSON.stringify(bareSpan?.data) === '{}' && /Sentry event dropped: the privacy scrub failed/.test(failLogs),
+      { droppedEvent, droppedTransaction, droppedCrumb, droppedLog, bareSpan, failLogs: failLogs.slice(0, 300) });
+
+  });
+
+  await section('B27.1: buys are placed on the wallet\'s own network, never with a memo; bounded fields; clean errors and logs', async () => {
+    const { QuidaxService: RealQuidax, QUIDAX_CLIENT_ERROR_MESSAGE } = dist('services/quidax/quidax.service');
+    const { BUY_NETWORK_UNAVAILABLE = 'missing', BUY_MEMO_WALLET_UNSUPPORTED = 'missing' } = optionalDist('modules/crypto/lib/buy-destination');
+    const { ServiceUnavailableException } = require('@nestjs/common');
+    const qdx = app.get(QuidaxService);
+    await resetLimits();
+    const nia = await signUpAndIn('nia_b271e2e', 'ng_ngn');
+    const buy = (extra = {}) => api('POST', '/crypto/buy', { token: nia.token, body: { idempotencyKey: randomUUID(), amount: 5000, token: 'USDT', network: 'tron', pin: PIN, ...extra } });
+    const quote = (network) => api('GET', `/crypto/trade-quote?action=buy&token=USDT&network=${encodeURIComponent(network)}&amount=7000&currency=NGN`, { token: nia.token });
+    const niaTrades = () => prisma.cryptoTradeTransaction.count({ where: { userId: nia.userId, type: 'BUY_CRYPTO' } });
+    const ordersOfBuy = async (request) => {
+      const before = quidax.buyInits.length;
+      const response = await request();
+      return { response, orders: quidax.buyInits.slice(before) };
+    };
+
+    // The order Quidax would receive, through the real initiateBuy (its HTTP post captured, then refused so nothing is kept).
+    const posted = [];
+    const capturePost = async (route, body) => { posted.push(body); throw { status: 400, message: { status: 'bad_request', message: 'stop here', data: null } }; };
+    const first = await buy();
+    const niaWallet = await prisma.cryptoWallet.findUniqueOrThrow({ where: { userId_chain: { userId: nia.userId, chain: 'tron' } } });
+    await prisma.cryptoWallet.update({ where: { id: niaWallet.id }, data: { address: `  ${niaWallet.address}\t` } });
+    const padded = await withPatched(qdx, 'initiateBuy', RealQuidax.prototype.initiateBuy, () => withPatched(qdx.client, 'post', capturePost, () => buy()));
+    await prisma.cryptoWallet.update({ where: { id: niaWallet.id }, data: { address: niaWallet.address } });
+    check('B97 (B27.1): Quidax receives the wallet address trimmed, on the Quidax network derived from the wallet\'s own chain slug (tron -> trc20)',
+      first.status === 201 && padded.status === 502 && posted.length === 1 && posted[0]?.wallet_address?.address === niaWallet.address && posted[0]?.wallet_address?.network === 'trc20',
+      { first: first.status, padded: padded.status, posted: posted.map((b) => b?.wallet_address) });
+
+    // A memo-tagged wallet: Quidax's order carries no memo, so neither a buy nor a buy quote is placed.
+    await prisma.cryptoWallet.update({ where: { id: niaWallet.id }, data: { memo: 'memo-b271' } });
+    const callsBeforeMemo = quidax.initiateCalls;
+    const tradesBeforeMemo = await niaTrades();
+    const memoBuy = await buy();
+    const memoQuote = await quote('tron');
+    await prisma.cryptoWallet.update({ where: { id: niaWallet.id }, data: { memo: null } });
+    check('B97 (B27.1): a buy or buy quote for a wallet that needs a memo is refused (503, a clear message) before any Quidax order; nothing is stored',
+      memoBuy.status === 503 && memoBuy.body.message === BUY_MEMO_WALLET_UNSUPPORTED && memoQuote.status === 503 && memoQuote.body.message === BUY_MEMO_WALLET_UNSUPPORTED
+      && quidax.initiateCalls === callsBeforeMemo && (await niaTrades()) === tradesBeforeMemo,
+      { buy: memoBuy.status, buyBody: memoBuy.body, quote: memoQuote.status, initiated: quidax.initiateCalls - callsBeforeMemo });
+
+    // An OpenXSwitch chain whose display name ("base") is one Quidax network and whose slug ("polygon") is another.
+    const chains = app.get(OpenXSwitchChains);
+    const usdt = await prisma.tradeableAsset.findFirstOrThrow({ where: { symbol: 'USDT' } });
+    const baseRow = await prisma.tradeableAssetBlockchain.create({ data: { tradeableAssetId: usdt.id, blockchain: 'base', displayName: 'Base' } });
+    const savedList = oxs.tokenList;
+    oxs.tokenList = [...savedList, { name: 'Tether', symbol: 'USDT', decimals: 6, isNative: false, standards: [], media: {}, features: [], blockchains: [{ slug: 'polygon', name: 'base', symbol: 'POL' }] }];
+    chains.cache = null;
+    chains.retryAt = 0;
+    const callsBeforeSplit = quidax.initiateCalls;
+    const tradesBeforeSplit = await niaTrades();
+    const logsBefore = capturedLogs.length;
+    let splitBuy;
+    let splitQuote;
+    try {
+      splitBuy = await buy({ network: 'base' });
+      splitQuote = await quote('base');
+    } finally {
+      oxs.tokenList = savedList;
+      chains.cache = null;
+      chains.retryAt = 0;
+      await prisma.tradeableAssetBlockchain.delete({ where: { id: baseRow.id } });
+    }
+    const splitLogs = capturedLogs.slice(logsBefore).join('\n');
+    check('B97 (B27.1): when the wallet\'s chain slug (polygon) and the network asked for (base) map to different Quidax networks, the buy and the quote are refused (503) before any order, and the log says why',
+      splitBuy.status === 503 && splitBuy.body.message === BUY_NETWORK_UNAVAILABLE && splitQuote.status === 503 && splitQuote.body.message === BUY_NETWORK_UNAVAILABLE
+      && quidax.initiateCalls === callsBeforeSplit && (await niaTrades()) === tradesBeforeSplit && /is on chain polygon \(Quidax polygon\), but the request's network base is Quidax base/.test(splitLogs),
+      { buy: splitBuy.status, buyBody: splitBuy.body, quote: splitQuote.status, quoteBody: splitQuote.body, initiated: quidax.initiateCalls - callsBeforeSplit, logs: splitLogs.slice(-400) });
+
+    // A network the app names differently from its slug ("polygon" is the display name of slug "matic"), both Quidax's
+    // polygon: the buy goes ahead, and the order carries the wallet's own slug, not the name the app sent.
+    const polygonRow = await prisma.tradeableAssetBlockchain.create({ data: { tradeableAssetId: usdt.id, blockchain: 'polygon', displayName: 'Polygon' } });
+    oxs.tokenList = [...savedList, { name: 'Tether', symbol: 'USDT', decimals: 6, isNative: false, standards: [], media: {}, features: [], blockchains: [{ slug: 'matic', name: 'polygon', symbol: 'POL' }] }];
+    chains.cache = null;
+    chains.retryAt = 0;
+    let renamed;
+    try {
+      renamed = await ordersOfBuy(() => buy({ network: 'polygon' }));
+    } finally {
+      oxs.tokenList = savedList;
+      chains.cache = null;
+      chains.retryAt = 0;
+      await prisma.tradeableAssetBlockchain.delete({ where: { id: polygonRow.id } });
+    }
+    const maticWallet = await prisma.cryptoWallet.findUnique({ where: { userId_chain: { userId: nia.userId, chain: 'matic' } } });
+    check('B97 (B27.1): a network named differently from its slug but on the same Quidax network (polygon / matic) buys; the order is placed with the wallet\'s slug and address',
+      renamed.response.status === 201 && renamed.orders.length === 1 && maticWallet && renamed.orders[0].network === 'matic' && renamed.orders[0].walletAddress === maticWallet.address,
+      { status: renamed.response.status, body: renamed.response.body, orders: renamed.orders.map((o) => ({ network: o.network, walletAddress: o.walletAddress })), wallet: maticWallet?.address });
+
+    // B27.1: BuyCryptoDto bounds, as SellCryptoDto has them.
+    const callsBeforeBounds = quidax.initiateCalls;
+    const longKey = await buy({ idempotencyKey: 'k'.repeat(129) });
+    const longToken = await buy({ token: 'U'.repeat(65) });
+    const longNetwork = await buy({ network: 'n'.repeat(101) });
+    const atBounds = await buy({ idempotencyKey: `${randomUUID()}${'k'.repeat(92)}` });
+    check('BuyCryptoDto (B27.1): an idempotencyKey over 128, a token over 64 or a network over 100 characters is refused (422) before any order; 128 still buys',
+      longKey.status === 422 && longToken.status === 422 && longNetwork.status === 422 && quidax.initiateCalls === callsBeforeBounds + 1 && atBounds.status === 201,
+      { key: longKey.status, token: longToken.status, network: longNetwork.status, atBounds: atBounds.status, atBoundsBody: atBounds.body });
+
+    // B136: an HttpException's message is masked in the log; a 4xx is one line, a 5xx keeps masked stack frames.
+    const leak = 'leak.person@mail.example 08031234567';
+    const logs4xx = capturedLogs.length;
+    const refused = await quote(leak);
+    const lines4xx = capturedLogs.slice(logs4xx).join('\n');
+    const logs5xx = capturedLogs.length;
+    const failed = await withPatched(qdx, 'initiateBuy', async () => { throw new ServiceUnavailableException(`upstream said ${leak}`); }, () => buy());
+    const lines5xx = capturedLogs.slice(logs5xx).join('\n');
+    check('B136: a 4xx HttpException built from user input is logged as one masked line: no email, no phone, no stack',
+      refused.status === 400 && lines4xx.includes('[email] [number]') && !/leak\.person|08031234567/.test(lines4xx) && !/\bat \S+ \(|\.js:\d+:\d+/.test(lines4xx),
+      lines4xx.slice(-600));
+    check('B136: a 5xx HttpException is logged masked, with its stack frames (masked too)',
+      failed.status === 503 && lines5xx.includes('upstream said [email] [number]') && !/leak\.person|08031234567/.test(lines5xx) && /\.js:\d+:\d+/.test(lines5xx),
+      lines5xx.slice(-800));
+
+    // getConfig: a missing (or blank) Quidax key is a generic 503 to the client; the detail is in the log only.
+    const logsConfig = capturedLogs.length;
+    const unconfigured = await withPatched(qdx, 'initiateBuy', RealQuidax.prototype.initiateBuy, () => withPatched(qdx.apiKeyService, 'getQuidaxConfig', async () => ({ privateKey: '  ' }), () => buy()));
+    const configLogs = capturedLogs.slice(logsConfig).join('\n');
+    check('Quidax getConfig (B27.1): with no Quidax key the client gets a 503 with the generic message, never "not configured"; the log names the cause',
+      unconfigured.status === 503 && unconfigured.body.message === QUIDAX_CLIENT_ERROR_MESSAGE && !/not configured|private key/i.test(JSON.stringify(unconfigured.body)) && /Quidax private key is not configured/.test(configLogs),
+      { status: unconfigured.status, body: unconfigured.body });
   });
 
   await section('Database errors never reach the client', async () => {

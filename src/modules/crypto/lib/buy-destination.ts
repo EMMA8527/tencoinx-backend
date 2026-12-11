@@ -26,3 +26,20 @@ export function isOwnWalletAddress(sent: string, own: string): boolean {
 
 export const BUY_DESTINATION_NOT_OWN =
   'Crypto you buy is delivered to your own TenCoinX wallet on this network only. To send crypto to another address, buy it first, then withdraw it.';
+
+/** A wallet that needs a memo/tag: Quidax's buy order carries none, so the crypto could not be credited (503). */
+export const BUY_MEMO_WALLET_UNSUPPORTED =
+  'Buying on this network is not available for your wallet yet. Please choose another network or contact support.';
+
+/** The wallet's chain and the network asked for map to different Quidax networks (503; logged). */
+export const BUY_NETWORK_UNAVAILABLE =
+  'Buying on this network is temporarily unavailable. Please try again later or contact support.';
+
+/**
+ * Where a buy is delivered: the buyer's own wallet address (trimmed), and that wallet's chain slug, from which the
+ * Quidax network of the order is derived (as the sale derives it), so the order is always placed on the wallet's chain.
+ */
+export interface BuyDestination {
+  readonly address: string;
+  readonly slug: string;
+}

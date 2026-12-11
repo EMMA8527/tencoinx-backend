@@ -45,11 +45,16 @@ export class HttpExceptionFilter implements ExceptionFilter {
 
     let status: number = exception.getStatus();
 
+    // B136: the message is masked (an HttpException can be built from provider text or user input), and the stack is
+    // kept only for a 5xx, frames only, each masked. Never the body or the query string: they carry passwords, PINs,
+    // codes and personal data.
     this.logger.error({
       status,
-      message: exception.stack,
+      message:
+        status >= 500
+          ? `${oneLineForLog(exception.message)}\n${stackFramesForLog(exception.stack)}`
+          : oneLineForLog(exception.message),
       method: request.method,
-      // Never the body or the query string: they carry passwords, PINs, codes and personal data.
       path: request.path,
     });
 
@@ -102,7 +107,28 @@ function describeUnexpectedError(exception: unknown): string {
     return 'Prisma validation error (query arguments not logged)';
   }
   if (exception instanceof Error) {
-    return `${exception.name}: ${redactForLog(exception.message)}\n${exception.stack?.split('\n').slice(1, 6).join('\n') ?? ''}`;
+    return `${exception.name}: ${oneLineForLog(exception.message)}\n${stackFramesForLog(exception.stack)}`;
   }
   return 'Non-error value thrown';
+}
+
+const LOGGED_STACK_FRAMES = 5;
+
+/** A message for the logs: masked and bounded (redactForLog), on one line. */
+function oneLineForLog(message: string): string {
+  return redactForLog(message).replace(/\s+/g, ' ');
+}
+
+/**
+ * The first stack frames ("    at …" lines), each masked and bounded. Only frame lines: a multi-line message repeats
+ * at the top of the stack, and is logged (masked) once, by oneLineForLog. O(stack length).
+ */
+function stackFramesForLog(stack: string | undefined): string {
+  if (!stack) return '';
+  const frames: string[] = [];
+  for (const line of stack.split('\n')) {
+    if (frames.length === LOGGED_STACK_FRAMES) break;
+    if (/^\s+at /.test(line)) frames.push(redactForLog(line.trim()));
+  }
+  return frames.join('\n');
 }

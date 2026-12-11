@@ -504,10 +504,12 @@ export class QuidaxService {
 
   private async getConfig(): Promise<QuidaxConfig> {
     const config = await this.apiKeyService.getQuidaxConfig();
-    if (!config.privateKey) {
-      throw new ServiceUnavailableException(
-        'Quidax private key is not configured',
+    if (!config.privateKey.trim()) {
+      // The detail is for us (logged); the client gets the generic message: our configuration is not its business.
+      this.logger.error(
+        'Quidax private key is not configured (Integrations, or QUIDAX_PRIVATE_KEY)',
       );
+      throw new ServiceUnavailableException(QUIDAX_CLIENT_ERROR_MESSAGE);
     }
     return config;
   }

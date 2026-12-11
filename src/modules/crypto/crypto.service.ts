@@ -30,6 +30,9 @@ import { formatCryptoTransactionHistoryItem } from './utils/crypto-transaction-h
 import { applyBuyFeeToRate } from './utils/trade-rate.util';
 import {
   BUY_DESTINATION_NOT_OWN,
+  BUY_MEMO_WALLET_UNSUPPORTED,
+  BUY_NETWORK_UNAVAILABLE,
+  type BuyDestination,
   isOwnWalletAddress,
 } from './lib/buy-destination';
 import {
@@ -54,6 +57,7 @@ import { ExchangeRateService } from 'src/services/exchange-rate/exchange-rate.se
 import { NotificationService } from 'src/services/notification/notification.service';
 import { QuidaxService } from 'src/services/quidax/quidax.service';
 import {
+  QuidaxNetwork,
   QuidaxOffRampConfirmation,
   QuidaxOnRampConfirmation,
   QuidaxPayoutAccount,
@@ -1027,7 +1031,9 @@ export class CryptoService {
       where: { userId: user.id, createdAt: { lt: quoteCutoff } },
     });
 
-    const walletAddress = (await this.ensureWallet(user, network)).address;
+    // B97: priced for the buyer's own wallet, on the Quidax network that wallet's chain is on (buyDestination).
+    const destination = await this.buyDestination(user, network, undefined);
+    const walletAddress = destination.address;
 
     let quote = await this.prisma.quidaxRampQuote.findFirst({
       where: {
@@ -1055,7 +1061,7 @@ export class CryptoService {
           amount: amount.toNumber(),
           currency,
           token,
-          network,
+          network: destination.slug,
           walletAddress,
           merchantReference,
         },
@@ -1246,11 +1252,12 @@ export class CryptoService {
     const requested = this.tradeAmount(payload.amount, true, 'Amount');
     this.assertWithinLimit(requested, cryptoBuyMin, cryptoBuyMax, currency);
 
-    const walletAddress = await this.buyDestination(
+    const destination = await this.buyDestination(
       user,
       network,
       payload.walletAddress,
     );
+    const walletAddress = destination.address;
 
     const idempotencyReference = this.getMerchantReference(
       userId,
@@ -1299,7 +1306,7 @@ export class CryptoService {
           amount: requested.toNumber(),
           currency,
           token,
-          network,
+          network: destination.slug,
           walletAddress,
           merchantReference: idempotencyReference,
         },
@@ -1444,16 +1451,25 @@ export class CryptoService {
   }
 
   /**
-   * B97 (D-014): the address a buy is delivered to: the caller's own wallet on `network`, found by user id and chain
-   * (created on first use, as for a quote, B74). Never an address from the request. A client that still sends
-   * `walletAddress` must name that same wallet, or the buy is refused (400) before any Quidax order is placed; an empty
-   * one is treated as absent. A wallet we cannot set up is a clear 503, not a generic 500.
+   * B97 (D-014): where a buy (and its quote) is delivered: the caller's own wallet on `network`, found by user id and chain
+   * (created on first use, B74). Never an address from the request. A client that still sends `walletAddress` must name
+   * that same wallet, or the buy is refused (400) before any Quidax order is placed; an empty one is treated as absent.
+   *
+   * The Quidax network is derived from the wallet's own chain slug, as the sale derives it (placeSaleOrder), so the order
+   * and the wallet can never be on two networks. The network the request named must map to the same Quidax network; if
+   * the two disagree (an OpenXSwitch chain whose name and slug point at different networks), the buy is refused (503)
+   * rather than risk crypto sent on a network the wallet is not on. A memo-tagged wallet is refused too (503): Quidax's
+   * order carries no memo, so the crypto could not be credited.
+   *
+   * A wallet we cannot set up, or one with no address, is a clear 503, not a generic 500.
    */
   private async buyDestination(
     user: User,
     network: string,
     sentAddress: string | undefined,
-  ): Promise<string> {
+  ): Promise<BuyDestination> {
+    // 400 when Quidax does not trade this network, before any wallet is created for it.
+    const requestedQuidaxNetwork = this.quidaxService.resolveNetwork(network);
     let wallet: CryptoWallet;
     try {
       wallet = await this.ensureWallet(user, network);
@@ -1466,17 +1482,41 @@ export class CryptoService {
         `We could not set up your ${network} wallet to receive this purchase. Please try again shortly.`,
       );
     }
-    if (!wallet.address.trim()) {
+    const address = wallet.address.trim();
+    if (!address) {
       this.logger.error(`Buy refused: wallet ${wallet.id} has no address`);
       throw new ServiceUnavailableException(
         `Your ${network} wallet is not ready to receive this purchase. Please contact support.`,
       );
     }
     const named = sentAddress?.trim();
-    if (named && !isOwnWalletAddress(named, wallet.address)) {
+    if (named && !isOwnWalletAddress(named, address)) {
       throw new BadRequestException(BUY_DESTINATION_NOT_OWN);
     }
-    return wallet.address;
+    if (wallet.memo?.trim()) {
+      this.logger.error(
+        `Buy refused: wallet ${wallet.id} on ${wallet.chain} needs a memo, which a Quidax order cannot carry`,
+      );
+      throw new ServiceUnavailableException(BUY_MEMO_WALLET_UNSUPPORTED);
+    }
+    const walletQuidaxNetwork = this.quidaxNetworkOrNull(wallet.chain);
+    if (walletQuidaxNetwork !== requestedQuidaxNetwork) {
+      this.logger.error(
+        `Buy refused: wallet ${wallet.id} is on chain ${wallet.chain} (Quidax ${walletQuidaxNetwork ?? 'unsupported'}), but the request's network ${network} is Quidax ${requestedQuidaxNetwork}`,
+      );
+      throw new ServiceUnavailableException(BUY_NETWORK_UNAVAILABLE);
+    }
+    return { address, slug: wallet.chain };
+  }
+
+  /** Quidax's network for a chain slug, or null when Quidax does not trade it. */
+  private quidaxNetworkOrNull(slug: string): QuidaxNetwork | null {
+    try {
+      return this.quidaxService.resolveNetwork(slug);
+    } catch (error) {
+      if (error instanceof BadRequestException) return null;
+      throw error;
+    }
   }
 
   /**
