@@ -70,6 +70,7 @@ CREATE TABLE "users" (
     "last_name" TEXT NOT NULL,
     "other_name" TEXT,
     "username" TEXT,
+    "username_changed_at" TIMESTAMPTZ,
     "terms_version" TEXT,
     "terms_accepted_at" TIMESTAMPTZ,
     "privacy_version" TEXT,
@@ -663,6 +664,8 @@ CREATE TABLE "platform_settings" (
     "cards_enabled" BOOLEAN NOT NULL DEFAULT false,
     "maintenance_mode" BOOLEAN NOT NULL DEFAULT false,
     "maintenance_message" TEXT NOT NULL DEFAULT '',
+    "terms_version" TEXT NOT NULL DEFAULT '2026-12-01',
+    "privacy_version" TEXT NOT NULL DEFAULT '2026-12-01',
     "crypto_buy_min" DECIMAL(20,2) NOT NULL DEFAULT 2500,
     "crypto_buy_max" DECIMAL(20,2) NOT NULL DEFAULT 5000000,
     "crypto_sell_min" DECIMAL(20,2) NOT NULL DEFAULT 10,
@@ -897,13 +900,13 @@ CREATE UNIQUE INDEX "users_uid_key" ON "users"("uid");
 CREATE UNIQUE INDEX "users_email_key" ON "users"("email");
 
 -- CreateIndex
+CREATE UNIQUE INDEX "users_phone_key" ON "users"("phone");
+
+-- CreateIndex
 CREATE UNIQUE INDEX "users_username_key" ON "users"("username");
 
 -- CreateIndex
 CREATE UNIQUE INDEX "users_wallet_ref_id_key" ON "users"("wallet_ref_id");
-
--- CreateIndex
-CREATE INDEX "users_phone_idx" ON "users"("phone");
 
 -- CreateIndex
 CREATE INDEX "users_created_at_idx" ON "users"("created_at");
@@ -1348,7 +1351,9 @@ ALTER TABLE "user_profiles" ADD CONSTRAINT "user_profiles_verified_name_parts_ch
 
 -- Written by hand (D-013): the full name is stored canonical, trimmed with every run of whitespace one space and never
 -- blank, which the sign-up validation produces (utils/user-name.util.ts normalizeFullName) and the app shows as is
--- (schema.prisma, User).
+-- (schema.prisma, User). A backstop only: the name rule itself is the app's (isValidFullName). What Postgres counts as
+-- whitespace in "\s" and btrim depends on the database's encoding and ctype (NBSP, for one), so this CHECK can be looser
+-- or stricter than the app's JS "\s" on some locales; the app normalises first, so every value it writes passes.
 ALTER TABLE "users" ADD CONSTRAINT "users_full_name_canonical_check" CHECK (
   "full_name" <> '' AND "full_name" = btrim(regexp_replace("full_name", '\s+', ' ', 'g'))
 );
@@ -1358,4 +1363,14 @@ ALTER TABLE "users" ADD CONSTRAINT "users_full_name_canonical_check" CHECK (
 ALTER TABLE "users" ADD CONSTRAINT "users_agreements_check" CHECK (
   ("terms_version" IS NULL) = ("terms_accepted_at" IS NULL)
   AND ("privacy_version" IS NULL) = ("privacy_accepted_at" IS NULL)
+);
+
+-- Written by hand (B166): a phone is stored as E.164 digits without the "+" (utils/phone.util.ts e164Digits), so the
+-- unique index users_phone_key cannot be dodged by "+", spaces or a trunk 0 (schema.prisma, User). NULL passes.
+ALTER TABLE "users" ADD CONSTRAINT "users_phone_e164_check" CHECK ("phone" ~ '^[1-9][0-9]{6,14}$');
+
+-- Written by hand (D-013, B28.1 F6): the agreement versions in force are what SignupDto accepts as a version, so an edit
+-- in the admin can never set one that no sign-up could send (schema.prisma, PlatformSetting).
+ALTER TABLE "platform_settings" ADD CONSTRAINT "platform_settings_agreement_versions_check" CHECK (
+  "terms_version" ~ '^[A-Za-z0-9][A-Za-z0-9._:+-]{0,31}$' AND "privacy_version" ~ '^[A-Za-z0-9][A-Za-z0-9._:+-]{0,31}$'
 );

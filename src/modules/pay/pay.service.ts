@@ -27,12 +27,16 @@ import {
   namesMatch,
   readStoredVerifiedName,
   type StoredVerifiedName,
+  type StoredVerifiedNameColumns,
   STORED_VERIFIED_NAME_SELECT,
+  VERIFIED_NAME_UNREADABLE,
+  verifiedDisplayName,
+  type VerifiedName,
 } from '../../utils/name-match.util';
 import {
-  providerPersonName,
+  requireVerifiedIdentity,
   requireVerifiedName,
-  type ProviderPersonName,
+  VERIFY_BEFORE,
 } from '../../utils/verified-name.util';
 import {
   DepositMethodKey,
@@ -103,8 +107,10 @@ type PayUserContext = {
   firstName: string;
   lastName: string;
   otherName: string | null;
-  /** The stored verified (KYC) name, read once; payouts name the holder from it (providerPersonName, B127). */
+  /** The stored verified (KYC) name, read once; payouts name the holder from it (B127, D-019). */
   storedVerifiedName: StoredVerifiedName;
+  /** The same columns as stored, for requireVerifiedIdentity (D-019). */
+  storedVerifiedNameColumns: StoredVerifiedNameColumns;
   username: string | null;
   phone: string | null;
   hasVirtualAccount: boolean;
@@ -322,12 +328,25 @@ export class PayService {
       await this.assertBankAccountInVerifiedName(userId, payoutAccount);
     }
 
-    // B127 (D-013): who the payout is from, resolved before anything is debited (an unreadable name refuses here).
-    const holder = providerPersonName(ctx.storedVerifiedName, ctx, {
-      logger: this.logger,
-      userId,
-      action: 'Withdrawal',
-    });
+    // B127, D-019 (B28.1 F4): who the payout is from, always the verified (KYC) name, resolved before anything is
+    // debited. A bank payout already passed assertBankAccountInVerifiedName (the stored parts, D-014 N2) and keeps that
+    // rule; a mobile money payout needs a verified identity (flag and parts) and is refused here otherwise, fail closed.
+    const refusal = { logger: this.logger, userId, action: 'Withdrawal' };
+    const holder: VerifiedName =
+      withdrawMethod === 'mobile_money'
+        ? requireVerifiedIdentity(
+            {
+              identityVerified: ctx.identityVerified,
+              ...ctx.storedVerifiedNameColumns,
+            },
+            VERIFY_BEFORE.mobileMoneyPayout,
+            refusal,
+          )
+        : requireVerifiedName(
+            ctx.storedVerifiedName,
+            VERIFIED_NAME_UNREADABLE,
+            refusal,
+          );
 
     const amount = parsePayAmount(dto.amount);
     if (
@@ -434,6 +453,7 @@ export class PayService {
             country: true,
             currencyCode: true,
             identityVerified: true,
+            ...STORED_VERIFIED_NAME_SELECT,
           },
         },
       },
@@ -448,9 +468,12 @@ export class PayService {
         id: recipient.id,
         uid: recipient.uid,
         username: recipient.username,
+        // The name the recipient typed (D-013), and (B28.1 F5, additive) the verified KYC name, null before verification:
+        // the send screen can show who the money actually reaches.
         firstName: recipient.firstName,
         lastName: recipient.lastName,
         otherName: recipient.otherName,
+        verifiedName: verifiedDisplayName(recipient.profile),
         avatar: recipient.profile?.avatar ?? null,
         countryCode: recipient.profile?.countryCode ?? null,
         countryName: recipient.profile?.country ?? null,
@@ -707,10 +730,16 @@ export class PayService {
   }
 
   async getBeneficiaries(userId: string) {
+    // One query: each TCX user beneficiary's verified name comes with it (a join), never one lookup per row.
     const beneficiaries = await this.prisma.beneficiary.findMany({
       where: { userId },
       orderBy: { createdAt: 'desc' },
       take: 50,
+      include: {
+        tcxUser: {
+          select: { profile: { select: STORED_VERIFIED_NAME_SELECT } },
+        },
+      },
     });
 
     return {
@@ -725,6 +754,9 @@ export class PayService {
         momoProvider: item.momoProvider,
         tcxUsername: item.tcxUsername,
         tcxUserId: item.tcxUserId,
+        // B28.1 F5 (additive): a TCX user's verified KYC name; null for bank and mobile money beneficiaries, and before
+        // the user is verified. `nickname` stays the typed name it was saved with.
+        verifiedName: verifiedDisplayName(item.tcxUser?.profile),
         createdAt: item.createdAt,
       })),
     };
@@ -879,7 +911,7 @@ export class PayService {
     fee: Prisma.Decimal,
     payoutAccount: PayoutAccountRecord,
     withdrawMethod: WithdrawMethodKey,
-    holder: ProviderPersonName,
+    holder: VerifiedName,
     dto: InitiateWithdrawDto,
   ) {
     if (withdrawMethod === 'bank_transfer' && !payoutAccount.bankCode?.trim()) {
@@ -1057,7 +1089,7 @@ export class PayService {
     ctx: PayUserContext,
     payoutAccount: PayoutAccountRecord,
     withdrawMethod: WithdrawMethodKey,
-    holder: ProviderPersonName,
+    holder: VerifiedName,
   ): Promise<FlutterWaveTransferResult> {
     // The Decimal itself (B46): FlutterWaveService turns it into the request number exactly, or refuses unsent.
     const { reference, currency, amount } = withdrawal;
@@ -1353,6 +1385,12 @@ export class PayService {
       lastName: user.lastName,
       otherName: user.otherName,
       storedVerifiedName: readStoredVerifiedName(profile),
+      storedVerifiedNameColumns: {
+        identityVerifiedName: profile.identityVerifiedName,
+        identityVerifiedFirstName: profile.identityVerifiedFirstName,
+        identityVerifiedMiddleName: profile.identityVerifiedMiddleName,
+        identityVerifiedLastName: profile.identityVerifiedLastName,
+      },
       username: user.username,
       phone: user.phone,
       identityVerified: profile.identityVerified ?? false,

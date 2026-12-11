@@ -18,6 +18,9 @@ function stringArray(value: unknown): readonly string[] | null {
  * With @prisma/adapter-pg (Prisma 7) the fields are at meta.driverAdapterError.cause.constraint.fields (checked against
  * Postgres 17); the classic engine puts them at meta.target. Both are read, so neither upgrade path silently turns a
  * known conflict into a 500. Pure, O(fields).
+ *
+ * Null also when a P2002 carries no readable fields (neither place filled in). By design, callers rethrow then, which
+ * the HTTP filter answers as a generic 500: a conflict that cannot be named is never guessed to be a known 409.
  */
 export function uniqueViolationFields(
   error: unknown,

@@ -8,17 +8,23 @@ import {
   MinLength,
 } from 'class-validator';
 import { Transform } from 'class-transformer';
+import {
+  IsE164Phone,
+  toE164Digits,
+} from '../../../common/decorators/e164-phone.decorator';
 
 export class RequestPhoneNumberOTPDto {
+  /**
+   * B166: an international number, with or without the "+", spaces allowed; turned into the stored form (E.164 digits,
+   * e164Digits) that users.phone's unique index compares.
+   */
   @IsString()
   @IsNotEmpty()
-  @Transform(({ value }): unknown => {
-    return typeof value === 'string' ? value.replace(/\s+/g, '') : value;
-  })
-  @Matches(/^[1-9][0-9]{7,14}$/, {
+  @IsE164Phone({
     message:
-      'phoneNumber must contain 8 to 15 digits, including its country code',
+      'phoneNumber must contain 7 to 15 digits, including its country code',
   })
+  @Transform(toE164Digits)
   phoneNumber: string;
 }
 

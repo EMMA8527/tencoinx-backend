@@ -31,7 +31,6 @@ import {
   PayoutAccountResponseDto,
 } from '../../common/dto/api-response.dto';
 import { AuthGuard } from '../../common/guards/auth.guard';
-import { UserIdVerificationGuard } from '../../common/guards/id-verification.guard';
 import { UserPhoneVerificationGuard } from '../../common/guards/phone-verification.guard';
 import {
   AddMobileMoneyDto,
@@ -75,9 +74,10 @@ export class ProfileController {
     return this.profileService.verifyPhoneNumber(req.user.id, dto);
   }
 
+  /** D-019: a verified identity is required; ProfileService refuses without one (requireVerifiedIdentity, B118). */
   @Post('payment-setup')
   @HttpCode(HttpStatus.OK)
-  @UseGuards(UserPhoneVerificationGuard, UserIdVerificationGuard)
+  @UseGuards(UserPhoneVerificationGuard)
   @ApiOperation({
     summary:
       'Create virtual account or mobile money collection account for the user country',
@@ -88,9 +88,10 @@ export class ProfileController {
     return this.profileService.setupPayment(req);
   }
 
+  /** D-019: a verified identity is required; ProfileService refuses without one (requireVerifiedIdentity, B118). */
   @Post('virtual-account')
   @HttpCode(HttpStatus.CREATED)
-  @UseGuards(UserPhoneVerificationGuard, UserIdVerificationGuard)
+  @UseGuards(UserPhoneVerificationGuard)
   @ApiOperation({ summary: 'Create FlutterWave virtual account' })
   @ApiCreatedResponse({ type: ApiSuccessResponseDto })
   @ApiUnauthorizedResponse({ type: ApiErrorResponseDto })

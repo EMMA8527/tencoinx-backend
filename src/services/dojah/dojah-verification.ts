@@ -208,8 +208,8 @@ function nameFrom(source: JsonRecord | null): RecordName | null {
 }
 
 /**
- * Name tokens: accents folded, lower case, split on anything that is not a letter, single letters (initials) dropped.
- * O(length of the name).
+ * Name tokens: accents folded, lower case, split on anything that is not a letter, single letters (initials, with or
+ * without a full stop: "S.", "O") dropped. O(length of the name).
  */
 export function nameTokens(...parts: (string | null | undefined)[]): string[] {
   return parts
@@ -222,24 +222,36 @@ export function nameTokens(...parts: (string | null | undefined)[]): string[] {
     .filter((token) => token.length > 1);
 }
 
+/** Token -> how many times it occurs. O(tokens). */
+function tokenCounts(tokens: readonly string[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const token of tokens) counts.set(token, (counts.get(token) ?? 0) + 1);
+  return counts;
+}
+
 /**
  * Same person by name, lenient on case, accents, order and extra names (e.g. a middle name on the record); strict on
- * anything else: every name the customer gave must appear on the record, and at least two must match. A nickname or a
- * misspelling is not a match, so it goes to review rather than approval. O(p + r) with a set over the record's tokens.
+ * anything else. The customer's tokens and the record's are MULTISETS (B28.1 F3): every name the customer gave must
+ * appear on the record at least as many times as they gave it, and they must have given at least two names. So "Musa
+ * Musa" matches a record "MUSA MUSA" and not "MUSA IBRAHIM"; a repeated name can never stand in for a missing one. A
+ * nickname or a misspelling is not a match, so it goes to review rather than approval. O(p + r) with a count map over
+ * the record's tokens.
  */
 export function namesCompatible(
   profile: ProfileName,
   recordName: RecordName,
 ): 'match' | 'profile_too_short' | 'mismatch' {
-  const profileTokens = new Set(
-    nameTokens(profile.firstName, profile.otherName, profile.lastName),
+  const profileTokens = nameTokens(
+    profile.firstName,
+    profile.otherName,
+    profile.lastName,
   );
-  if (profileTokens.size < 2) return 'profile_too_short';
-  const recordTokens = new Set(
+  if (profileTokens.length < 2) return 'profile_too_short';
+  const recordCounts = tokenCounts(
     nameTokens(recordName.first, recordName.middle, recordName.last),
   );
-  for (const token of profileTokens) {
-    if (!recordTokens.has(token)) return 'mismatch';
+  for (const [token, count] of tokenCounts(profileTokens)) {
+    if ((recordCounts.get(token) ?? 0) < count) return 'mismatch';
   }
   return 'match';
 }

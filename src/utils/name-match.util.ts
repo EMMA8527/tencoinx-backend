@@ -104,6 +104,18 @@ export function readStoredVerifiedName(
   return { kind: 'ok', name: parts };
 }
 
+/**
+ * B28.1 F5: the verified (KYC) display name to show next to a typed name (first, middle, last, single-spaced), or null
+ * when there is none. A stored name that cannot be read is null here too: this is display only, and every payout check
+ * refuses it on its own (requireVerifiedName). O(length).
+ */
+export function verifiedDisplayName(
+  row: StoredVerifiedNameColumns | null | undefined,
+): string | null {
+  const stored = readStoredVerifiedName(row);
+  return stored.kind === 'ok' ? stored.name.full : null;
+}
+
 /** The columns an approved verification writes (Dojah), from the parts. The display string is derived, never typed. */
 export function verifiedNameColumns(
   name: VerifiedName,

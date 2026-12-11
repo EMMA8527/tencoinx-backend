@@ -137,10 +137,18 @@ export class CryptoController {
     return this.cryptoService.getSupportedTokens(dto);
   }
 
+  /**
+   * B28.1: a buy quote places a Quidax on-ramp order under the customer's name (see FINDINGS, a GET with side effects),
+   * so it takes the phone check /crypto/buy takes. Sell quotes place nothing, but a sale needs a verified phone too, and
+   * the shipped app only quotes for identity-verified customers, whose KYC flow verifies the phone first.
+   */
   @Get('trade-quote')
   @HttpCode(HttpStatus.OK)
+  @UseGuards(UserPhoneVerificationGuard)
   @ApiOperation({
     summary: 'Calculate trade quote for buy or sell using live prices',
+    description:
+      'Needs a verified phone (400 "Phone number verification is required before proceeding" otherwise), like /crypto/buy.',
   })
   getTradeQuote(@Req() req: AuthRequest, @Query() dto: GetTradeQuoteDto) {
     return this.cryptoService.getTradeQuote(req, dto);

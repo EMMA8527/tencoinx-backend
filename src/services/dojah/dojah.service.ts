@@ -107,34 +107,11 @@ export class DojahService {
     }
 
     const record = await this.getVerification(userReferenceId);
-    const assessed = assessVerification(
-      record,
-      {
-        firstName: user.firstName,
-        lastName: user.lastName,
-        otherName: user.otherName,
-      },
-      {
-        selfieMatch: getSelfieMatchThreshold(),
-        liveness: getLivenessThreshold(),
-      },
-      userReferenceId,
-    );
 
     const providerReferenceId = recordText(record, 'reference_id');
     const verificationUrl =
       recordText(record, 'verification_url') ?? payload.verificationUrl;
     const providerMessage = recordText(record, 'message');
-    const identityTier =
-      assessed.outcome === 'approved' && profile.fiatCurrencyConfigId
-        ? await this.prisma.kycTierRule.findFirst({
-            where: {
-              fiatCurrencyConfigId: profile.fiatCurrencyConfigId,
-              level: 2,
-            },
-            select: { id: true },
-          })
-        : null;
     const now = new Date();
 
     const { result, assessment } = await this.prisma.$transaction(
@@ -144,13 +121,39 @@ export class DojahService {
         // B29 again, under the lock: a success that landed while we were asking Dojah wins.
         if (locked[0]?.identity_verified !== false) {
           return {
-            assessment: assessed,
+            assessment: null,
             result: {
               status: 'ignored',
               message: 'Customer is already verified',
             },
           };
         }
+        // B190: the typed name is judged as it stands under the profile lock, the lock PATCH /user/me/name also takes,
+        // so a name edit cannot land between the read and the decision (it either committed first and is judged here,
+        // or waits and is then refused as verified or in progress).
+        const typed = await tx.user.findUniqueOrThrow({
+          where: { id: user.id },
+          select: { firstName: true, lastName: true, otherName: true },
+        });
+        const assessed = assessVerification(
+          record,
+          typed,
+          {
+            selfieMatch: getSelfieMatchThreshold(),
+            liveness: getLivenessThreshold(),
+          },
+          userReferenceId,
+        );
+        const identityTier =
+          assessed.outcome === 'approved' && profile.fiatCurrencyConfigId
+            ? await tx.kycTierRule.findFirst({
+                where: {
+                  fiatCurrencyConfigId: profile.fiatCurrencyConfigId,
+                  level: 2,
+                },
+                select: { id: true },
+              })
+            : null;
         // B86: one ID, one verified account (AML). Checked under the identity's own lock, so two accounts verifying the
         // same ID at once take turns; the partial unique index on verified identities is the backstop.
         const assessment = await this.withIdentityUniqueness(
@@ -233,8 +236,8 @@ export class DojahService {
     );
 
     this.logger.log(
-      `Processed Dojah verification for user ${user.id}: ${assessment.outcome}` +
-        (assessment.outcome === 'review'
+      `Processed Dojah verification for user ${user.id}: ${assessment?.outcome ?? 'ignored, already verified'}` +
+        (assessment?.outcome === 'review'
           ? ` (${assessment.reasons.join(', ')})`
           : ''),
     );

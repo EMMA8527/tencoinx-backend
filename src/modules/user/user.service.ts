@@ -1,12 +1,13 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { AccountStatus, SessionStatus } from '@prisma/client';
 import { API_MESSAGES } from '../../common/constants/api-messages';
-import { UserEntity } from './entity/user.entity';
+import { UserAuthEntity, UserEntity } from './entity/user.entity';
 import { PrismaService } from '../../prisma/prisma.service';
 import {
   hashSecret,
@@ -17,8 +18,15 @@ import { clientContextFromRequest } from '../../utils/request-context.util';
 import {
   ChangePasswordDto,
   ChangePinDto,
+  ChangeUsernameDto,
   DeleteAccountDto,
+  UpdateFullNameDto,
 } from './dto/user.dto';
+import { signupNameFromFullName } from '../../utils/user-name.util';
+import { readStoredVerifiedName } from '../../utils/name-match.util';
+import { VERIFIED_IDENTITY_SELECT } from '../../utils/verified-name.util';
+import { uniqueViolationFields } from '../../utils/prisma-error.util';
+import { logUserActivity, USER_ACTIVITY } from '../../utils/user-activity.util';
 import { ResetPinDto } from '../authentication/dto/auth.dto';
 import { Logger } from '@nestjs/common';
 import { OtpService } from 'src/services/otp/otp.service';
@@ -31,6 +39,15 @@ import { PayService } from '../pay/pay.service';
 import { CryptoService } from '../crypto/crypto.service';
 import { applyBuyFeeToRate } from '../crypto/utils/trade-rate.util';
 import { PinAttemptService } from '../../common/security/pin-attempts.service';
+
+/** D-019: refusals for a name change once the identity is verified, and while a verification is being decided (409). */
+export const NAME_LOCKED_VERIFIED =
+  'Your name can no longer be changed because your identity has been verified.';
+export const NAME_LOCKED_PENDING =
+  'Your name cannot be changed while your identity verification is in progress.';
+/** D-019: refusal for a second username change (409). */
+export const USERNAME_ALREADY_CHANGED =
+  'You have already changed your username once; it cannot be changed again.';
 
 @Injectable()
 export class UserService {
@@ -531,5 +548,120 @@ export class UserService {
     });
 
     return { message: API_MESSAGES.ACCOUNT_DELETE_SUCCESS };
+  }
+
+  /**
+   * D-019 (B28.1 C): the customer corrects their full name before their identity is verified. Same rule as sign-up
+   * (UpdateFullNameDto); fullName and the legacy first/last parts (first word, the rest) are written together.
+   *
+   * Allowed only while there is no verified identity (flag or stored name parts) and no verification in progress or under
+   * review (409 otherwise). The profile row is locked (FOR UPDATE) for the check and the write, the same row the Dojah
+   * webhook locks, so a verification that lands concurrently is either seen here (refused) or sees the new name.
+   * Idempotent: the same name again succeeds and records nothing. O(1) queries.
+   */
+  async updateFullName(
+    userId: string,
+    dto: UpdateFullNameDto,
+  ): Promise<{ message: string; user: UserAuthEntity }> {
+    const name = signupNameFromFullName(dto.fullName);
+    const user = await this.prisma.$transaction(async (tx) => {
+      const locked = await tx.$queryRaw<{ user_id: string }[]>`
+        SELECT user_id FROM user_profiles WHERE user_id = ${userId}::uuid FOR UPDATE`;
+      const profile =
+        locked.length === 0
+          ? null
+          : await tx.userProfile.findUnique({
+              where: { userId },
+              select: {
+                ...VERIFIED_IDENTITY_SELECT,
+                idVerificationIsProcessing: true,
+                isUnderReview: true,
+              },
+            });
+      if (!profile) throw new NotFoundException('User profile not found');
+      if (
+        profile.identityVerified ||
+        readStoredVerifiedName(profile).kind !== 'none'
+      ) {
+        throw new ConflictException(NAME_LOCKED_VERIFIED);
+      }
+      if (profile.idVerificationIsProcessing || profile.isUnderReview) {
+        throw new ConflictException(NAME_LOCKED_PENDING);
+      }
+
+      const current = await tx.user.findUniqueOrThrow({
+        where: { id: userId },
+      });
+      if (
+        current.fullName === name.fullName &&
+        current.firstName === name.firstName &&
+        current.lastName === name.lastName
+      ) {
+        return current;
+      }
+      const updated = await tx.user.update({
+        where: { id: userId },
+        data: {
+          fullName: name.fullName,
+          firstName: name.firstName,
+          lastName: name.lastName,
+        },
+      });
+      // No name in the log: the audit row says what happened, not to whom it was changed.
+      await logUserActivity(tx, {
+        userId,
+        action: USER_ACTIVITY.NAME_CHANGED,
+        description: 'Full name changed before identity verification',
+      });
+      return updated;
+    });
+    return {
+      message: 'Your name has been updated',
+      user: UserAuthEntity.from(user),
+    };
+  }
+
+  /**
+   * D-019 (B28.1 D): the customer's one username change. The legacy rule plus no reserved word (ChangeUsernameDto).
+   * Every account starts with the change unused (username_changed_at null), whether its username was generated or chosen
+   * by a legacy app at sign-up. The user row is locked for the check and the write, so two concurrent changes cannot
+   * both use it; the unique index decides a race for one username (409 "username already taken", never a 500).
+   * Idempotent: asking for the username already held succeeds without using the change. O(1) queries.
+   */
+  async changeUsername(
+    userId: string,
+    dto: ChangeUsernameDto,
+  ): Promise<{ message: string; user: UserAuthEntity }> {
+    try {
+      const user = await this.prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId}::uuid FOR UPDATE`;
+        const current = await tx.user.findUniqueOrThrow({
+          where: { id: userId },
+        });
+        if (current.username === dto.username) return current;
+        if (current.usernameChangedAt !== null) {
+          throw new ConflictException(USERNAME_ALREADY_CHANGED);
+        }
+        const updated = await tx.user.update({
+          where: { id: userId },
+          data: { username: dto.username, usernameChangedAt: new Date() },
+        });
+        await logUserActivity(tx, {
+          userId,
+          action: USER_ACTIVITY.USERNAME_CHANGED,
+          description: 'Username changed (the one allowed change)',
+        });
+        return updated;
+      });
+      return {
+        message: 'Your username has been updated',
+        user: UserAuthEntity.from(user),
+      };
+    } catch (error) {
+      if (uniqueViolationFields(error)?.includes('username')) {
+        throw new ConflictException('username already taken');
+      }
+      throw error;
+    }
   }
 }

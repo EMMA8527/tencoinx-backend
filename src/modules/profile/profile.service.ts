@@ -27,17 +27,16 @@ import { maskAccountNumber } from '../../utils/money.util';
 import {
   BANK_ACCOUNT_NAME_MISMATCH,
   namesMatch,
-  readStoredVerifiedName,
-  STORED_VERIFIED_NAME_SELECT,
-  type StoredVerifiedNameColumns,
   type VerifiedName,
 } from '../../utils/name-match.util';
 import {
-  providerPersonName,
-  requireVerifiedName,
-  type ProviderPersonName,
+  requireVerifiedIdentity,
+  type VerifiedIdentityColumns,
+  VERIFIED_IDENTITY_SELECT,
+  VERIFY_BEFORE,
 } from '../../utils/verified-name.util';
 import { cleanJson } from '../../utils/text.util';
+import { uniqueViolationFields } from '../../utils/prisma-error.util';
 import {
   DEFAULT_MOBILE_MONEY_PROVIDERS,
   PLATFORM_PAYMENT_METHOD_SLUGS,
@@ -59,6 +58,17 @@ import {
 } from '../pay/entity/payout-account.entity';
 import { logUserActivity, USER_ACTIVITY } from 'src/utils/user-activity.util';
 import { findProfileFiatConfig } from '../../utils/fiat-config.util';
+
+/** B166: the 409 for a number another account holds, also when two requests race past the pre-check. */
+const PHONE_TAKEN = 'This phone number is already linked to another account';
+
+/** B166: a unique violation on users.phone as PHONE_TAKEN; anything else rethrown unchanged. */
+function rethrowPhoneTaken(error: unknown): never {
+  if (uniqueViolationFields(error)?.includes('phone')) {
+    throw new ConflictException(PHONE_TAKEN);
+  }
+  throw error;
+}
 
 type UserPaymentContext = {
   countryCode: string;
@@ -109,7 +119,9 @@ export class ProfileService {
     const ctx = await this.getUserPaymentContext(userId);
 
     if (ctx.hasVirtualAccount) {
-      console.error('Virtual Account already exists');
+      this.logger.warn(
+        `Virtual account requested for user ${userId}, who already has one; nothing created`,
+      );
       return {};
     }
 
@@ -150,8 +162,14 @@ export class ProfileService {
       }
     }
 
-    // B127 (D-013): a BVN/NIN-bound account carries the verified name once there is one, never the display name.
-    const name = this.accountHolderName(user, profile, 'Virtual account');
+    // B127, D-019: a BVN/NIN-bound account carries the verified name, never the typed one; unverified is refused here,
+    // before Flutterwave is called.
+    const name = this.verifiedHolderName(
+      userId,
+      profile,
+      VERIFY_BEFORE.virtualAccount,
+      'Virtual account',
+    );
     const firstName = name.first;
     const lastName = [name.middle, name.last].filter(Boolean).join(' ');
     const phoneNumber = normalizePhoneNumber(user.phone!);
@@ -211,7 +229,8 @@ export class ProfileService {
     userId: string,
     payload: RequestPhoneNumberOTPDto,
   ) {
-    const phoneNumber = payload?.phoneNumber?.replaceAll('+', '');
+    // RequestPhoneNumberOTPDto already turned it into E.164 digits (B166), the form users.phone stores and indexes.
+    const phoneNumber = payload.phoneNumber;
 
     const phoneTaken = await this.prisma.user.findFirst({
       where: {
@@ -222,9 +241,7 @@ export class ProfileService {
     });
 
     if (phoneTaken) {
-      throw new ConflictException(
-        'This phone number is already linked to another account',
-      );
+      throw new ConflictException(PHONE_TAKEN);
     }
 
     const code = await this.otpService.issuePhoneVerificationCode(
@@ -234,12 +251,14 @@ export class ProfileService {
 
     await this.termii.sendVerificationCode(phoneNumber, code);
 
-    await this.prisma.user.update({
-      where: { id: userId },
-      data: {
-        phone: phoneNumber,
-      },
-    });
+    await this.prisma.user
+      .update({
+        where: { id: userId },
+        data: {
+          phone: phoneNumber,
+        },
+      })
+      .catch(rethrowPhoneTaken);
 
     return {
       message: API_MESSAGES.PHONE_OTP_SENT,
@@ -288,13 +307,15 @@ export class ProfileService {
         throw new BadRequestException(API_MESSAGES.INVALID_VERIFICATION_CODE);
       }
 
-      await tx.user.update({
-        where: { id: userId },
-        data: {
-          phone: phoneNumber,
-          lastActiveAt: now,
-        },
-      });
+      await tx.user
+        .update({
+          where: { id: userId },
+          data: {
+            phone: phoneNumber,
+            lastActiveAt: now,
+          },
+        })
+        .catch(rethrowPhoneTaken);
 
       await tx.userProfile.update({
         where: { userId },
@@ -508,6 +529,14 @@ export class ProfileService {
       };
     }
 
+    // D-019: the collection account is opened in the verified name; refused before any provider call when unverified.
+    const accountName = this.verifiedHolderName(
+      userId,
+      user.profile,
+      VERIFY_BEFORE.mobileMoneyLink,
+      'Mobile money',
+    ).full;
+
     const network = DEFAULT_MOBILE_MONEY_PROVIDERS[ctx.countryCode];
     if (!network) {
       throw new BadRequestException(
@@ -531,8 +560,7 @@ export class ProfileService {
     const data = await this.linkMobileMoneyAccount(userId, ctx, {
       phoneNumber: user.phone!,
       network,
-      accountName: this.accountHolderName(user, user.profile, 'Mobile money')
-        .full,
+      accountName,
       currency: ctx.currencyCode,
       providerCode,
     });
@@ -604,26 +632,22 @@ export class ProfileService {
       network,
     );
 
-    const user = await this.prisma.user.findUnique({
-      where: { id: userId },
-      select: {
-        id: true,
-        firstName: true,
-        lastName: true,
-        otherName: true,
-        profile: { select: STORED_VERIFIED_NAME_SELECT },
-      },
+    const profile = await this.prisma.userProfile.findUnique({
+      where: { userId },
+      select: VERIFIED_IDENTITY_SELECT,
     });
-
-    if (!user) {
-      throw new NotFoundException('User not found');
-    }
+    // D-019: linked in the verified name only; unverified is refused before anything is stored.
+    const accountName = this.verifiedHolderName(
+      userId,
+      profile,
+      VERIFY_BEFORE.mobileMoneyLink,
+      'Mobile money',
+    ).full;
 
     const data = await this.linkMobileMoneyAccount(userId, ctx, {
       phoneNumber: dto.phoneNumber.trim(),
       network,
-      accountName: this.accountHolderName(user, user.profile, 'Mobile money')
-        .full,
+      accountName,
       currency: ctx.currencyCode,
       isDefault: dto.isDefault,
       providerCode,
@@ -1116,22 +1140,19 @@ export class ProfileService {
   }
 
   /**
-   * B127 (D-013): the account holder's name for a provider account (virtual account, mobile money): the verified (KYC)
-   * parts once there are any, the sign-up name before. A 400 to support, logged, if the stored name cannot be read. O(1).
+   * B127, D-019 (B28.1 F4): the account holder's name for a provider account (virtual account, mobile money): the
+   * verified (KYC) name, never the typed one. A 400 (`notVerifiedMessage`) without a verified identity; a 400 to
+   * support, logged, if the stored name cannot be read. O(1).
    */
-  private accountHolderName(
-    user: {
-      id: string;
-      firstName: string;
-      lastName: string;
-      otherName: string | null;
-    },
-    profile: StoredVerifiedNameColumns | null | undefined,
+  private verifiedHolderName(
+    userId: string,
+    profile: VerifiedIdentityColumns | null | undefined,
+    notVerifiedMessage: string,
     action: string,
-  ): ProviderPersonName {
-    return providerPersonName(readStoredVerifiedName(profile), user, {
+  ): VerifiedName {
+    return requireVerifiedIdentity(profile, notVerifiedMessage, {
       logger: this.logger,
-      userId: user.id,
+      userId,
       action,
     });
   }
@@ -1143,12 +1164,13 @@ export class ProfileService {
   private async verifiedIdentityName(userId: string): Promise<VerifiedName> {
     const kyc = await this.prisma.userProfile.findUnique({
       where: { userId },
-      select: { identityVerified: true, ...STORED_VERIFIED_NAME_SELECT },
+      select: VERIFIED_IDENTITY_SELECT,
     });
-    return requireVerifiedName(
-      kyc?.identityVerified ? readStoredVerifiedName(kyc) : { kind: 'none' },
+    return this.verifiedHolderName(
+      userId,
+      kyc,
       'Verify your identity before adding a bank account',
-      { logger: this.logger, userId, action: 'Bank account' },
+      'Bank account',
     );
   }
 }

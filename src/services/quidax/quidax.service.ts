@@ -5,7 +5,7 @@ import {
   Logger,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import type { ProviderPersonName } from '../../utils/verified-name.util';
+import type { VerifiedName } from '../../utils/name-match.util';
 import { redactForLog } from '../../utils/text.util';
 import { ApiKeyService } from '../api-key/api-key.service';
 import { HttpClient } from '../http-client';
@@ -94,12 +94,12 @@ export class QuidaxNameMismatchException extends BadRequestException {
 /**
  * The customer Quidax takes with an order (B127, D-013). Quidax compares these names before it approves a buy's deposit
  * (docs.quidax.io, initiate on-ramp: "the name the system will use for comparison") and against a sale's payout account,
- * so they are the verified (KYC) first and last name once there is one (providerPersonName), never the display name.
+ * so they are always the verified (KYC) first and last name (requireVerifiedIdentity, D-019), never the typed name.
  * Middle names are not sent: the customer object has only first_name and last_name.
  */
 export function quidaxCustomer(
   email: string,
-  name: ProviderPersonName,
+  name: VerifiedName,
 ): QuidaxCustomer {
   return { email, first_name: name.first, last_name: name.last };
 }
@@ -128,7 +128,7 @@ export class QuidaxService {
     network: string;
     walletAddress: string;
     merchantReference: string;
-    /** quidaxCustomer: the buyer's verified name once there is one (B127). */
+    /** quidaxCustomer: the buyer's verified name (B127, D-019). */
     customer: QuidaxCustomer;
   }): Promise<QuidaxRampResponse> {
     this.assertNgnCurrency(input.currency);

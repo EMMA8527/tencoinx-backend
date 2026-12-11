@@ -111,8 +111,9 @@ import {
   type VerifiedName,
 } from 'src/utils/name-match.util';
 import {
-  providerPersonName,
+  requireVerifiedIdentity,
   requireVerifiedName,
+  VERIFY_BEFORE,
 } from 'src/utils/verified-name.util';
 
 export interface CryptoPortfolioAsset {
@@ -1031,6 +1032,8 @@ export class CryptoService {
     // B109: a sell quote is Quidax's non-binding price; it never places an order (each sale places its own).
     if (query.action === 'sell')
       return this.sellQuote({ token, network, currency, amount });
+    // D-019: a buy quote places a Quidax order in the customer's name, so it needs the verified identity first.
+    const customer = this.buyCustomer(user);
     const action = TransactionType.BUY_CRYPTO;
     const quoteCutoff = new Date(Date.now() - 10 * 60 * 1000);
 
@@ -1070,7 +1073,7 @@ export class CryptoService {
         network: destination.slug,
         walletAddress,
         merchantReference,
-        customer: this.buyCustomer(user),
+        customer,
       });
 
       quote = await this.storeQuidaxQuote({
@@ -1232,16 +1235,16 @@ export class CryptoService {
   }
 
   /**
-   * B127 (D-013): whom a buy's Quidax order names. Quidax compares this name before approving the deposit, so it is the
-   * verified (KYC) name once there is one, and the sign-up name only before. The stored parts are read whatever the
-   * current verified flag says, as the payout checks do: they are written only by an approved verification. O(1).
+   * B127, D-019 (B28.1 F4): whom a buy's Quidax order names. Quidax compares this name before approving the deposit, so
+   * it is always the verified (KYC) name; a customer without a verified identity is refused (400, VERIFY_BEFORE.buy)
+   * before anything is priced, stored or sent. Called first in buyCrypto and in a buy quote. O(1).
    */
   private buyCustomer(user: AuthRequest['user']): QuidaxCustomer {
-    const name = providerPersonName(
-      readStoredVerifiedName(user.profile),
-      user,
-      { logger: this.logger, userId: user.id, action: 'Buy' },
-    );
+    const name = requireVerifiedIdentity(user.profile, VERIFY_BEFORE.buy, {
+      logger: this.logger,
+      userId: user.id,
+      action: 'Buy',
+    });
     return quidaxCustomer(user.email, name);
   }
 
@@ -1251,6 +1254,8 @@ export class CryptoService {
     const userProfile = user.profile;
 
     if (!userProfile) throw new BadRequestException('User not found');
+    // D-019: a verified identity first, before any lookup, wallet or order (fail closed).
+    const customer = this.buyCustomer(user);
 
     const { asset, chain } = await this.tradeableAssetService.assertTradeable(
       payload.token,
@@ -1327,7 +1332,7 @@ export class CryptoService {
         network: destination.slug,
         walletAddress,
         merchantReference: idempotencyReference,
-        customer: this.buyCustomer(user),
+        customer,
       });
       quote = await this.storeQuidaxQuote({
         userId,

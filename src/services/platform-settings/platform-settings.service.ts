@@ -61,17 +61,32 @@ const FEE_FIELDS = ['fiatWithdrawFeePercent', 'cryptoBuyFeePercent'] as const;
  */
 export const CRYPTO_SELL_FEE_PERCENT = 0;
 
-const FLAG_FIELDS = [
+/**
+ * D-013, B28.1 F6: the agreement versions in force. Public, so the app can show and send them; a sign-up checks them
+ * against a fresh read (currentAgreementVersions), not this cached copy.
+ */
+const AGREEMENT_FIELDS = ['termsVersion', 'privacyVersion'] as const;
+
+/** Public fields returned exactly as stored. */
+const AS_STORED_FIELDS = [
   ...PLATFORM_FEATURES,
   'maintenanceMode',
   'maintenanceMessage',
+  ...AGREEMENT_FIELDS,
 ] as const;
+
+/** The Terms and Conditions and Privacy Policy versions in force. */
+export type AgreementVersions = Pick<
+  PlatformSetting,
+  (typeof AGREEMENT_FIELDS)[number]
+>;
+
 const NUMBER_FIELDS = [...TRANSACTION_LIMIT_FIELDS, ...FEE_FIELDS] as const;
 
 /** Public settings; limits and fees are plain numbers. */
 export type PlatformStatus = Pick<
   PlatformSetting,
-  (typeof FLAG_FIELDS)[number]
+  (typeof AS_STORED_FIELDS)[number]
 > &
   Record<(typeof NUMBER_FIELDS)[number], number> & {
     cryptoSellFeePercent: typeof CRYPTO_SELL_FEE_PERCENT;
@@ -121,6 +136,15 @@ export class PlatformSettingsService {
     });
   }
 
+  /**
+   * The agreement versions in force, read from the database (not the 15-second cache), so a sign-up is held to what the
+   * admin set and stores exactly that. One indexed read.
+   */
+  async currentAgreementVersions(): Promise<AgreementVersions> {
+    const { termsVersion, privacyVersion } = await this.getRecord();
+    return { termsVersion, privacyVersion };
+  }
+
   private async load(): Promise<PlatformStatus> {
     try {
       const status = this.toStatus(await this.getRecord());
@@ -137,7 +161,9 @@ export class PlatformSettingsService {
 
   private toStatus(record: PlatformSetting): PlatformStatus {
     return {
-      ...Object.fromEntries(FLAG_FIELDS.map((field) => [field, record[field]])),
+      ...Object.fromEntries(
+        AS_STORED_FIELDS.map((field) => [field, record[field]]),
+      ),
       ...Object.fromEntries(
         NUMBER_FIELDS.map((field) => [field, record[field].toNumber()]),
       ),

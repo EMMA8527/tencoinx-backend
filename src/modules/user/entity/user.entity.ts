@@ -2,6 +2,10 @@ import { AccountStatus, User, UserDevice, UserProfile, UserType } from '@prisma/
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Exclude, Expose, Type } from 'class-transformer';
 import { PROFILE_FEATURES } from 'src/services/platform-settings/platform-settings.service';
+import {
+  readStoredVerifiedName,
+  verifiedDisplayName,
+} from 'src/utils/name-match.util';
 
 @Exclude()
 export class UserProfileEntity {
@@ -264,6 +268,32 @@ export class UserSettingsEntity {
 @Exclude()
 export class UserEntity extends UserAuthEntity {
   @Expose()
+  @ApiPropertyOptional({
+    type: String,
+    example: 'Jane Mary Doe',
+    nullable: true,
+    description:
+      'B28.1 F5 (additive): the verified (KYC) name, first, middle and last, single-spaced; null before identity verification. fullName stays the name the customer typed.',
+  })
+  verifiedName: string | null;
+
+  @Expose()
+  @ApiProperty({
+    example: true,
+    description:
+      'D-019 (additive): whether PATCH /user/me/name is allowed now: no verified identity, and no verification in progress or under review.',
+  })
+  nameEditable: boolean;
+
+  @Expose()
+  @ApiProperty({
+    example: true,
+    description:
+      'D-019 (additive): whether the one username change (PATCH /user/me/username) is still unused.',
+  })
+  usernameChangeAvailable: boolean;
+
+  @Expose()
   @ApiProperty({ enum: AccountStatus, example: AccountStatus.ACTIVE })
   accountStatus: AccountStatus;
 
@@ -302,6 +332,14 @@ export class UserEntity extends UserAuthEntity {
     entity.fingerprint = data.fingerprint as boolean;
     entity.twoFactorAuth = data.twoFactorAuth as boolean;
     entity.lastActiveAt = data.lastActiveAt as Date | null;
+    entity.verifiedName = verifiedDisplayName(data.profile);
+    // The same conditions UserService.updateFullName enforces (it re-checks under a lock).
+    entity.nameEditable =
+      !data.profile.identityVerified &&
+      readStoredVerifiedName(data.profile).kind === 'none' &&
+      !data.profile.idVerificationIsProcessing &&
+      !data.profile.isUnderReview;
+    entity.usernameChangeAvailable = data.usernameChangedAt === null;
     entity.profile = UserProfileEntity.from(data?.profile);
     entity.devices = data?.devices?.map(device => new UserDeviceEntity(device));
     entity.settings = settings ?? null;

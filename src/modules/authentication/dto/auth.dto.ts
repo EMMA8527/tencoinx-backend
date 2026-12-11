@@ -10,21 +10,28 @@ import {
 } from 'class-validator';
 import { Transform } from 'class-transformer';
 import { AbsentWith } from '../../../common/decorators/absent-with.decorator';
-import { Match } from '../../../common/decorators/match.decorator';
-import { normalizeOtpCodeInput } from 'src/utils/otp.util';
 import {
-  FULL_NAME_MAX_LENGTH,
-  FULL_NAME_MIN_LENGTH,
-  FULL_NAME_PATTERN,
-  normalizeFullName,
-} from 'src/utils/user-name.util';
+  IsE164Phone,
+  toE164Digits,
+} from '../../../common/decorators/e164-phone.decorator';
+import { Match } from '../../../common/decorators/match.decorator';
+import {
+  FitsFullNameWith,
+  IsFullName,
+  IsNamePart,
+} from '../../../common/decorators/person-name.decorator';
+import { normalizeOtpCodeInput } from 'src/utils/otp.util';
+import { normalizeFullName } from 'src/utils/user-name.util';
 
 /** D-013: refused when a sign-up names the customer both ways. */
 export const SIGNUP_NAME_AMBIGUOUS =
   'Send either fullName or firstName and lastName, not both';
 
-/** An accepted agreement version: 1 to 32 characters, starting with a letter or digit ("2026-12-01", "v1.2"). */
-const AGREEMENT_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:+-]{0,31}$/;
+/**
+ * An agreement version: 1 to 32 characters, starting with a letter or digit ("2026-12-01", "v1.2"). The database CHECK
+ * platform_settings_agreement_versions_check holds the current versions to the same pattern.
+ */
+export const AGREEMENT_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:+-]{0,31}$/;
 
 const trimmed = ({ value }: { value: unknown }) =>
   typeof value === 'string' ? value.trim() : value;
@@ -50,43 +57,41 @@ export class SignupDto {
   invitationCode?: string;
 
   /**
-   * D-013: the customer's full name, as typed ("Emma Paul"). Two or more words of letters, single hyphens or apostrophes
-   * inside a word allowed, no digits; 2 to 100 characters after trimming and collapsing spaces. Required unless a legacy
-   * app sends firstName and lastName instead; sending both forms is refused (SIGNUP_NAME_AMBIGUOUS, a validation error,
-   * which this API answers 422).
+   * D-013: the customer's full name, as typed ("Emma Paul", "Muhammad S. Abubakar"). Normalised (normalizeFullName), then
+   * held to isValidFullName: two or more words of letters, single hyphens or apostrophes between letters, a full stop only
+   * after an initial, no digits or invisible characters, one script per word, at most 100 characters. Each refusal says
+   * why in plain words (nameRefusalMessage). Required unless a legacy app sends firstName and lastName instead; sending
+   * both forms is refused (SIGNUP_NAME_AMBIGUOUS). Every validation error in this API is a 422.
    */
   @ValidateIf(
     (dto: SignupDto) => dto.fullName !== undefined || !sentLegacyName(dto),
   )
   @IsString({ message: 'fullName is required' })
-  @MinLength(FULL_NAME_MIN_LENGTH)
-  @MaxLength(FULL_NAME_MAX_LENGTH)
-  @Matches(FULL_NAME_PATTERN, {
-    message:
-      'fullName must be at least two words of letters (hyphens and apostrophes allowed, no digits)',
-  })
+  @IsFullName()
   @Transform(({ value }: { value: unknown }) =>
     typeof value === 'string' ? normalizeFullName(value) : value,
   )
   fullName?: string;
 
-  /** Legacy (apps before D-013): with lastName, instead of fullName. */
+  /**
+   * Legacy (apps before D-013): with lastName, instead of fullName. B28.1 F1: one or more name words (the full-name word
+   * rule), and with lastName at most 100 characters as "first last".
+   */
   @ValidateIf(sentLegacyName)
   @AbsentWith('fullName', { message: SIGNUP_NAME_AMBIGUOUS })
   @IsString({ message: 'firstName is required with lastName' })
-  @MinLength(1, { message: 'firstName must not be blank' })
-  @MaxLength(100)
+  @IsNamePart('firstName')
   @Transform(({ value }: { value: unknown }) =>
     typeof value === 'string' ? normalizeFullName(value) : value,
   )
   firstName?: string;
 
-  /** Legacy (apps before D-013): with firstName, instead of fullName. */
+  /** Legacy (apps before D-013): with firstName, instead of fullName. The same rule as firstName. */
   @ValidateIf(sentLegacyName)
   @AbsentWith('fullName', { message: SIGNUP_NAME_AMBIGUOUS })
   @IsString({ message: 'lastName is required with firstName' })
-  @MinLength(1, { message: 'lastName must not be blank' })
-  @MaxLength(100)
+  @IsNamePart('lastName')
+  @FitsFullNameWith('firstName')
   @Transform(({ value }: { value: unknown }) =>
     typeof value === 'string' ? normalizeFullName(value) : value,
   )
@@ -108,9 +113,17 @@ export class SignupDto {
   )
   username?: string;
 
-  /** D-013: the Terms and Conditions version the customer accepted, stored with the time of sign-up. */
-  @IsOptional()
-  @IsString()
+  /**
+   * D-013, B28.1 F6: the Terms and Conditions version the customer accepted. Required with fullName; optional for legacy
+   * sign-ups (shipped apps do not send it). When sent it must be the current version (GET /platform/settings
+   * termsVersion), or the sign-up is a 422 asking the app to refresh; the server's current version is stored with the
+   * time of sign-up.
+   */
+  @ValidateIf(
+    (dto: SignupDto) =>
+      dto.termsVersion !== undefined || dto.fullName !== undefined,
+  )
+  @IsString({ message: 'termsVersion is required with fullName' })
   @Matches(AGREEMENT_VERSION_PATTERN, {
     message:
       'termsVersion must be 1 to 32 letters, digits or . _ : + - and start with a letter or digit',
@@ -118,9 +131,12 @@ export class SignupDto {
   @Transform(trimmed)
   termsVersion?: string;
 
-  /** D-013: the Privacy Policy version the customer accepted, stored with the time of sign-up. */
-  @IsOptional()
-  @IsString()
+  /** D-013, B28.1 F6: the Privacy Policy version the customer accepted. The same rules as termsVersion. */
+  @ValidateIf(
+    (dto: SignupDto) =>
+      dto.privacyVersion !== undefined || dto.fullName !== undefined,
+  )
+  @IsString({ message: 'privacyVersion is required with fullName' })
   @Matches(AGREEMENT_VERSION_PATTERN, {
     message:
       'privacyVersion must be 1 to 32 letters, digits or . _ : + - and start with a letter or digit',
@@ -134,15 +150,13 @@ export class SignupDto {
   )
   email: string;
 
+  /**
+   * B166: an international number ("+2348031234567"; spaces allowed), stored as E.164 digits without the "+"
+   * (e164Digits), which the unique index on users.phone compares.
+   */
   @IsString()
-  @MinLength(7)
-  @MaxLength(20)
-  @Matches(/^\+?[0-9]{7,20}$/, {
-    message: 'phone number must be 7 to 20 digits',
-  })
-  @Transform(({ value }) =>
-    typeof value === 'string' ? value.replace(/\s+/g, '') : value,
-  )
+  @IsE164Phone()
+  @Transform(toE164Digits)
   phone: string;
 
   @IsString()

@@ -163,6 +163,14 @@ export const AUTH_THROTTLE_PRESETS = {
     identity: { limit: 10, ttl: 15 * MINUTE, blockDuration: 15 * MINUTE },
     scope: 'identity-only',
   },
+  /**
+   * D-019: profile edits that change who the customer appears to be (name before verification, the one username
+   * change). Per session and IP, so a stolen session cannot churn names or probe usernames quickly.
+   */
+  profileEdit: {
+    identity: { limit: 10, ttl: 15 * MINUTE, blockDuration: 15 * MINUTE },
+    scope: 'identity-and-ip',
+  },
   /** Checks the PIN outside a money action: PIN sign-in, PIN change. Both also have their own lockout (pin-attempts). */
   pin: {
     identity: { limit: 10, ttl: 15 * MINUTE, blockDuration: 15 * MINUTE },

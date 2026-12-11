@@ -5,6 +5,7 @@ import {
   Logger,
   ServiceUnavailableException,
   UnauthorizedException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import { randomInt } from 'node:crypto';
 import { API_MESSAGES } from '../../common/constants/api-messages';
@@ -47,11 +48,14 @@ import {
   type SignupNameColumns,
 } from '../../utils/user-name.util';
 import {
+  generatedUsername,
   USERNAME_MAX_ATTEMPTS,
-  usernameBase,
-  usernameCandidate,
 } from '../../utils/username.util';
 import { uniqueViolationFields } from '../../utils/prisma-error.util';
+import {
+  type AgreementVersions,
+  PlatformSettingsService,
+} from '../../services/platform-settings/platform-settings.service';
 
 import { OtpService } from '../../services/otp/otp.service';
 import { PinAttemptService } from '../../common/security/pin-attempts.service';
@@ -60,6 +64,38 @@ const MAX_UID_ATTEMPTS = 5;
 /** A sign-up that lost a race it cannot resolve itself (see signup); nothing was written. */
 const SIGNUP_RETRY_MESSAGE =
   'We could not create your account just now. Please try again.';
+
+/** B28.1 F6: a sign-up sent an agreement version that is not the one in force (422). */
+export const AGREEMENTS_OUT_OF_DATE =
+  'The Terms and Conditions or Privacy Policy have been updated. Refresh to load the current versions, then accept them to continue.';
+
+/** The agreement versions a sign-up stores: the server's current ones, for each the client accepted; null when not sent. */
+type ConfirmedAgreements = {
+  termsVersion: string | null;
+  privacyVersion: string | null;
+};
+
+/**
+ * B28.1 F6: the versions to store for what the client sent. Each sent version must equal the one in force; anything else
+ * means the app showed an older document, so the sign-up is refused (422) and the app refreshes. Only the server's value
+ * is stored. A legacy sign-up may send neither (shipped apps); SignupDto makes a fullName sign-up send both. Pure, O(1).
+ */
+export function confirmAgreements(
+  sent: { termsVersion?: string; privacyVersion?: string },
+  current: AgreementVersions,
+): ConfirmedAgreements {
+  const stale =
+    (sent.termsVersion !== undefined &&
+      sent.termsVersion !== current.termsVersion) ||
+    (sent.privacyVersion !== undefined &&
+      sent.privacyVersion !== current.privacyVersion);
+  if (stale) throw new UnprocessableEntityException(AGREEMENTS_OUT_OF_DATE);
+  return {
+    termsVersion: sent.termsVersion === undefined ? null : current.termsVersion,
+    privacyVersion:
+      sent.privacyVersion === undefined ? null : current.privacyVersion,
+  };
+}
 
 /**
  * The name columns for a sign-up (D-013), from whichever form SignupDto let through. The DTO already refuses both forms
@@ -91,6 +127,7 @@ export class AuthenticationService {
     private readonly otpService: OtpService,
     private readonly mailService: MailService,
     private readonly pinAttempts: PinAttemptService,
+    private readonly platformSettings: PlatformSettingsService,
   ) {}
 
   /**
@@ -99,18 +136,29 @@ export class AuthenticationService {
    * tried and the unique index decides, so two simultaneous sign-ups with one name cannot both take it, and the answer
    * never says whether a given username exists. At most USERNAME_MAX_ATTEMPTS inserts, each O(1) work besides the
    * database; a client-chosen username gets one.
+   *
+   * The email, phone and chosen-username pre-check gives the usual 409s; the unique indexes on users.email, phone and
+   * username (B165, B166) decide when two sign-ups race past it, and their violations get the same 409s.
    */
   async signup(
     dto: SignupDto,
     context: ClientContext,
   ): Promise<{ message: string; user: UserAuthEntity }> {
     const email = dto.email;
-    const phone = dto.phone.replaceAll('+', '');
+    // SignupDto already turned the phone into E.164 digits (B166, e164Digits); the unique index compares that form.
+    const phone = dto.phone;
     const name = signupNameColumns(dto);
     const chosenUsername = dto.username ?? null;
 
     const { currencyCode, country, countryCode } =
       await this.resolveCountryCode(dto.country_id);
+    const agreements =
+      dto.termsVersion === undefined && dto.privacyVersion === undefined
+        ? { termsVersion: null, privacyVersion: null }
+        : confirmAgreements(
+            dto,
+            await this.platformSettings.currentAgreementVersions(),
+          );
 
     const existing = await this.prisma.user.findFirst({
       where: {
@@ -137,14 +185,13 @@ export class AuthenticationService {
     const pinHash = await hashSecret(dto.pin);
     const uid = await this.createUniqueUid();
     const now = new Date();
-    const generatedBase =
-      chosenUsername === null ? usernameBase(name.fullName) : null;
+    // D-019: a generated username carries no part of the name.
+    const generates = chosenUsername === null;
 
     for (let attempt = 0; attempt < USERNAME_MAX_ATTEMPTS; attempt++) {
-      const username =
-        generatedBase === null
-          ? chosenUsername
-          : usernameCandidate(generatedBase, attempt, randomInt);
+      const username = generates
+        ? generatedUsername(randomInt)
+        : chosenUsername;
       try {
         const user = await this.createSignupUser({
           uid,
@@ -155,8 +202,8 @@ export class AuthenticationService {
           now,
           name,
           username,
-          termsVersion: dto.termsVersion ?? null,
-          privacyVersion: dto.privacyVersion ?? null,
+          termsVersion: agreements.termsVersion,
+          privacyVersion: agreements.privacyVersion,
           profile: {
             country,
             countryCode,
@@ -171,13 +218,17 @@ export class AuthenticationService {
           user: UserAuthEntity.from(user),
         };
       } catch (error) {
+        // No readable fields (not a unique violation, or one without metadata): rethrown, so a 500 (prisma-error.util).
         const fields = uniqueViolationFields(error);
         if (fields === null) throw error;
         if (fields.includes('email')) {
           throw new ConflictException('email already registered');
         }
+        if (fields.includes('phone')) {
+          throw new ConflictException('phone number already registered');
+        }
         if (fields.includes('username')) {
-          if (generatedBase !== null) continue;
+          if (generates) continue;
           throw new ConflictException('username already taken');
         }
         // uid (createUniqueUid checked it a moment ago) or wallet_ref_id: a race lost with odds near zero.
@@ -657,7 +708,13 @@ export class AuthenticationService {
       }
     }
 
-    throw new ConflictException('could not allocate user id, try again');
+    // B28.1: a transient failure to allocate, not a conflict with anything the client sent: retryable, so 503.
+    this.logger.warn(
+      `Sign-up found no free user id in ${MAX_UID_ATTEMPTS} attempts; the client may retry`,
+    );
+    throw new ServiceUnavailableException(
+      'could not allocate user id, try again',
+    );
   }
 
   private async resolveCountryCode(country_id: string) {

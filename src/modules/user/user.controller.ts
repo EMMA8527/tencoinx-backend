@@ -5,6 +5,7 @@ import {
   Get,
   HttpCode,
   HttpStatus,
+  Patch,
   Post,
   Req,
   UseGuards,
@@ -27,8 +28,10 @@ import { AuthGuard } from '../../common/guards/auth.guard';
 import {
   ChangePasswordDto,
   ChangePinDto,
+  ChangeUsernameDto,
   DeleteAccountDto,
   LogoutDeviceDto,
+  UpdateFullNameDto,
 } from './dto/user.dto';
 import { UserService } from './user.service';
 import { ForgotPinDto, ResetPinDto } from '../authentication/dto/auth.dto';
@@ -51,6 +54,32 @@ export class UserController {
   @ApiNotFoundResponse({ type: ApiErrorResponseDto })
   getMe(@Req() req: AuthRequest) {
     return this.userService.getMe(req.user.id);
+  }
+
+  @Patch('me/name')
+  @HttpCode(HttpStatus.OK)
+  @AuthThrottle('profileEdit', 'session')
+  @ApiOperation({
+    summary: 'Correct the full name before identity verification (D-019)',
+    description:
+      'Body { fullName }, the sign-up rule (422 with the reason). 409 once the identity is verified, or while a verification is in progress or under review. Returns { message, user } (the sign-up user shape). Idempotent.',
+  })
+  @ApiUnauthorizedResponse({ type: ApiErrorResponseDto })
+  updateFullName(@Req() req: AuthRequest, @Body() dto: UpdateFullNameDto) {
+    return this.userService.updateFullName(req.user.id, dto);
+  }
+
+  @Patch('me/username')
+  @HttpCode(HttpStatus.OK)
+  @AuthThrottle('profileEdit', 'session')
+  @ApiOperation({
+    summary: 'Change the username, once (D-019)',
+    description:
+      'Body { username }: 3 to 20 letters, digits or underscores, stored lower case, no reserved word (422). 409 "username already taken", or after the one change. Returns { message, user }. Asking for the current username succeeds without using the change.',
+  })
+  @ApiUnauthorizedResponse({ type: ApiErrorResponseDto })
+  changeUsername(@Req() req: AuthRequest, @Body() dto: ChangeUsernameDto) {
+    return this.userService.changeUsername(req.user.id, dto);
   }
 
   @Get('overview')

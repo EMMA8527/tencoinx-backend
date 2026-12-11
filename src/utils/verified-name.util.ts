@@ -1,6 +1,9 @@
 import { BadRequestException, type Logger } from '@nestjs/common';
 import {
+  readStoredVerifiedName,
+  STORED_VERIFIED_NAME_SELECT,
   type StoredVerifiedName,
+  type StoredVerifiedNameColumns,
   VERIFIED_NAME_UNREADABLE,
   type VerifiedName,
 } from './name-match.util';
@@ -48,57 +51,45 @@ export function requireVerifiedName(
   }
 }
 
-/** The sign-up name columns a provider name falls back to (users.first_name, other_name, last_name). */
-export type SignupNameParts = {
-  firstName: string;
-  otherName: string | null;
-  lastName: string;
+/** The profile columns a verified identity is read from: the verified flag and the stored KYC name parts. */
+export type VerifiedIdentityColumns = StoredVerifiedNameColumns & {
+  identityVerified: boolean;
 };
 
-/**
- * The person's name as a provider that wants one is given it (Quidax buys, Flutterwave virtual accounts, mobile money).
- * `verified` comes from the Dojah record; `signup` is the customer's own sign-up name, used only before any identity is
- * verified (B127, D-013).
- */
-export type ProviderPersonName = {
-  readonly source: 'verified' | 'signup';
-  readonly first: string;
-  readonly middle: string | null;
-  readonly last: string;
-  /** first, middle (when there is one), last, single-spaced. */
-  readonly full: string;
-};
+/** Prisma `select` for VerifiedIdentityColumns. */
+export const VERIFIED_IDENTITY_SELECT = {
+  identityVerified: true,
+  ...STORED_VERIFIED_NAME_SELECT,
+} as const;
 
 /**
- * B127 (D-013): the name to give a provider. The verified (KYC) parts once there are any, so an identity-bound provider
- * check (Quidax compares the payer's name before approving a buy's deposit) sees the government-record name, never one
- * the customer typed. Before verification, the sign-up name, as these calls always sent. A stored name that cannot be
- * read is refused like every other verified-name reader (requireVerifiedName): logged with the user id, 400 to support.
- * Never logs or throws a name. Pure apart from the log line, O(length).
+ * D-019 (B28.1 F4): the customer's verified identity, for every call that names them to a provider or opens a money rail
+ * in their name: crypto buys and the buy quotes that place a Quidax order, naira virtual accounts, mobile money accounts
+ * and mobile money payouts. Fail closed, with no fallback to the typed name:
+ * - the identity must be verified (identityVerified) AND its name parts readable. A profile with kycStatus VERIFIED but
+ *   no name (B118) or with the flag but no parts is refused, never named by what the customer typed;
+ * - not verified: a 400 with `notVerifiedMessage` ("Verify your identity before ..."), the wording bank withdrawals use;
+ * - unreadable: a 400 to support, logged with the user id only (requireVerifiedName).
+ * Never logs or throws a name. O(length).
  */
-export function providerPersonName(
-  stored: StoredVerifiedName,
-  signup: SignupNameParts,
+export function requireVerifiedIdentity(
+  profile: VerifiedIdentityColumns | null | undefined,
+  notVerifiedMessage: string,
   refusal: VerifiedNameRefusal,
-): ProviderPersonName {
-  if (stored.kind === 'none') {
-    const middle = signup.otherName?.trim() || null;
-    return {
-      source: 'signup',
-      first: signup.firstName,
-      middle,
-      last: signup.lastName,
-      full: [signup.firstName, middle, signup.lastName]
-        .filter((part): part is string => Boolean(part))
-        .join(' '),
-    };
-  }
-  const name = requireVerifiedName(stored, VERIFIED_NAME_UNREADABLE, refusal);
-  return {
-    source: 'verified',
-    first: name.first,
-    middle: name.middle,
-    last: name.last,
-    full: name.full,
-  };
+): VerifiedName {
+  return requireVerifiedName(
+    profile?.identityVerified === true
+      ? readStoredVerifiedName(profile)
+      : { kind: 'none' },
+    notVerifiedMessage,
+    refusal,
+  );
 }
+
+/** D-019: the refusals, one per action, worded like the bank-withdrawal one. Shipped apps show the message as sent. */
+export const VERIFY_BEFORE = {
+  buy: 'Verify your identity before buying crypto',
+  virtualAccount: 'Verify your identity before creating a virtual account',
+  mobileMoneyLink: 'Verify your identity before linking a mobile money account',
+  mobileMoneyPayout: 'Verify your identity before withdrawing to mobile money',
+} as const;
