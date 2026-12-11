@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   BadRequestException,
   ConflictException,
@@ -22,7 +23,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { FlutterWaveService } from '../../services/flutterwave/flutterwave.service';
 import { OtpService } from '../../services/otp/otp.service';
 import { TermiiService } from '../../services/termii/termii.service';
-import { normalizePhoneNumber } from '../../utils/phone.util';
+import { e164Digits, normalizePhoneNumber } from '../../utils/phone.util';
 import { maskAccountNumber } from '../../utils/money.util';
 import {
   BANK_ACCOUNT_NAME_MISMATCH,
@@ -59,15 +60,32 @@ import {
 import { logUserActivity, USER_ACTIVITY } from 'src/utils/user-activity.util';
 import { findProfileFiatConfig } from '../../utils/fiat-config.util';
 
-/** B166: the 409 for a number another account holds, also when two requests race past the pre-check. */
-const PHONE_TAKEN = 'This phone number is already linked to another account';
+/**
+ * B166, B28.2 N2: the 409 for a number another account has VERIFIED, also when two confirmations race past the
+ * pre-check (the partial unique index users_verified_phone_key decides).
+ */
+export const PHONE_TAKEN =
+  'This phone number is already linked to another account';
 
-/** B166: a unique violation on users.phone as PHONE_TAKEN; anything else rethrown unchanged. */
+/** B166, B28.2 N2: a unique violation on users.phone (verified) as PHONE_TAKEN; anything else rethrown unchanged. */
 function rethrowPhoneTaken(error: unknown): never {
   if (uniqueViolationFields(error)?.includes('phone')) {
     throw new ConflictException(PHONE_TAKEN);
   }
   throw error;
+}
+
+/**
+ * B28.2 N2: a transaction-scoped advisory lock on one phone number. The key is the number's sha256 (as the KYC identity
+ * lock does, dojah.service.ts), so the number is never a bound parameter Postgres statement logs would show. Lock order:
+ * this lock first, then user rows; nothing else takes a `phone:` lock. O(1).
+ */
+async function lockPhoneNumber(
+  tx: Prisma.TransactionClient,
+  phone: string,
+): Promise<void> {
+  const key = `phone:${createHash('sha256').update(phone).digest('hex')}`;
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
 }
 
 type UserPaymentContext = {
@@ -225,22 +243,20 @@ export class ProfileService {
     };
   }
 
+  /**
+   * Sends a code to the number the customer wants to verify. B174 (B28.2): nothing is written to users.phone here; the
+   * pending number lives on the OTP row (OtpService.issuePhoneVerificationCode) until the code is confirmed, so asking
+   * for a code neither changes the verified number nor reserves anyone's number. B28.2 N2: only a number another account
+   * has VERIFIED is refused (409); one that unverified accounts typed is not theirs to hold.
+   */
   async requestPhoneNumberOTP(
     userId: string,
     payload: RequestPhoneNumberOTPDto,
   ) {
-    // RequestPhoneNumberOTPDto already turned it into E.164 digits (B166), the form users.phone stores and indexes.
+    // RequestPhoneNumberOTPDto already turned it into E.164 digits (B166, e164Digits), the stored form.
     const phoneNumber = payload.phoneNumber;
 
-    const phoneTaken = await this.prisma.user.findFirst({
-      where: {
-        phone: phoneNumber,
-        id: { not: userId },
-      },
-      select: { id: true },
-    });
-
-    if (phoneTaken) {
+    if (await this.verifiedPhoneHolder(this.prisma, phoneNumber, userId)) {
       throw new ConflictException(PHONE_TAKEN);
     }
 
@@ -251,20 +267,22 @@ export class ProfileService {
 
     await this.termii.sendVerificationCode(phoneNumber, code);
 
-    await this.prisma.user
-      .update({
-        where: { id: userId },
-        data: {
-          phone: phoneNumber,
-        },
-      })
-      .catch(rethrowPhoneTaken);
-
     return {
       message: API_MESSAGES.PHONE_OTP_SENT,
     };
   }
 
+  /**
+   * Confirms the SMS code and makes its number the customer's verified phone (B174: the number comes from the OTP row,
+   * never from the request). B28.2 N2, in one transaction with the code spent:
+   * - a number another account has verified is refused (409 PHONE_TAKEN): the pre-check, and the partial unique index
+   *   users_verified_phone_key when two confirmations race (one commits, the other's P2002 is the same 409);
+   * - every OTHER account that merely typed the number (unverified) has it cleared (phone = null, an audit row each),
+   *   so no reader can ever take a squatter for the owner. Cleared rather than kept: an unverified number proves
+   *   nothing, and a stale copy on another account would only confuse support and lookups;
+   * - users.phone and users.phone_verified are written with user_profiles.phone_verified, which the guard reads together.
+   * O(k) for k unverified holders (index users_phone_idx).
+   */
   async verifyPhoneNumber(userId: string, payload: VerifyPhoneNumberOTPDto) {
     const code = payload.code.trim();
     const otp = await this.otpService.verifyPhoneVerificationCode(userId, code);
@@ -273,7 +291,14 @@ export class ProfileService {
       throw new BadRequestException(API_MESSAGES.INVALID_VERIFICATION_CODE);
     }
 
-    const phoneNumber = otp.phone.replace(/\D/g, '');
+    // Stored by requestPhoneNumberOTP in the canonical form; parsed again so a row written before B28.2 N1 is read alike.
+    const phoneNumber = e164Digits(otp.phone);
+    if (phoneNumber === null) {
+      this.logger.error(
+        `Phone verification for user ${userId}: the pending number is not a valid phone`,
+      );
+      throw new BadRequestException(API_MESSAGES.INVALID_VERIFICATION_CODE);
+    }
     const now = new Date();
 
     const profile = await this.prisma.userProfile.findUnique({
@@ -307,11 +332,20 @@ export class ProfileService {
         throw new BadRequestException(API_MESSAGES.INVALID_VERIFICATION_CODE);
       }
 
+      // Confirmations of one number take turns: without this, two accounts that both typed it would each clear the
+      // other's row and then wait on it (a deadlock). The second then sees the first's verified number: 409.
+      await lockPhoneNumber(tx, phoneNumber);
+      if (await this.verifiedPhoneHolder(tx, phoneNumber, userId)) {
+        throw new ConflictException(PHONE_TAKEN);
+      }
+      await this.releaseUnverifiedHolders(tx, phoneNumber, userId);
+
       await tx.user
         .update({
           where: { id: userId },
           data: {
             phone: phoneNumber,
+            phoneVerified: true,
             lastActiveAt: now,
           },
         })
@@ -352,6 +386,45 @@ export class ProfileService {
     return {
       message: API_MESSAGES.PHONE_VERIFIED,
     };
+  }
+
+  /** Whether another live or deleted account holds `phone` VERIFIED (B28.2 N2). O(1): the partial unique index. */
+  private async verifiedPhoneHolder(
+    db: Pick<Prisma.TransactionClient, 'user'>,
+    phone: string,
+    userId: string,
+  ): Promise<boolean> {
+    const holder = await db.user.findFirst({
+      where: { phone, phoneVerified: true, id: { not: userId } },
+      select: { id: true },
+    });
+    return holder !== null;
+  }
+
+  /**
+   * B28.2 N2: clears `phone` from every other account that typed it without verifying it, inside the confirming
+   * transaction; each gets an audit row (no number in it). Returns how many were cleared. O(k), one statement each way.
+   */
+  private async releaseUnverifiedHolders(
+    tx: Prisma.TransactionClient,
+    phone: string,
+    userId: string,
+  ): Promise<number> {
+    const released = await tx.$queryRaw<{ id: string }[]>`
+      UPDATE users SET phone = NULL
+      WHERE phone = ${phone} AND NOT phone_verified AND id <> ${userId}::uuid
+      RETURNING id`;
+    if (released.length > 0) {
+      await tx.userAuditLog.createMany({
+        data: released.map(({ id }) => ({
+          userId: id,
+          action: USER_ACTIVITY.PHONE_RELEASED,
+          description:
+            'Unverified phone number removed: another account verified it',
+        })),
+      });
+    }
+    return released.length;
   }
 
   async getPayoutAccounts(

@@ -16,14 +16,13 @@ import {
 export class RequestPhoneNumberOTPDto {
   /**
    * B166: an international number, with or without the "+", spaces allowed; turned into the stored form (E.164 digits,
-   * e164Digits) that users.phone's unique index compares.
+   * e164Digits), the form the verified-phone index on users.phone compares (B28.2 N2).
    */
   @IsString()
   @IsNotEmpty()
-  @IsE164Phone({
-    message:
-      'phoneNumber must contain 7 to 15 digits, including its country code',
-  })
+  @IsE164Phone(
+    'phoneNumber must contain 7 to 15 digits, including its country code',
+  )
   @Transform(toE164Digits)
   phoneNumber: string;
 }

@@ -116,6 +116,45 @@ export function verifiedDisplayName(
   return stored.kind === 'ok' ? stored.name.full : null;
 }
 
+/**
+ * B28.2 N3: whether find-recipient masks the verified name (maskVerifiedName). The CTO may choose full names (B183);
+ * that is this one constant. Beneficiaries (the caller's own saved entries) and /user/me (the caller's own name) always
+ * show it in full.
+ */
+export const MASK_RECIPIENT_VERIFIED_NAME = true;
+
+/** What replaces all but the initial of a masked word. */
+const NAME_MASK = '***';
+
+/**
+ * B28.2 N3: a verified name as another member may see it: the first name in full, then the initial of every remaining
+ * word (middle names and last name) followed by "***": "Tunde Adewale Okafor" -> "Tunde A*** O***". The initial is a
+ * whole code point, so a name outside the BMP is never cut in half. Pure, O(length).
+ */
+export function maskVerifiedName(name: VerifiedName): string {
+  const rest = [name.middle, name.last]
+    .filter((part): part is string => part !== null)
+    .flatMap((part) => part.split(' '))
+    .map(
+      (word) => `${String.fromCodePoint(word.codePointAt(0) ?? 0)}${NAME_MASK}`,
+    );
+  return [name.first, ...rest].join(' ');
+}
+
+/**
+ * B28.2 N3: the verified display name for a lookup of ANOTHER member (find-recipient): masked unless
+ * MASK_RECIPIENT_VERIFIED_NAME is off; null when there is none or it cannot be read. O(length).
+ */
+export function recipientVerifiedName(
+  row: StoredVerifiedNameColumns | null | undefined,
+): string | null {
+  const stored = readStoredVerifiedName(row);
+  if (stored.kind !== 'ok') return null;
+  return MASK_RECIPIENT_VERIFIED_NAME
+    ? maskVerifiedName(stored.name)
+    : stored.name.full;
+}
+
 /** The columns an approved verification writes (Dojah), from the parts. The display string is derived, never typed. */
 export function verifiedNameColumns(
   name: VerifiedName,

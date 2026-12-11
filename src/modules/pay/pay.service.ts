@@ -25,17 +25,15 @@ import { generateReference, maskAccountNumber } from '../../utils/money.util';
 import {
   BANK_ACCOUNT_NAME_MISMATCH,
   namesMatch,
-  readStoredVerifiedName,
-  type StoredVerifiedName,
+  recipientVerifiedName,
   type StoredVerifiedNameColumns,
   STORED_VERIFIED_NAME_SELECT,
-  VERIFIED_NAME_UNREADABLE,
   verifiedDisplayName,
   type VerifiedName,
 } from '../../utils/name-match.util';
+import { e164Digits } from '../../utils/phone.util';
 import {
   requireVerifiedIdentity,
-  requireVerifiedName,
   VERIFY_BEFORE,
 } from '../../utils/verified-name.util';
 import {
@@ -107,9 +105,7 @@ type PayUserContext = {
   firstName: string;
   lastName: string;
   otherName: string | null;
-  /** The stored verified (KYC) name, read once; payouts name the holder from it (B127, D-019). */
-  storedVerifiedName: StoredVerifiedName;
-  /** The same columns as stored, for requireVerifiedIdentity (D-019). */
+  /** The stored verified (KYC) name columns, for requireVerifiedIdentity (B127, D-019). */
   storedVerifiedNameColumns: StoredVerifiedNameColumns;
   username: string | null;
   phone: string | null;
@@ -324,28 +320,20 @@ export class PayService {
       payoutAccount.methodType,
     );
     this.assertWithdrawMethodSupported(ctx.countryCode, withdrawMethod);
-    if (withdrawMethod === 'bank_transfer') {
-      await this.assertBankAccountInVerifiedName(userId, payoutAccount);
-    }
 
-    // B127, D-019 (B28.1 F4): who the payout is from, always the verified (KYC) name, resolved before anything is
-    // debited. A bank payout already passed assertBankAccountInVerifiedName (the stored parts, D-014 N2) and keeps that
-    // rule; a mobile money payout needs a verified identity (flag and parts) and is refused here otherwise, fail closed.
-    const refusal = { logger: this.logger, userId, action: 'Withdrawal' };
+    // B127, D-019 (B28.1 F4, B28.2): who the payout is from, always the verified identity (the flag and the KYC name
+    // parts, requireVerifiedIdentity: one rule for both rails), resolved before anything is debited, fail closed. A bank
+    // payout must also go to an account in that name (D-014 N2, B110).
     const holder: VerifiedName =
-      withdrawMethod === 'mobile_money'
-        ? requireVerifiedIdentity(
+      withdrawMethod === 'bank_transfer'
+        ? this.bankPayoutHolder(ctx, payoutAccount)
+        : requireVerifiedIdentity(
             {
               identityVerified: ctx.identityVerified,
               ...ctx.storedVerifiedNameColumns,
             },
             VERIFY_BEFORE.mobileMoneyPayout,
-            refusal,
-          )
-        : requireVerifiedName(
-            ctx.storedVerifiedName,
-            VERIFIED_NAME_UNREADABLE,
-            refusal,
+            { logger: this.logger, userId, action: 'Withdrawal' },
           );
 
     const amount = parsePayAmount(dto.amount);
@@ -469,11 +457,12 @@ export class PayService {
         uid: recipient.uid,
         username: recipient.username,
         // The name the recipient typed (D-013), and (B28.1 F5, additive) the verified KYC name, null before verification:
-        // the send screen can show who the money actually reaches.
+        // the send screen can show who the money actually reaches. B28.2 N3: masked ("Tunde A*** O***") so lookups
+        // cannot harvest legal names (recipientVerifiedName, MASK_RECIPIENT_VERIFIED_NAME).
         firstName: recipient.firstName,
         lastName: recipient.lastName,
         otherName: recipient.otherName,
-        verifiedName: verifiedDisplayName(recipient.profile),
+        verifiedName: recipientVerifiedName(recipient.profile),
         avatar: recipient.profile?.avatar ?? null,
         countryCode: recipient.profile?.countryCode ?? null,
         countryName: recipient.profile?.country ?? null,
@@ -1215,7 +1204,10 @@ export class PayService {
       case 'email':
         return { email: equalsIgnoreCase(query) };
       case 'phone':
-        return { phone: query };
+        // B28.2 N2: only a VERIFIED phone names its owner (unverified numbers may be shared, or squatted), and the
+        // partial unique index users_verified_phone_key makes the match unique. The query is read in the stored form
+        // (e164Digits: "+254 0712 345 678" finds 254712345678); anything else is compared as typed and finds nothing.
+        return { phone: e164Digits(query) ?? query, phoneVerified: true };
       case 'uid':
         return { uid: equalsIgnoreCase(query) };
       case 'username':
@@ -1241,34 +1233,34 @@ export class PayService {
    * B110: a bank withdrawal pays only an account in the customer's verified (KYC) name, by the one shared rule
    * (namesMatch). Checked at withdrawal time, not only when the account was added, so an account added before the rule
    * (or under an older, looser one) cannot be paid until it passes; the stored name is the one the bank resolved when
-   * the account was added. Refused before anything is debited. O(1): one profile read.
+   * the account was added. Refused before anything is debited.
    *
-   * It needs the verified name, not a current "verified" flag: the name is written only by an approved verification,
-   * and it is the reference for whose account this is. Whether a customer may withdraw at all is the KYC tier rule
-   * (B38), not this one.
+   * B28.2: the verified identity is read by requireVerifiedIdentity, the rule every other identity-bound action uses
+   * (D-019): the verified flag AND readable name parts. A name without the flag (B118: an approval that was later
+   * undone, or written by hand) is refused like no name. Returns the holder's name. O(length), no query: the context
+   * already holds the profile.
    */
-  private async assertBankAccountInVerifiedName(
-    userId: string,
+  private bankPayoutHolder(
+    ctx: PayUserContext,
     payoutAccount: PayoutAccountRecord,
-  ): Promise<void> {
-    const verifiedName = requireVerifiedName(
-      readStoredVerifiedName(
-        await this.prisma.userProfile.findUnique({
-          where: { userId },
-          select: STORED_VERIFIED_NAME_SELECT,
-        }),
-      ),
+  ): VerifiedName {
+    const verifiedName = requireVerifiedIdentity(
+      {
+        identityVerified: ctx.identityVerified,
+        ...ctx.storedVerifiedNameColumns,
+      },
       // N2 (decided, D-014: bank payouts need a verified identity). Shipped apps show this message as sent
       // (services/api.ts throws body.message).
       'Verify your identity before withdrawing to a bank account',
-      { logger: this.logger, userId, action: 'Withdrawal' },
+      { logger: this.logger, userId: ctx.userId, action: 'Withdrawal' },
     );
     if (!namesMatch(verifiedName, payoutAccount.accountName)) {
       this.logger.warn(
-        `Withdrawal refused for user ${userId}: payout account ${payoutAccount.id} is not in the verified name`,
+        `Withdrawal refused for user ${ctx.userId}: payout account ${payoutAccount.id} is not in the verified name`,
       );
       throw new BadRequestException(BANK_ACCOUNT_NAME_MISMATCH);
     }
+    return verifiedName;
   }
 
   private resolveWithdrawMethodKey(
@@ -1384,7 +1376,6 @@ export class PayService {
       firstName: user.firstName,
       lastName: user.lastName,
       otherName: user.otherName,
-      storedVerifiedName: readStoredVerifiedName(profile),
       storedVerifiedNameColumns: {
         identityVerifiedName: profile.identityVerifiedName,
         identityVerifiedFirstName: profile.identityVerifiedFirstName,

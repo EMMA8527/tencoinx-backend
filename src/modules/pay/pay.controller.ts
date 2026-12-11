@@ -16,6 +16,7 @@ import {
   ApiTags,
 } from '@nestjs/swagger';
 import { AuthGuard } from '../../common/guards/auth.guard';
+import { AuthThrottle } from '../../common/throttle/auth-throttle.decorator';
 import {
   FindRecipientDto,
   InitiateWithdrawDto,
@@ -61,7 +62,13 @@ export class PayController {
 
   @Post('send/find-recipient')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Find a TENCOINX member to send money to' })
+  // B28.2 N3: 30 lookups per 15 minutes per session (429 after), so the directory cannot be walked.
+  @AuthThrottle('recipientLookup', 'session')
+  @ApiOperation({
+    summary: 'Find a TENCOINX member to send money to',
+    description:
+      'Rate limited: 30 per 15 minutes per session (429). By phone, only a verified number finds its owner. verifiedName is masked ("Tunde A*** O***").',
+  })
   findRecipient(
     @Req() req: AuthRequest,
     @Body() dto: FindRecipientDto,

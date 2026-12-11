@@ -64,6 +64,7 @@ CREATE TABLE "users" (
     "uid" TEXT NOT NULL,
     "email" TEXT NOT NULL,
     "phone" TEXT,
+    "phone_verified" BOOLEAN NOT NULL DEFAULT false,
     "password_hash" TEXT,
     "full_name" TEXT NOT NULL,
     "first_name" TEXT NOT NULL,
@@ -93,6 +94,16 @@ CREATE TABLE "users" (
     "is_test_user" BOOLEAN NOT NULL DEFAULT false,
 
     CONSTRAINT "users_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
+CREATE TABLE "username_holds" (
+    "username" TEXT NOT NULL,
+    "user_id" UUID NOT NULL,
+    "held_until" TIMESTAMPTZ NOT NULL,
+    "released_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT "username_holds_pkey" PRIMARY KEY ("username")
 );
 
 -- CreateTable
@@ -900,9 +911,6 @@ CREATE UNIQUE INDEX "users_uid_key" ON "users"("uid");
 CREATE UNIQUE INDEX "users_email_key" ON "users"("email");
 
 -- CreateIndex
-CREATE UNIQUE INDEX "users_phone_key" ON "users"("phone");
-
--- CreateIndex
 CREATE UNIQUE INDEX "users_username_key" ON "users"("username");
 
 -- CreateIndex
@@ -913,6 +921,12 @@ CREATE INDEX "users_created_at_idx" ON "users"("created_at");
 
 -- CreateIndex
 CREATE INDEX "users_deleted_at_idx" ON "users"("deleted_at");
+
+-- CreateIndex
+CREATE INDEX "users_phone_idx" ON "users"("phone");
+
+-- CreateIndex
+CREATE INDEX "username_holds_user_id_idx" ON "username_holds"("user_id");
 
 -- CreateIndex
 CREATE UNIQUE INDEX "withdrawal_rate_limits_user_id_kind_key" ON "withdrawal_rate_limits"("user_id", "kind");
@@ -1182,6 +1196,9 @@ CREATE UNIQUE INDEX "quidax_ramp_quotes_merchant_reference_key" ON "quidax_ramp_
 CREATE INDEX "quidax_ramp_quotes_user_id_action_token_network_currency_am_idx" ON "quidax_ramp_quotes"("user_id", "action", "token", "network", "currency", "amount", "created_at");
 
 -- AddForeignKey
+ALTER TABLE "username_holds" ADD CONSTRAINT "username_holds_user_id_fkey" FOREIGN KEY ("user_id") REFERENCES "users"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+
+-- AddForeignKey
 ALTER TABLE "withdrawal_rate_limits" ADD CONSTRAINT "withdrawal_rate_limits_user_id_fkey" FOREIGN KEY ("user_id") REFERENCES "users"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
@@ -1366,8 +1383,18 @@ ALTER TABLE "users" ADD CONSTRAINT "users_agreements_check" CHECK (
 );
 
 -- Written by hand (B166): a phone is stored as E.164 digits without the "+" (utils/phone.util.ts e164Digits), so the
--- unique index users_phone_key cannot be dodged by "+", spaces or a trunk 0 (schema.prisma, User). NULL passes.
+-- verified-phone index users_verified_phone_key cannot be dodged by "+", spaces or a trunk 0 (schema.prisma, User).
+-- NULL passes.
 ALTER TABLE "users" ADD CONSTRAINT "users_phone_e164_check" CHECK ("phone" ~ '^[1-9][0-9]{6,14}$');
+
+-- Written by hand (B28.2 N2): one account per VERIFIED phone. Partial, so a number typed at sign-up (unverified) blocks
+-- nobody: the account that confirms the SMS code takes it (ProfileService.verifyPhoneNumber), and of two confirming at
+-- once this index lets one commit. Prisma ignores partial indexes it did not create, so this causes no drift
+-- (schema.prisma, User).
+CREATE UNIQUE INDEX "users_verified_phone_key" ON "users" ("phone") WHERE "phone_verified";
+
+-- Written by hand (B28.2 N2): a verified phone is a phone (schema.prisma, User).
+ALTER TABLE "users" ADD CONSTRAINT "users_phone_verified_check" CHECK (NOT "phone_verified" OR "phone" IS NOT NULL);
 
 -- Written by hand (D-013, B28.1 F6): the agreement versions in force are what SignupDto accepts as a version, so an edit
 -- in the admin can never set one that no sign-up could send (schema.prisma, PlatformSetting).
