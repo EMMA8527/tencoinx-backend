@@ -136,9 +136,10 @@ async function main() {
   const sendBody = (over = {}) => ({
     sender: person(COUNTRY),
     destination: { accountName: 'Amina Okello', accountNumber: momo(COUNTRY, '1'), accountType: 'momo', networkId: networkFor(sellChannel)?.id },
-    channelType: 'momo', sequenceId: crypto.randomUUID(), localAmount: amountOn(sellChannel), currency: sellChannel.currency, country: COUNTRY,
+    channelType: 'momo', sequenceId: crypto.randomUUID(), currency: sellChannel.currency, country: COUNTRY,
     customerType: 'retail', customerUID: 'sandbox-tester-1', reason: 'other', forceAccept: false, directSettlement: true,
-    settlementInfo: { cryptoCurrency: 'USDT', cryptoNetwork: 'TRC20', refundAddress: TRON_OK },
+    // The API refuses amount and localAmount here: a direct-settlement send is priced in crypto only.
+    settlementInfo: { cryptoCurrency: 'USDT', cryptoNetwork: 'TRC20', cryptoAmount: 20, refundAddress: TRON_OK },
     ...over,
   });
   const idOf = (answer) => answer.body?.id ?? answer.body?.data?.id;
@@ -167,14 +168,34 @@ async function main() {
     account: () => call('GET', '/business/account'),
     coins: async () => { await call('GET', '/business/channels/crypto'); await call('GET', '/business/vaults/config'); },
     // D-018: is there a partnerFee schedule, and for both directions?
+    // The reference page says txType is collection or payment; the API refuses both and names receive and send.
     fees: async () => {
-      for (const c of channels.filter(isActive)) {
-        await call('POST', '/business/fees/get-config', { txType: c.rampType === 'deposit' ? 'collection' : 'payment', country: c.country, currency: c.currency, channelType: c.channelType, directSettlement: true });
+      for (const c of channels.filter((c) => isActive(c) && ['bank', 'momo'].includes(c.channelType))) {
+        await call('POST', '/business/fees/get-config', { txType: c.rampType === 'deposit' ? 'receive' : 'send', country: c.country, currency: c.currency, channelType: c.channelType, directSettlement: true });
       }
     },
     quotes: async () => {
       for (const c of channels.filter(isActive)) {
-        await call('POST', '/business/api/quote', { currency: c.currency, localAmount: amountOn(c), coin: 'USDT', network: 'TRC20', channelId: c.id, transactionType: c.rampType === 'deposit' ? 'Buy' : 'Sell' });
+        await call('POST', '/business/api/quote', { currency: c.currency, ...(c.rampType === 'deposit' ? { localAmount: amountOn(c) * 10 } : { cryptoAmount: 20 }), coin: 'USDT', network: 'TRC20', channelId: c.id, transactionType: c.rampType === 'deposit' ? 'Buy' : 'Sell' });
+      }
+    },
+    // What each network costs the customer, both ways, for the same amount.
+    networkCosts: async () => {
+      for (const coin of ['USDT', 'USDC']) {
+        for (const network of ['TRC20', 'ERC20', 'BASE', 'POLYGON', 'SOL', 'CELO', 'BEP20']) {
+          const shared = { currency: buyChannel.currency, coin, network };
+          await call('POST', '/business/api/quote', { ...shared, localAmount: 200_000, channelId: buyChannel.id, transactionType: 'Buy' });
+          await call('POST', '/business/api/quote', { ...shared, cryptoAmount: 50, channelId: sellChannel.id, transactionType: 'Sell' });
+        }
+      }
+    },
+    // Kenya M-PESA, which the docs contradict themselves on.
+    kenyaMomo: async () => {
+      const channel = find('KE', 'deposit');
+      if (!channel) return;
+      for (const network of networks.filter((n) => n.country === 'KE' && n.accountNumberType === 'phone')) {
+        const id = await place('receive', receiveBody({ recipient: person('KE'), source: { accountType: 'momo', accountNumber: momo('KE', '1'), networkId: network.id }, localAmount: 5_000, currency: 'KES', country: 'KE', forceAccept: true }));
+        if (id) await follow('receive', id, afterCrypto);
       }
     },
     names: async () => {
@@ -226,7 +247,8 @@ async function main() {
       const sell = sendBody();
       await call('POST', '/business/send', sell);
       await call('POST', '/business/send', sell);
-      await call('POST', '/business/send', { ...sell, localAmount: sell.localAmount + 100 });
+      await call('POST', '/business/send', { ...sell, settlementInfo: { ...sell.settlementInfo, cryptoAmount: 21 } });
+      await call('GET', `/business/send/sequence-id/${sell.sequenceId}`);
       await call('GET', `/business/receive/sequence-id/${crypto.randomUUID()}`); // what "not found" looks like
     },
     validation: async () => {
