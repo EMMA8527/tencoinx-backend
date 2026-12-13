@@ -5,9 +5,10 @@ import { QuidaxProvider } from './quidax.provider';
 import type { TradeProvider } from './trade-provider';
 import { TRADE_PROVIDERS, TradeProviders } from './trade-providers.service';
 import { TradeRoutes } from './trade-routes.service';
+import { YellowCardCustomers } from './yellowcard-customers.service';
 
-/** The trade providers and the routes that pick one (YC1). PrismaService, NotificationService and
- * OpenXSwitchChains are global. */
+/** The trade providers and the routes that pick one (YC1). PrismaService, IdentityVault,
+ * NotificationService and OpenXSwitchChains are global. */
 @Module({
   imports: [QuidaxModule],
   providers: [
@@ -19,12 +20,14 @@ import { TradeRoutes } from './trade-routes.service';
     },
     TradeProviders,
     CountryReadinessService,
+    YellowCardCustomers,
     TradeRoutes,
   ],
   exports: [
     QuidaxProvider,
     TradeProviders,
     CountryReadinessService,
+    YellowCardCustomers,
     TradeRoutes,
   ],
 })

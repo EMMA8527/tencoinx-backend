@@ -82,6 +82,9 @@ const REFUSES_ANY = ['AuthenticationError', 'PermissionError'] as const;
 const REFUSES_READ: readonly YellowCardErrorCode[] = [
   ...REFUSES_ANY,
   'ValidationError',
+  // A quote answers with the next two: the first for an amount (too small after fees), the second for the rest.
+  'PaymentValidationError',
+  'WidgetQuoteValidationError',
   'InvalidRequestBody',
   'InvalidPhoneNumberFormat',
   'ResolveAccountError',
@@ -109,8 +112,9 @@ const NOT_FOUND: readonly YellowCardErrorCode[] = [
 ];
 
 /**
- * What a repeated sequenceId answers is not documented. A refusal that mentions one means an order may exist, which is the
- * opposite of "nothing exists".
+ * A repeated sequenceId answers 400 PaymentValidationError, "sequenceId already used", whatever the body (sandbox,
+ * 2026-12-13): the same code as "nothing was placed, the body is wrong". So a refusal that mentions one means an order
+ * exists, which is the opposite of "nothing exists". Wider than the exact words, which are not documented.
  */
 const SPEAKS_OF_A_DUPLICATE = /sequence[\s_-]*id|duplicate|already/i;
 

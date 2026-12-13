@@ -40,6 +40,20 @@ export class UserProfileEntity {
   city: string | null;
 
   @Expose()
+  @ApiPropertyOptional({
+    nullable: true,
+    description: 'The street address the customer saved, or null',
+  })
+  address: string | null;
+
+  @Expose()
+  @ApiPropertyOptional({
+    nullable: true,
+    description: 'When the customer saved their address, or null',
+  })
+  addressDeclaredAt: Date | null;
+
+  @Expose()
   @ApiPropertyOptional({ example: 'Nigeria', nullable: true })
   country: string | null;
 

@@ -99,7 +99,7 @@ export interface ReadinessFacts {
   readonly ratesSyncedAt: ReadonlyMap<string, Date>;
   /** Coins that Yellow Card, OpenXSwitch and our asset list all support; null when that could not be worked out. */
   readonly sharedCoins: readonly { limits: Prisma.JsonValue }[] | null;
-  /** What Yellow Card requires and this build cannot take from a verified customer's record. */
+  /** What Yellow Card requires and this build cannot take from a verified customer's record in this country. */
   readonly missingCustomerFields: readonly (keyof OrderCustomer)[];
   /** The checks whose newest record for this scope says passed. */
   readonly confirmed: ReadonlySet<LaunchCheck>;

@@ -34,6 +34,7 @@ import { OpenXSwitchModule } from './services/openxswitch/openxswitch.module';
 import { PlatformSettingsModule } from './services/platform-settings/platform-settings.module';
 import { TradeableAssetModule } from './services/tradeable-asset/tradeable-asset.module';
 import { ExchangeRateModule } from './services/exchange-rate/exchange-rate.module';
+import { IdentityVaultModule } from './services/identity-vault/identity-vault.module';
 import { MarketModule } from './modules/market/market.module';
 import { StorableTextPipe } from './common/pipes/storable-text.pipe';
 import { AppController } from './app.controller';
@@ -43,6 +44,7 @@ const MINUTE_MS = 60_000;
 @Module({
   imports: [
     PrismaModule,
+    IdentityVaultModule,
     RedisModule,
     SecurityModule,
     // Global, wildcard off: events are named constants. Many listeners per event is legitimate; warn past 200.

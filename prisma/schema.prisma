@@ -222,7 +222,7 @@ model User {
   quidaxRampQuotes         QuidaxRampQuote[]
   unmatchedDeposits        UnmatchedDeposit[]
 
-  usernameHolds            UsernameHold[]
+  usernameHolds UsernameHold[]
 
   @@index([createdAt])
   @@index([deletedAt])
@@ -275,6 +275,10 @@ model UserProfile {
   zipCode         String? @map("zip_code")
   country         String?
 
+  // YC4: when the customer typed address, city and state themselves (PUT /profile/address). Null: they never did, and what
+  // those columns hold is not an address to give a provider (sign-up writes state '--'). Declared, never verified.
+  addressDeclaredAt DateTime? @map("address_declared_at") @db.Timestamptz
+
   kycLevel         Int       @default(0) @map("kyc_level")
   kycStatus        KycStatus @default(PENDING) @map("kyc_status")
   vipLevel         Int       @default(1) @map("vip_level")
@@ -291,17 +295,29 @@ model UserProfile {
   idVerificationIsProcessing Boolean   @default(false) @map("id_verification_is_processing")
   identityVerified           Boolean   @default(false) @map("identity_verified")
   identityVerifiedAt         DateTime? @map("identity_verified_at") @db.Timestamptz
-  // B86 (AML): one ID, one verified account. A partial unique index on (identity_type, identity_number) WHERE
-  // identity_verified is written by hand at the end of the init migration (Prisma cannot express a partial index without
-  // a preview feature, and ignores one it did not create). The Dojah webhook also checks it under a lock.
+  // B92: an ID number is stored encrypted (*_enc, AES-256-GCM, utils/identity-crypto.ts) and never in plain text. The plain
+  // columns (identity_number, nin_number, bvn_number) are what rows written before that hold until
+  // scripts/encrypt-identity-numbers.js has run: read, never written, which a trigger in migration 20261214090000 enforces.
+  // They go in a later migration, once no row holds one.
+  // B86 (AML): one ID, one verified account. identity_number_hash is a keyed hash (HMAC-SHA256) of type and number; a
+  // partial unique index on it WHERE identity_verified is written by hand in the same migration (Prisma cannot express
+  // one without a preview feature, and ignores one it did not create). The older one on (identity_type, identity_number)
+  // still guards the plain rows. The Dojah webhook also checks both under a lock.
   identityType               String?   @map("identity_type")
   identityNumber             String?   @map("identity_number")
+  identityNumberEnc          String?   @map("identity_number_enc")
+  identityNumberHash         String?   @map("identity_number_hash")
+  // B226: the country that issued the verified ID (ISO 3166 alpha-2), as far as Dojah's record proves it; null when it does
+  // not. Only a Yellow Card trade needs it (trading/yellowcard-customer.ts).
+  identityCountry            String?   @map("identity_country")
   ninVerified                Boolean   @default(false) @map("nin_verified")
   ninVerifiedAt              DateTime? @map("nin_verified_at") @db.Timestamptz
   ninNumber                  String?   @map("nin_number")
+  ninNumberEnc               String?   @map("nin_number_enc")
   bvnVerified                Boolean   @default(false) @map("bvn_verified")
   bvnVerifiedAt              DateTime? @map("bvn_verified_at") @db.Timestamptz
   bvnNumber                  String?   @map("bvn_number")
+  bvnNumberEnc               String?   @map("bvn_number_enc")
   // B26.2 (N1, D-013): the verified (KYC) name from the government record, as Dojah returned it. identityVerifiedName is
   // the display string (first, middle, last, single-spaced); the parts are what name matching and providers use, so
   // nothing ever splits the display string to guess which word is the first or last name (utils/name-match.util.ts). A
@@ -1375,15 +1391,15 @@ model ExchangeRateHold {
 }
 
 model CryptoTradeTransaction {
-  id                        String  @id @default(uuid(7)) @db.Uuid
-  reference                 String  @unique
-  sequenceId                String? @map("sequence_id")
+  id                        String          @id @default(uuid(7)) @db.Uuid
+  reference                 String          @unique
+  sequenceId                String?         @map("sequence_id")
   // Who the order was placed with, written once at creation and no default: every later look at the trade goes to this
   // provider, whatever trade_routes says by then (YC1).
   provider                  TradeProviderId
-  transactionId             String? @map("transaction_id")
+  transactionId             String?         @map("transaction_id")
   // Derived from the customer's idempotency key: one order per key, even when the same request arrives twice at once
-  transactionGroupReference String? @unique @map("transaction_group_reference")
+  transactionGroupReference String?         @unique @map("transaction_group_reference")
 
   type   TransactionType // BUY_CRYPTO or SELL_CRYPTO
   status TransactionStatus @default(PENDING)

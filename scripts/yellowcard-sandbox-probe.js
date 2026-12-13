@@ -166,6 +166,8 @@ async function main() {
 
   const probes = {
     account: () => call('GET', '/business/account'),
+    // B230: the 2026-12-13 run did not ask for these, so which of `buy` and `sell` is higher here is still only inferred from quotes.
+    rates: () => call('GET', '/business/rates'),
     coins: async () => { await call('GET', '/business/channels/crypto'); await call('GET', '/business/vaults/config'); },
     // D-018: is there a partnerFee schedule, and for both directions?
     // The reference page says txType is collection or payment; the API refuses both and names receive and send.

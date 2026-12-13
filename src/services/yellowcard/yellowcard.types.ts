@@ -23,7 +23,8 @@ export function toOrderId(text: string): OrderId | null {
 
 /**
  * The error codes Yellow Card documents, with the HTTP status each comes with (docs/errors-api, and the examples in the
- * API reference: ValidationError, NotFoundError). Nothing outside this list is ever a definite answer.
+ * API reference: ValidationError, NotFoundError), plus WidgetQuoteValidationError, which the docs leave out and the sandbox
+ * answers to a quote (2026-12-13). Nothing outside this list is ever a definite answer.
  */
 export const YELLOW_CARD_ERROR_STATUS = {
   AuthenticationError: 401,
@@ -33,6 +34,7 @@ export const YELLOW_CARD_ERROR_STATUS = {
   InvalidRequestBody: 400,
   InvalidPhoneNumberFormat: 400,
   ResolveAccountError: 400,
+  WidgetQuoteValidationError: 400,
   PaymentExpired: 400,
   PaymentInvalidState: 400,
   PaymentNotFound: 404,
@@ -126,6 +128,7 @@ export interface Network {
   id: string;
   name: string;
   country: string | null;
+  /** Null too for a bank that has one code per branch (an object, for some banks of KE, BW and GA). Orders use `id`. */
   code: string | null;
   accountType: 'phone' | 'bank' | 'other';
   active: boolean;
@@ -189,16 +192,16 @@ export interface FeeConfigInput {
   method: PayMethod;
 }
 
-export interface QuoteInput {
-  direction: 'buy' | 'sell';
+/** A sale is quoted by the crypto sold and nothing else: "provide cryptoAmount for Sell" (sandbox, 2026-12-13). */
+export type QuoteInput = {
   currency: string;
   coin: CryptoCoin;
   network: CryptoNetworkCode;
   channelId: string;
-  amount:
-    | { in: 'local'; value: Prisma.Decimal }
-    | { in: 'crypto'; value: Prisma.Decimal };
-}
+} & (
+  | { direction: 'buy'; localAmount: Prisma.Decimal }
+  | { direction: 'sell'; cryptoAmount: Prisma.Decimal }
+);
 
 /** POST /business/api/quote. Indicative only: the price is set when the order is placed. */
 export interface Quote {
@@ -278,7 +281,8 @@ export interface OrderCustomer {
   /** E.164 with the leading +. */
   phone: string;
   email: string;
-  address: string;
+  /** As the customer declared it; null when they have not. The sandbox takes an order without one; live is unproven. */
+  address: string | null;
   /** YYYY-MM-DD. Sent as MM/DD/YYYY. */
   dateOfBirth: string;
   idType: string;
@@ -330,7 +334,18 @@ export interface SendInput extends OrderInput {
   };
 }
 
-/** Every order status in the API reference. */
+/**
+ * Every order status in the API reference. What the sandbox really did (2026-12-13; the saved answers are replayed in
+ * scripts/e2e/yellowcard-replay-checks.js). The last word of each line is where the order stopped:
+ * - buy: pending_approval, process, processing, complete, settlement_pending, settlement_complete. So `complete` means
+ *   paid, NOT finished: the crypto is still to come.
+ * - buy whose crypto payout failed: ... complete, settlement_pending, pending_refund, refund_processing, refunded, with no
+ *   call from us.
+ * - buy not accepted in time: pending_approval, expired. Denied: pending_approval, denied. Payment failed: failed.
+ * - sale: created, process, processing, complete. Here `complete` IS finished.
+ * - sale whose payout failed: ... processing, pending_refund, refund_processing, then refunded or refund_failed.
+ * The same word can therefore be final on one side and not on the other: never judge a status without the side.
+ */
 export const ORDER_STATUSES = [
   'pre_created',
   'created',
@@ -430,7 +445,11 @@ interface Order {
   /** `unrecognised` goes to a person; the word itself is in `rawStatus`. */
   status: OrderStatus | 'unrecognised';
   rawStatus: string;
-  /** "Sub-status of the settlement leg, distinct from the top-level status". Null when there is none. */
+  /**
+   * "Sub-status of the settlement leg, distinct from the top-level status". Null when there is none. Seen on buys only:
+   * `pending` beside a top-level `complete`, then `complete` beside `settlement_complete`, or `failed` beside a refund. It
+   * never says `settlement_complete` itself (B232).
+   */
   settlementStatus: OrderStatus | 'unrecognised' | null;
   errorCode: OrderErrorCode | 'unrecognised' | null;
   country: string;

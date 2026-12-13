@@ -25,7 +25,7 @@ const path = require('node:path');
 const net = require('node:net');
 const dns = require('node:dns');
 const util = require('node:util');
-const { createHmac, randomUUID } = require('node:crypto');
+const { createHmac, randomBytes, randomUUID } = require('node:crypto');
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Network: only loopback is reachable.
@@ -109,6 +109,8 @@ const SECRETS = {
   quidaxWebhookSecret: 'qdx-webhook-secret-e2e-9e9e',
   termiiApiKey: 'termii-api-key-e2e-2e2e',
   yellowcardSecretKey: 'yc-secret-key-e2e-3f3f',
+  identityEncryptionKey: randomBytes(32).toString('base64'),
+  identityHashKey: randomBytes(32).toString('base64'),
 };
 const PASSWORD = 'Sup3rSecretPw9x';
 const PIN = '7391';
@@ -268,6 +270,9 @@ Object.assign(process.env, {
   RECONCILE_INTERVAL_MINUTES: '1440',
   RECONCILE_STALE_MINUTES: '15',
   RECONCILE_NOT_FOUND_AFTER_HOURS: '24',
+  // B92: required to start. Made for this run; in SECRETS too, so the leak checks look for them.
+  IDENTITY_ENCRYPTION_KEYS: `e2e1:${SECRETS.identityEncryptionKey}`,
+  IDENTITY_HASH_KEY: SECRETS.identityHashKey,
   // One trusted proxy hop: requests without X-Forwarded-For still key on the socket address; the B49/B61 checks send one.
   TRUST_PROXY: '1',
 });
@@ -316,6 +321,8 @@ const Bull = require('bull');
 const { recordQuidaxTrading } = require('./quidax-recording');
 const { yellowCardChecks } = require('./yellowcard-checks');
 const { yellowCardCatalogChecks } = require('./yellowcard-catalog-checks');
+const { yellowCardReplayChecks } = require('./yellowcard-replay-checks');
+const { yellowCardCustomerChecks } = require('./yellowcard-customer-checks');
 
 let app;
 let prisma;
@@ -379,6 +386,9 @@ async function waitFor(checkFn, timeoutMs = 8_000, everyMs = 50) {
   }
   return value;
 }
+
+/** B92: the one way ID numbers are stored and read. */
+const vaultOf = () => app.get(dist('services/identity-vault/identity-vault.service').IdentityVault, { strict: false });
 
 /** Waits until the notification queue has nothing waiting, running or scheduled for retry. */
 async function notificationQueueIdle(timeoutMs = 8_000) {
@@ -1527,7 +1537,7 @@ async function main() {
   const kycWebhook = (user) => dojahWebhook({ reference_id: user.userId, verification_status: 'Completed' });
   const kycProfile = (user) => prisma.userProfile.findUnique({ where: { userId: user.userId } });
   const kycHistory = (user) => prisma.kycHistory.findMany({ where: { userId: user.userId, provider: 'DOJAH' }, orderBy: { createdAt: 'asc' } });
-  const heldForReview = (profile) => profile.kycStatus === 'PENDING' && profile.isUnderReview === true && profile.identityVerified === false && profile.kycLevel < 2 && profile.bvnVerified === false && profile.identityNumber === null;
+  const heldForReview = (profile) => profile.kycStatus === 'PENDING' && profile.isUnderReview === true && profile.identityVerified === false && profile.kycLevel < 2 && profile.bvnVerified === false && profile.identityNumber === null && profile.identityNumberEnc === null;
 
   await section('Dojah webhook: signature, refetched record', async () => {
     // addPayoutAccount marks the fixture identity verified (B28.2); alice's real verification is what this section tests.
@@ -1640,7 +1650,7 @@ async function main() {
     const goodProfile = await kycProfile(good);
     const tier2 = await prisma.kycTierRule.findFirst({ where: { fiatCurrencyConfigId: 'ng_ngn', level: 2 } });
     const goodUser = await prisma.user.findUnique({ where: { id: good.userId } });
-    check('B72: a good result (match and liveness above thresholds, BVN, compatible name) is approved', goodRes.status === 200 && goodProfile.kycStatus === 'VERIFIED' && goodProfile.identityVerified === true && goodProfile.kycLevel === 2 && goodProfile.kycTierId === tier2.id && goodProfile.bvnVerified === true && goodProfile.bvnNumber === kycIdFor(good) && goodProfile.isUnderReview === false, { goodRes, kycStatus: goodProfile.kycStatus, level: goodProfile.kycLevel });
+    check('B72: a good result (match and liveness above thresholds, BVN, compatible name) is approved', goodRes.status === 200 && goodProfile.kycStatus === 'VERIFIED' && goodProfile.identityVerified === true && goodProfile.kycLevel === 2 && goodProfile.kycTierId === tier2.id && goodProfile.bvnVerified === true && goodProfile.bvnNumber === null && vaultOf().readNumber(goodProfile) === kycIdFor(good) && goodProfile.isUnderReview === false, { goodRes, kycStatus: goodProfile.kycStatus, level: goodProfile.kycLevel });
     check('B72: the verified name comes from the government record, not the app-filled user_data', goodProfile.identityVerifiedName?.startsWith('TÉSTER') && goodProfile.identityVerifiedName.endsWith('KYCGOOD'), { name: goodProfile.identityVerifiedName });
     check('D-013: approval leaves the customer\'s own (display) name as they typed it; the record\'s name lives only in the verified parts',
       goodUser.fullName === 'Kycgood Tester' && goodUser.firstName === 'Kycgood' && goodUser.lastName === 'Tester', { full: goodUser.fullName, first: goodUser.firstName, last: goodUser.lastName });
@@ -1699,16 +1709,16 @@ async function main() {
     const twinRes = await withPatched(app.get(DojahService), 'getVerification', async (reference) => twinRecords.get(reference), () => Promise.all([kycWebhook(twinA), kycWebhook(twinB)]));
     const twinStatuses = [(await kycProfile(twinA)).kycStatus, (await kycProfile(twinB)).kycStatus].sort();
     check('B86: two accounts verifying the same BVN at the same moment: exactly one is approved, the other goes to review, no 500',
-      twinRes.every((r) => r.status === 200) && JSON.stringify(twinStatuses) === '["PENDING","VERIFIED"]' && (await prisma.userProfile.count({ where: { identityVerified: true, identityNumber: twinId } })) === 1,
+      twinRes.every((r) => r.status === 200) && JSON.stringify(twinStatuses) === '["PENDING","VERIFIED"]' && (await prisma.userProfile.count({ where: { identityVerified: true, identityNumberHash: vaultOf().seal(twinA.userId, 'bvn', twinId).identityNumberHash } })) === 1,
       { statuses: twinRes.map((r) => r.status), twinStatuses });
     let indexRefused = false;
     try {
-      await prisma.userProfile.update({ where: { userId: copier.userId }, data: { identityVerified: true, identityType: 'bvn', identityNumber: sharedId } });
+      await prisma.userProfile.update({ where: { userId: copier.userId }, data: { identityVerified: true, identityType: 'bvn', ...vaultOf().seal(copier.userId, 'bvn', sharedId) } });
     } catch (error) {
       indexRefused = error?.code === 'P2002';
     }
-    const unverifiedDupe = await prisma.userProfile.update({ where: { userId: copier.userId }, data: { identityVerified: false, identityType: 'bvn', identityNumber: sharedId } }).then(() => true, () => false);
-    await prisma.userProfile.update({ where: { userId: copier.userId }, data: { identityType: null, identityNumber: null } });
+    const unverifiedDupe = await prisma.userProfile.update({ where: { userId: copier.userId }, data: { identityVerified: false, identityType: 'bvn', ...vaultOf().seal(copier.userId, 'bvn', sharedId) } }).then(() => true, () => false);
+    await prisma.userProfile.update({ where: { userId: copier.userId }, data: { identityType: null, identityNumberEnc: null, identityNumberHash: null, bvnNumberEnc: null } });
     check('B86: the partial unique index refuses a second VERIFIED row for one ID, and allows the same ID on an unverified row', indexRefused && unverifiedDupe, { indexRefused, unverifiedDupe });
 
     // Units: the lookup's two answer shapes, thresholds from the environment, the name rule.
@@ -6643,7 +6653,7 @@ async function main() {
     const vaUnverified = await api('POST', '/profile/virtual-account', { token: vee.token });
     const setupUnverified = await api('POST', '/profile/payment-setup', { token: vee.token });
     // B118: kycStatus VERIFIED alone (no verified flag, no verified name) used to pass UserIdVerificationGuard.
-    await prisma.userProfile.update({ where: { userId: vee.userId }, data: { kycStatus: 'VERIFIED', identityType: 'bvn', identityNumber: veeBvn } });
+    await prisma.userProfile.update({ where: { userId: vee.userId }, data: { kycStatus: 'VERIFIED', identityType: 'bvn', ...vaultOf().seal(vee.userId, 'bvn', veeBvn) } });
     const vaStatusOnly = await api('POST', '/profile/virtual-account', { token: vee.token });
     // The flag without readable name parts is refused too (never named by the typed name).
     await prisma.userProfile.update({ where: { userId: vee.userId }, data: { identityVerified: true } });
@@ -8126,15 +8136,16 @@ async function main() {
       syncSale: async (trade) => { asked.push(`syncSale ${trade.id}`); return { kind: 'unclear', reason: 'test' }; },
     };
     let others;
-    // YC3: a Yellow Card route also needs a ready country; that gate has its own section.
+    // YC3, YC4: a Yellow Card route also needs a ready country and a complete customer; those gates have their own sections.
+    const customers = app.get(dist('modules/crypto/trading/yellowcard-customers.service').YellowCardCustomers, { strict: false });
     const readiness = app.get(CountryReadinessService, { strict: false });
-    const withOther = await quidaxRequests(() => withPatched(readiness, 'recentReadiness', async () => [], () => withPatched(registry, 'byId', new Map([...registry.byId, ['YELLOW_CARD', other]]), async () => {
+    const withOther = await quidaxRequests(() => withPatched(readiness, 'recentReadiness', async () => [], () => withPatched(customers, 'require', async () => undefined, () => withPatched(registry, 'byId', new Map([...registry.byId, ['YELLOW_CARD', other]]), async () => {
       const answers = await inTurn(everything(ada));
       others = [await tradeOf(answers[2]), await tradeOf(answers[3])];
       for (const trade of others) await due(trade);
       const run = await reconciler.runOnce();
       return { answers, run };
-    })));
+    }))));
     check('YC1: with the route\'s provider registered, quotes and trades go to it, it is saved on the trade, and the requery asks it, not Quidax',
       withOther.count === 0 && withOther.value.answers.map((r) => r.status).join() === '200,200,201,201' && withOther.value.answers[0].body.data.merchantReference === null && others.every((t) => t.provider === 'YELLOW_CARD')
       && asked.join() === `quoteBuy,quoteSell,placeBuy,placeSell,syncBuy ${others[0].id},syncSale ${others[1].id}`, { count: withOther.count, asked, answers: withOther.value.answers.map((r) => [r.status, r.body.message]), providers: others.map((t) => t.provider) });
@@ -8161,7 +8172,7 @@ async function main() {
     check('YC1: a reopened sale keeps its graver reason and stays in the scan, backing off', rows[2].reviewReason === 'sale-sent-after-failed' && rows[2].reconcileAttempts === 1 && rows[2].nextReconcileAt > new Date() && gone.value.sale.error === 1, { run: gone.value, row: [rows[2].reviewReason, rows[2].reconcileAttempts, rows[2].nextReconcileAt] });
 
     for (const direction of ['BUY', 'SELL']) await route(direction, { enabled: true, provider: 'QUIDAX' });
-    const spelled = await app.get(TradeRoutes, { strict: false }).providerForNewTrade({ countryCode: ' ng ', direction: 'BUY', paymentMethod: 'BANK_TRANSFER' });
+    const spelled = await app.get(TradeRoutes, { strict: false }).providerForNewTrade({ userId: alice.userId, countryCode: ' ng ', direction: 'BUY', paymentMethod: 'BANK_TRANSFER' });
     const back = await inTurn([() => buy(ada)]);
     check('YC1: with the routes back, Nigeria buys from Quidax again; a profile country in another spelling finds the same route', back[0].status === 201 && (await tradeOf(back[0])).provider === 'QUIDAX' && spelled.id === 'QUIDAX', back[0].body);
   });
@@ -8199,6 +8210,14 @@ async function main() {
 
   await section('YC3: the Yellow Card catalog, exchange rates, limits and country readiness', async () => {
     await yellowCardCatalogChecks({ app, api, check, prisma, dist, Prisma, capturedLogs, secretKey: SECRETS.yellowcardSecretKey, redis, signUpAndIn, resetLimits, withPatched, waitFor, getQueueToken, PIN });
+  });
+
+  await section('YC4 A: Yellow Card\'s real sandbox answers, replayed through the client', async () => {
+    await yellowCardReplayChecks({ check, dist, Prisma });
+  });
+
+  await section('YC4 B: ID numbers encrypted, countries, dates, ID types, address', async () => {
+    await yellowCardCustomerChecks({ app, api, check, prisma, dist, capturedLogs, signUpAndIn, resetLimits, withPatched, waitFor, kycRecord, kycWebhook, kycProfile, kycHistory, vaultOf, flw, kycNameCols, setDojahEntity: (entity) => { dojahEntity = entity; } });
   });
 
   await section('Database errors never reach the client', async () => {

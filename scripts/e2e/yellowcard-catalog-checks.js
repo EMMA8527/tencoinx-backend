@@ -325,7 +325,7 @@ async function yellowCardCatalogChecks(h) {
     const alone = [
       [codes({ catalog: null }), '1 catalog-stale'], [codes({ catalog: { environment: 'sandbox', syncedAt: new Date(+now - 61 * MINUTE) } }), '1 catalog-stale'], [codes({ catalog: { environment: 'production', syncedAt: now } }), '1 catalog-stale'],
       [codes({ channels: [], channelsWithNetwork: new Set() }), '1 channel-not-active'], [codes({ channelsWithNetwork: new Set() }), '1 network-not-active'],
-      [codes({}, { ...scope, countryCode: 'BJ' }), '2 phone-rule-missing'], [codes(without('SMS_DELIVERY')), '2 sms-delivery-not-confirmed'],
+      [codes({}, { ...scope, countryCode: 'US' }), '2 phone-rule-missing'], [codes(without('SMS_DELIVERY')), '2 sms-delivery-not-confirmed'],
       [codes({ configs: [] }), '3 country-config-missing'], [codes({ configs: [...facts().configs, ...facts().configs] }), '3 country-config-ambiguous'], [codes({ channels: [{ ...facts().channels[0], currency: 'USD' }] }), '3 country-config-currency-differs'],
       [codes({ configs: [{ currencyCode: 'UGX', kycTiers: [] }] }), '4 kyc-tiers-missing'], [codes(tier(null, 5)), '4 kyc-tier-limits-missing'], [codes(tier(5, null)), '4 kyc-tier-limits-missing'],
       [codes({ route: null }), '5 route-limits-missing'], [codes({ route: { minAmount: null, maxAmount: null, currency: null } }), '5 route-limits-missing'], [codes({ route: { minAmount: D(1), maxAmount: D(14999), currency: 'UGX' } }), '5 route-limits-unusable no-amount-allowed'],
@@ -347,8 +347,8 @@ async function yellowCardCatalogChecks(h) {
     const UG = ['UG', 'BUY', 'BANK_TRANSFER'];
     const list = async (...args) => (await readiness.countryReadiness(...(args.length ? args : UG))).map((f) => f.code).join();
     const atStart = await list();
-    const fieldsNow = (await readiness.countryReadiness(...UG)).find((f) => f.item === 7).fields;
-    check('YC3 readiness: a new country is closed for every reason at once; the fields this build cannot supply are country, address, date of birth and ID type', atStart === 'sms-delivery-not-confirmed,kyc-tiers-missing,route-limits-missing,identity-flow-not-confirmed,customer-fields-unavailable,refund-route-not-confirmed,live-trade-not-confirmed' && fieldsNow.sort().join() === 'address,country,dateOfBirth,idType', { atStart, fieldsNow });
+    const fieldsNow = (await readiness.countryReadiness(...UG)).find((f) => f.item === 7);
+    check('YC3 readiness: a new country is closed for every reason at once; no field of the customer is missing (YC4)', atStart === 'sms-delivery-not-confirmed,kyc-tiers-missing,route-limits-missing,identity-flow-not-confirmed,refund-route-not-confirmed,live-trade-not-confirmed' && fieldsNow === undefined, { atStart, fieldsNow });
 
     await prisma.kycTierRule.create({ data: { fiatCurrencyConfigId: 'ug_ugx', level: 1, title: 'Tier 1', dailyLimitLocal: 10_000_000, monthlyLimitLocal: 100_000_000, requirements: [], documentTypes: [] } });
     const routeOn = { countryCode_direction_paymentMethod: { countryCode: 'UG', direction: 'BUY', paymentMethod: 'BANK_TRANSFER' } };
@@ -367,23 +367,27 @@ async function yellowCardCatalogChecks(h) {
     const withdrawn = await list();
     await record('SMS_DELIVERY');
     const noProof = await record('SMS_DELIVERY', { evidence: '  ' }).then(() => 'stored', (error) => error.status);
-    check('YC3 readiness: a confirmation counts only for its own country, direction and method, keeps who, when and the evidence, can be withdrawn, and needs evidence', otherScope === 'customer-fields-unavailable,refund-route-not-confirmed,live-trade-not-confirmed' && recorded === 'customer-fields-unavailable' && proof.evidence === 'ticket 12' && proof.recordedBy === 'ops@tencoinx' && proof.countryCode === 'UG' && proof.recordedAt instanceof Date
-      && withdrawn === 'sms-delivery-not-confirmed,customer-fields-unavailable' && noProof === 400 && (await prisma.countryLaunchCheck.count()) === 8, { otherScope, recorded, withdrawn, noProof });
+    check('YC3 readiness: a confirmation counts only for its own country, direction and method, keeps who, when and the evidence, can be withdrawn, and needs evidence', otherScope === 'refund-route-not-confirmed,live-trade-not-confirmed' && recorded === '' && proof.evidence === 'ticket 12' && proof.recordedBy === 'ops@tencoinx' && proof.countryCode === 'UG' && proof.recordedAt instanceof Date
+      && withdrawn === 'sms-delivery-not-confirmed' && noProof === 400 && (await prisma.countryLaunchCheck.count()) === 8, { otherScope, recorded, withdrawn, noProof });
 
     const placed = [];
     const other = { id: provider, name: 'Other', resolveNetwork: (chain) => chain.toUpperCase(),
       quoteBuy: async (input) => { placed.push('quote'); return { kind: 'indicative', fiatAmount: input.fiatAmount, cryptoAmount: D(3) }; },
       placeBuy: async (input) => { placed.push('buy'); return { reference: `OTH-${input.orderReference}`, orderReference: input.orderReference, providerTransactionId: randomUUID(), fiatAmount: input.fiatAmount, cryptoAmount: D(3), cryptoCurrency: 'USDT', providerFee: D(0), payment: { kind: 'BANK_TRANSFER', accountName: 'Other', accountNumber: '1', bankName: 'Other', amountExpected: '1', reference: '1' }, records: { settlementInfo: {}, fiatResponse: {}, tradeResponse: {} } }; } };
     const ama = await signUpAndIn('yc3ama', 'ug_ugx', { verifiedAs: 'E2E Tester' });
+    const vault = get(dist('services/identity-vault/identity-vault.service').IdentityVault);
+    await prisma.userProfile.update({ where: { userId: ama.userId }, data: { identityCountry: 'UG', identityVerifiedDob: '1990-05-14', identityType: 'ug-national-id', ...vault.seal(ama.userId, 'ug-national-id', 'CM90123YC3') } });
     const buy = async () => { await resetLimits(); return api('POST', '/crypto/buy', { token: ama.token, body: { idempotencyKey: randomUUID(), amount: 50000, token: 'USDT', network: 'tron', pin: PIN } }); };
     const closed = (r) => r.status === 400 && r.body.message === 'Buying crypto is not available in your country yet.';
     const fresh = () => readiness.recent.clear();
     await withPatched(registry, 'byId', new Map([...registry.byId, [provider, other]]), async () => {
       await prisma.tradeRoute.update({ where: routeOn, data: { enabled: true } });
       from = capturedLogs.length;
+      await record('IDENTITY_FLOW', { passed: false });
       const notReady = await buy();
-      check('YC3 trade path: a route that is on in a country that is not ready is refused with the usual 400, says why in the log, and the provider is not asked', closed(notReady) && placed.length === 0 && logsFrom(from, /^WARN Trade route UG\/BUY\/BANK_TRANSFER is enabled for YELLOW_CARD, but the country is not ready: trade refused \(7 customer-fields-unavailable\)/).length === 1, notReady.body);
-      await withPatched(readiness, 'missingCustomerFields', () => [], async () => {
+      check('YC3 trade path: a route that is on in a country that is not ready is refused with the usual 400, says why in the log, and the provider is not asked', closed(notReady) && placed.length === 0 && logsFrom(from, /^WARN Trade route UG\/BUY\/BANK_TRANSFER is enabled for YELLOW_CARD, but the country is not ready: trade refused \(6 identity-flow-not-confirmed\)/).length === 1, notReady.body);
+      await record('IDENTITY_FLOW');
+      {
         fresh();
         const ready = await list();
         await prisma.tradeRoute.update({ where: routeOn, data: { enabled: false } });
@@ -420,7 +424,23 @@ async function yellowCardCatalogChecks(h) {
         prisma.providerCatalogSync.findUnique = findSync;
         const back = await buy();
         check('YC3 trade path: when readiness cannot be worked out the trade is refused, and the failure is not remembered', unknown.status === 500 && back.status === 201 && placed.join() === 'buy,buy', { unknown: unknown.body, back: back.status });
-      });
+
+        // YC4, B226: on a ready route the customer must be one Yellow Card can be told about.
+        const people = [];
+        const refusesPerson = async (name, data, message) => {
+          const before = await prisma.userProfile.findUnique({ where: { userId: ama.userId } });
+          await prisma.userProfile.update({ where: { userId: ama.userId }, data });
+          const r = await buy();
+          people.push([name, r.status === 400 && message.test(r.body.message) ? 'refused' : [r.status, r.body.message]]);
+          await prisma.userProfile.update({ where: { userId: ama.userId }, data: Object.fromEntries(Object.keys(data).map((key) => [key, before[key]])) });
+        };
+        await refusesPerson('ID of another country', { identityCountry: 'KE' }, /different country/);
+        await refusesPerson('ID of an unknown country', { identityCountry: null }, /contact support/);
+        await refusesPerson('ambiguous birth date', { identityVerifiedDob: '05/06/1990' }, /contact support/);
+        await refusesPerson('voter card', { identityType: 'ug-voters-card' }, /type of ID/);
+        const recovered = await buy();
+        check('YC4 trade path (B226): on a ready Yellow Card route, an ID of another or an unknown country, an unclear birth date and an unmapped ID type are each refused before the provider is asked', people.length === 4 && people.every(([, r]) => r === 'refused') && recovered.status === 201 && placed.join() === 'buy,buy,buy', { people, recovered: recovered.body });
+      }
     });
 
     // Nigeria never asks.

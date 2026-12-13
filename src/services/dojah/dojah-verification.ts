@@ -15,6 +15,8 @@
  * Pure: no I/O. O(size of the record) per call.
  */
 
+import { comparableIdNumber } from '../../utils/identity-crypto';
+import { identityCountryOf } from './dojah-identity-country';
 import {
   type VerifiedName,
   verifiedNameFromParts,
@@ -65,6 +67,8 @@ export type VerifiedIdentity = {
   /** B26.2 (N1): the record's name with its middle name(s) kept, as Dojah returned the parts. */
   name: VerifiedName;
   dob: string | null;
+  /** B226: the country that issued the ID (alpha-2), as far as the record proves it. Null never blocks the approval. */
+  country: string | null;
   phone: string | null;
 };
 
@@ -377,7 +381,12 @@ export function assessVerification(
 
   const id = readIdentityId(record);
   if (!id.type) reasons.push('id_type_missing');
-  if (!id.number || id.number.length > MAX_ID_NUMBER_LENGTH) {
+  // B92: a "number" of punctuation alone names no ID, and would equal every other such one.
+  if (
+    !id.number ||
+    id.number.length > MAX_ID_NUMBER_LENGTH ||
+    !comparableIdNumber(id.number)
+  ) {
     reasons.push('id_number_missing');
   }
   if (at(record, 'data', 'id', 'status') === false) {
@@ -426,10 +435,8 @@ export function assessVerification(
     return { outcome: 'review', status, reasons };
   }
 
-  const identitySource =
-    governmentRecord ??
-    asRecord(at(record, 'data', 'id', 'data', 'id_data')) ??
-    {};
+  const idDocument = asRecord(at(record, 'data', 'id', 'data', 'id_data'));
+  const identitySource = governmentRecord ?? idDocument ?? {};
   return {
     outcome: 'approved',
     status,
@@ -439,6 +446,7 @@ export function assessVerification(
       type: id.type,
       number: id.number,
       name: verifiedName,
+      country: identityCountryOf(id.type, id.number, idDocument),
       dob: firstText(
         identitySource.date_of_birth,
         identitySource.dob,

@@ -21,6 +21,8 @@ export const USER_ACTIVITY = {
   CRYPTO_SELL_PLACED: 'CRYPTO_SELL_PLACED',
   NAME_CHANGED: 'NAME_CHANGED',
   USERNAME_CHANGED: 'USERNAME_CHANGED',
+  /** YC4: the customer saved their own address. Never the address itself. */
+  ADDRESS_DECLARED: 'ADDRESS_DECLARED',
   /** B28.2 N2: an unverified number was removed because another account verified it. */
   PHONE_RELEASED: 'PHONE_RELEASED',
   /** B28.2 N4: a name correction cleared a KYC review held only for the name. */

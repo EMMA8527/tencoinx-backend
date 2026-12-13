@@ -79,7 +79,9 @@ function customerDetails(customer: OrderCustomer) {
     country: matching(COUNTRY, customer.country, 'customer.country'),
     phone: matching(PHONE, customer.phone, 'customer.phone'),
     email: matching(EMAIL, customer.email, 'customer.email'),
-    address: requiredText(customer.address, 'customer.address'),
+    ...(customer.address === null
+      ? {}
+      : { address: requiredText(customer.address, 'customer.address') }),
     dob: usDate(customer.dateOfBirth, 'customer.dateOfBirth'),
     idType: requiredText(customer.idType, 'customer.idType'),
     idNumber: requiredText(customer.idNumber, 'customer.idNumber'),
@@ -142,6 +144,10 @@ export function receiveBody(input: ReceiveInput): object {
   };
 }
 
+/**
+ * Priced by settlementInfo.cryptoAmount alone: the API refuses a direct-settlement sale that also names `amount` or
+ * `localAmount` (sandbox, 2026-12-13).
+ */
 export function sendBody(input: SendInput): object {
   const { payTo, settlement } = input;
   const method = listed(['bank', 'momo'], payTo.method, 'payTo.method');
@@ -171,22 +177,22 @@ export function sendBody(input: SendInput): object {
 }
 
 export function quoteBody(input: QuoteInput): object {
-  const value = amount(input.amount.value, 'amount');
   return {
     currency: matching(CURRENCY, input.currency, 'currency'),
     coin: listed(CRYPTO_COINS, input.coin, 'coin'),
     network: listed(CRYPTO_NETWORKS, input.network, 'network'),
     channelId: requiredText(input.channelId, 'channelId'),
     transactionType: input.direction === 'buy' ? 'Buy' : 'Sell',
-    ...(input.amount.in === 'local'
-      ? { localAmount: value }
-      : { cryptoAmount: value }),
+    ...(input.direction === 'buy'
+      ? { localAmount: amount(input.localAmount, 'localAmount') }
+      : { cryptoAmount: amount(input.cryptoAmount, 'cryptoAmount') }),
   };
 }
 
+/** The docs say `collection` and `payment`; the API refuses both and names `receive` and `send` (sandbox, 2026-12-13). */
 export function feeConfigBody(input: FeeConfigInput): object {
   return {
-    txType: input.direction === 'buy' ? 'collection' : 'payment',
+    txType: input.direction === 'buy' ? 'receive' : 'send',
     country: matching(COUNTRY, input.country, 'country'),
     currency: matching(CURRENCY, input.currency, 'currency'),
     channelType: listed(['bank', 'momo'], input.method, 'method'),

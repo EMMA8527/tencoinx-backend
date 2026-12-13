@@ -8,6 +8,7 @@ import { PrismaService } from '../../../prisma/prisma.service';
 import { CountryReadinessService } from './country-readiness.service';
 import type { TradeProvider } from './trade-provider';
 import { TradeProviders } from './trade-providers.service';
+import { YellowCardCustomers } from './yellowcard-customers.service';
 
 export const TRADE_NOT_AVAILABLE: Record<TradeDirection, string> = {
   BUY: 'Buying crypto is not available in your country yet.',
@@ -26,6 +27,7 @@ export class TradeRoutes {
     private readonly prisma: PrismaService,
     private readonly providers: TradeProviders,
     private readonly readiness: CountryReadinessService,
+    private readonly customers: YellowCardCustomers,
   ) {}
 
   /**
@@ -35,8 +37,12 @@ export class TradeRoutes {
    *
    * YC3: a route to Yellow Card must also be ready (countryReadiness) every time it is used, not only when it is turned on:
    * a channel that closed or a catalog nobody could refresh stops new trades with the same 400. Not asked for Quidax.
+   *
+   * YC4 (B226): nor may it take a customer whose record does not name them completely, with an ID of `countryCode`. A 400
+   * that says what is wrong. Not asked for Quidax either: Nigeria's customers are unaffected.
    */
   async providerForNewTrade(input: {
+    userId: string;
     countryCode: string;
     direction: TradeDirection;
     paymentMethod: PaymentMethodType;
@@ -68,7 +74,10 @@ export class TradeRoutes {
           direction,
           paymentMethod,
         });
-        if (failures.length === 0) return provider;
+        if (failures.length === 0) {
+          await this.customers.require(input.userId);
+          return provider;
+        }
         this.logger.warn(
           `${name} is enabled for ${route.provider}, but the country is not ready: trade refused (${failures.map((f) => `${f.item} ${f.code}`).join(', ')})`,
         );

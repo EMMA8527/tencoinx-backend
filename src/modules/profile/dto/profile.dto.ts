@@ -84,6 +84,35 @@ export class AddMobileMoneyDto {
   isDefault?: boolean;
 }
 
+/** Trimmed and single-spaced; anything but text is left for @IsString to refuse. */
+const singleSpaced = ({ value }: { value: unknown }) =>
+  typeof value === 'string' ? value.trim().replace(/\s+/g, ' ') : value;
+
+/** Has a letter or a digit, so "--" (what sign-up stores for a missing state) and "," are no place. No control characters. */
+const PLACE = /^(?=.*[\p{L}\p{N}])[^\p{C}]+$/u;
+
+/** YC4: PUT /profile/address. The country is the account's and is not sent. */
+export class DeclareAddressDto {
+  @IsString({ message: 'address is required' })
+  @MinLength(5, { message: 'address is too short' })
+  @MaxLength(200)
+  @Matches(PLACE, { message: 'address must be a street address' })
+  @Transform(singleSpaced)
+  address: string;
+
+  @IsString({ message: 'city is required' })
+  @MaxLength(80)
+  @Matches(PLACE, { message: 'city is required' })
+  @Transform(singleSpaced)
+  city: string;
+
+  @IsString({ message: 'state is required' })
+  @MaxLength(80)
+  @Matches(PLACE, { message: 'state is required' })
+  @Transform(singleSpaced)
+  state: string;
+}
+
 export class UpdatePushNotificationTokenDto {
   @IsString()
   @IsNotEmpty()

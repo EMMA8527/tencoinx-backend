@@ -28,7 +28,8 @@ import { isTransientTransactionConflict } from './prisma-error.util';
  *     of all devices, after the sessions), one (sign-out of a device, after its sessions), or the holders of a push token
  *     (lockPushTokenRows, after the profiles; FOR UPDATE, because `push_token` is in a unique index).
  *  7. Name and identity advisory locks: `username:<name>` in sorted order (username-hold.util.ts, after the user row in
- *     the username change; sign-up holds no existing row), `kyc-identity:<sha256>` (Dojah, after the profile row).
+ *     the username change; sign-up holds no existing row), `kyc-identity:<keyed hash>` (Dojah, after the profile row;
+ *     identity-vault.service.ts).
  *  8. Money: `fiat-wallet:<user>:<currency>` advisory locks in sorted order (lockFiatWallets), then the crypto wallet row
  *     (lockCryptoWallet). The money paths read `users` FOR SHARE on either side of the wallet locks (sendMoney after,
  *     the charge deposit before); that is allowed because share locks never wait for each other and no transaction that

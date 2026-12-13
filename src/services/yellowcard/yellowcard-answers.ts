@@ -79,6 +79,16 @@ class Fields {
     return this.optionalText(name) ?? this.fail(name);
   }
 
+  /** As optionalText, but null when the field holds an object instead. */
+  textUnlessObject(name: string): string | null {
+    const value = this.get(name);
+    const isObject =
+      typeof value === 'object' &&
+      !Array.isArray(value) &&
+      !(value instanceof JsonNumber);
+    return isObject ? null : this.optionalText(name);
+  }
+
   optionalFlag(name: string): boolean | null {
     const value = this.get(name);
     if (value === null || typeof value === 'boolean') return value;
@@ -221,7 +231,7 @@ export function readNetworks(answer: unknown): Network[] {
     id: network.text('id'),
     name: network.text('name'),
     country: network.optionalText('country')?.toUpperCase() ?? null,
-    code: network.optionalText('code'),
+    code: network.textUnlessObject('code'),
     accountType: oneOf(
       ['phone', 'bank'],
       network.optionalText('accountNumberType') ?? '',
@@ -286,7 +296,12 @@ export function readFeeConfig(answer: unknown): FeeConfig {
   };
   const service = schedule('serviceFee');
   const partner = schedule('partnerFee');
-  // Neither is not "no fee": it is an answer we do not understand.
+  // What the sandbox answers (200) for a country, currency and method without a schedule. It says nothing is set up, not
+  // that a trade is free.
+  if (config.optionalText('message') === 'no fees configured for input') {
+    return { service, partner };
+  }
+  // Neither, in any other words, is an answer we do not understand.
   if (!service && !partner) return config.fail('serviceFee');
   return { service, partner };
 }

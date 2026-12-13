@@ -1,3 +1,5 @@
+import { type IdentityKeys, readIdentityKeys } from '../utils/identity-crypto';
+
 /**
  * Typed reads of the environment for the Redis, queue, throttling, push and reconciliation settings.
  * Each reader runs at call time, so a value set before the app module is built (tests, scripts) is honoured.
@@ -160,4 +162,15 @@ export function yellowCardSyncConfig() {
  */
 export function countryConfigCacheMs(): number {
   return positiveIntFromEnv('COUNTRY_CONFIG_CACHE_SECONDS', 30) * 1000;
+}
+
+/**
+ * B92: the keys ID numbers are stored under. Required: throws, naming the setting and never its value, when one is missing or
+ * malformed, so a server without them does not start.
+ */
+export function identityKeysFromEnv(): IdentityKeys {
+  return readIdentityKeys({
+    encryption: process.env.IDENTITY_ENCRYPTION_KEYS,
+    hash: process.env.IDENTITY_HASH_KEY,
+  });
 }

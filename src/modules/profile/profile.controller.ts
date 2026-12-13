@@ -35,6 +35,7 @@ import { UserPhoneVerificationGuard } from '../../common/guards/phone-verificati
 import {
   AddMobileMoneyDto,
   AddPayoutAccountDto,
+  DeclareAddressDto,
   RequestPhoneNumberOTPDto,
   UpdateNotificationSettingsDto,
   UpdatePushNotificationTokenDto,
@@ -190,6 +191,20 @@ export class ProfileController {
     @Body() dto: UpdatePushNotificationTokenDto,
   ) {
     return this.upsertPushNotificationToken(req, dto);
+  }
+
+  @Put('address')
+  @HttpCode(HttpStatus.OK)
+  @AuthThrottle('profileEdit', 'session')
+  @ApiOperation({
+    summary: 'Save the address the customer lives at (YC4)',
+    description:
+      'Body { address, city, state }, all required (422 with the reason). Declared by the customer, not verified, and needed for no feature. Returns { message, data: { address, city, state, addressDeclaredAt } }. Sending the saved address again changes nothing.',
+  })
+  @ApiOkResponse({ type: ApiSuccessResponseDto })
+  @ApiUnauthorizedResponse({ type: ApiErrorResponseDto })
+  declareAddress(@Req() req: AuthRequest, @Body() dto: DeclareAddressDto) {
+    return this.profileService.declareAddress(req.user.id, dto);
   }
 
   @Put('notification')

@@ -1210,6 +1210,7 @@ export class CryptoService {
   ): Promise<TradeProvider> {
     if (!user.profile) throw new BadRequestException('User not found');
     return this.tradeRoutes.providerForNewTrade({
+      userId: user.id,
       countryCode: user.profile.countryCode,
       direction,
       paymentMethod: PaymentMethodType.BANK_TRANSFER,

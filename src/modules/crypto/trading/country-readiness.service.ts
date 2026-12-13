@@ -22,7 +22,7 @@ import {
   type ReadinessFailure,
   type ReadinessScope,
 } from './country-readiness';
-import { MISSING_CUSTOMER_FIELDS } from './yellowcard-customer-fields';
+import { customerFieldsWeCannotFill } from './yellowcard-customer';
 
 const PROVIDER = TradeProviderId.YELLOW_CARD;
 /** How long the trade path trusts an answer. Turning a route off is never cached (TradeRoutes). */
@@ -222,13 +222,13 @@ export class CountryReadinessService {
       route,
       ratesSyncedAt: new Map(rates.map((r) => [r.currency, r.syncedAt])),
       sharedCoins,
-      missingCustomerFields: this.missingCustomerFields(),
+      missingCustomerFields: this.missingCustomerFields(countryCode),
       confirmed,
     };
   }
 
-  private missingCustomerFields() {
-    return MISSING_CUSTOMER_FIELDS;
+  private missingCustomerFields(countryCode: string) {
+    return customerFieldsWeCannotFill(countryCode);
   }
 
   /** The checks confirmed for this scope: of each kind, the newest record decides. O(records of the country). */

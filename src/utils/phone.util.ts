@@ -38,10 +38,11 @@ export type PhoneCountryRule = {
 };
 
 /**
- * The countries TENCOINX serves (DEFAULT_MOBILE_MONEY_PROVIDERS plus Nigeria; the shipped app's country list is wider,
- * see NOTES). Every number here receives SMS codes and mobile money, so the lengths are the mobile plans'. Sources
+ * The countries TENCOINX serves or may open (DEFAULT_MOBILE_MONEY_PROVIDERS, Nigeria, and since YC4 every country Yellow
+ * Card lists; the shipped app's country list is wider, see NOTES). A rule opens nothing by itself. Every number here receives SMS codes and mobile money, so the lengths are the mobile plans'. Sources
  * (ITU-T E.164 national numbering plan notifications, summarised in NOTES "Phones"): NG 10, GH/KE/TZ/UG/RW/ZM/MW/ET/
- * CM/SN 9, CI 10. A number under any other calling code keeps the plain E.164 rule (7 to 15 digits, no trunk handling).
+ * CM/SN 9, CI 10. YC4: ZA/CG/CD 9, BW/BF/ML/TG/GA 8, BJ 10 (since November 2024, all start with 01). CG, BJ, CI numbers
+ * themselves start with 0. A number under any other calling code keeps the plain E.164 rule (7 to 15 digits, no trunk handling).
  */
 export const PHONE_COUNTRY_RULES = {
   NG: { callingCode: '234', trunkZero: true, nationalLengths: [10] },
@@ -56,19 +57,36 @@ export const PHONE_COUNTRY_RULES = {
   CM: { callingCode: '237', trunkZero: false, nationalLengths: [9] },
   SN: { callingCode: '221', trunkZero: false, nationalLengths: [9] },
   CI: { callingCode: '225', trunkZero: false, nationalLengths: [10] },
+  ZA: { callingCode: '27', trunkZero: true, nationalLengths: [9] },
+  CD: { callingCode: '243', trunkZero: true, nationalLengths: [9] },
+  GA: { callingCode: '241', trunkZero: true, nationalLengths: [8] },
+  CG: { callingCode: '242', trunkZero: false, nationalLengths: [9] },
+  BJ: { callingCode: '229', trunkZero: false, nationalLengths: [10] },
+  BW: { callingCode: '267', trunkZero: false, nationalLengths: [8] },
+  BF: { callingCode: '226', trunkZero: false, nationalLengths: [8] },
+  ML: { callingCode: '223', trunkZero: false, nationalLengths: [8] },
+  TG: { callingCode: '228', trunkZero: false, nationalLengths: [8] },
 } as const satisfies Record<string, PhoneCountryRule>;
 
-/** Every served calling code has 3 digits, so one slice finds the rule: O(1). Checked at load below. */
-const CALLING_CODE_LENGTH = 3;
+/** By calling code: 3 digits, or 2 (South Africa). No code starts another (E.164), so at most two reads find the rule. */
 const RULE_BY_CALLING_CODE: ReadonlyMap<string, PhoneCountryRule> = new Map(
   Object.values(PHONE_COUNTRY_RULES).map((rule) => [rule.callingCode, rule]),
 );
+const CALLING_CODE_LENGTHS = [3, 2] as const;
 if (
   [...RULE_BY_CALLING_CODE.keys()].some(
-    (code) => code.length !== CALLING_CODE_LENGTH,
+    (code) => code.length !== 3 && code.length !== 2,
   )
 ) {
-  throw new Error('PHONE_COUNTRY_RULES: every calling code must have 3 digits');
+  throw new Error('PHONE_COUNTRY_RULES: a calling code has 2 or 3 digits');
+}
+
+function ruleFor(digits: string): PhoneCountryRule | undefined {
+  for (const length of CALLING_CODE_LENGTHS) {
+    const rule = RULE_BY_CALLING_CODE.get(digits.slice(0, length));
+    if (rule) return rule;
+  }
+  return undefined;
 }
 
 /** Why a phone number was refused: not an international number at all, or the wrong length for its country. */
@@ -95,13 +113,13 @@ export function parsePhone(value: string): ParsedPhone {
   const match = /^\+?([0-9]+)$/.exec(value.replace(/\s+/g, ''));
   if (!match) return { ok: false, refusal: { kind: 'format' } };
   const digits = match[1];
-  const rule = RULE_BY_CALLING_CODE.get(digits.slice(0, CALLING_CODE_LENGTH));
+  const rule = ruleFor(digits);
   if (rule === undefined) {
     return E164_DIGITS_PATTERN.test(digits)
       ? { ok: true, digits }
       : { ok: false, refusal: { kind: 'format' } };
   }
-  let national = digits.slice(CALLING_CODE_LENGTH);
+  let national = digits.slice(rule.callingCode.length);
   if (rule.trunkZero && national.startsWith('0')) {
     national = national.slice(1);
     if (national.startsWith('0')) {

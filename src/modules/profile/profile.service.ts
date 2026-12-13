@@ -21,6 +21,7 @@ import {
 import { API_MESSAGES } from '../../common/constants/api-messages';
 import { PrismaService } from '../../prisma/prisma.service';
 import { FlutterWaveService } from '../../services/flutterwave/flutterwave.service';
+import { IdentityVault } from '../../services/identity-vault/identity-vault.service';
 import { OtpService } from '../../services/otp/otp.service';
 import { TermiiService } from '../../services/termii/termii.service';
 import {
@@ -59,6 +60,7 @@ import {
 import {
   AddPayoutAccountDto,
   AddMobileMoneyDto,
+  DeclareAddressDto,
   RequestPhoneNumberOTPDto,
   UpdateNotificationSettingsDto,
   UpdatePushNotificationTokenDto,
@@ -125,6 +127,9 @@ async function lockPhoneVerificationRows(
 const PHONE_VERIFY_RETRY =
   'We could not confirm your phone number just now. Please try again.';
 
+const ADDRESS_SAVE_RETRY =
+  'We could not save your address just now. Please try again.';
+
 type UserPaymentContext = {
   countryCode: string;
   currencyCode: string;
@@ -143,6 +148,7 @@ export class ProfileService {
     private readonly flutterWave: FlutterWaveService,
     private readonly termii: TermiiService,
     private readonly otpService: OtpService,
+    private readonly identityVault: IdentityVault,
   ) {}
 
   async setupPayment(req: AuthRequest) {
@@ -206,10 +212,12 @@ export class ProfileService {
     let bvn: string | undefined;
     let nin: string | undefined;
 
-    if (isNigeria && profile?.identityNumber) {
-      const identityNumber = profile.identityNumber.trim();
+    const storedNumber =
+      isNigeria && profile ? this.identityVault.readNumber(profile) : null;
+    if (storedNumber) {
+      const identityNumber = storedNumber.trim();
       if (/^\d{11}$/.test(identityNumber)) {
-        if (profile.identityType?.toUpperCase() === KYC_ID_TYPES.BVN) {
+        if (profile?.identityType?.toUpperCase() === KYC_ID_TYPES.BVN) {
           bvn = identityNumber;
         } else {
           nin = identityNumber;
@@ -1109,6 +1117,56 @@ export class ProfileService {
       );
     }
     return {};
+  }
+
+  /**
+   * YC4: the address the customer says they live at. Declared, never verified, and no feature waits for it. Saving the
+   * same one again writes nothing. The audit row says that it changed, not what it is.
+   */
+  async declareAddress(userId: string, dto: DeclareAddressDto) {
+    const { address, city, state } = dto;
+    const addressDeclaredAt = await this.prisma
+      .$transaction(async (tx) => {
+        if (!(await lockProfileRow(tx, userId))) {
+          throw new NotFoundException('User profile not found');
+        }
+        await assertAccountNotDeleted(tx, userId);
+        const saved = await tx.userProfile.findUniqueOrThrow({
+          where: { userId },
+          select: {
+            address: true,
+            city: true,
+            state: true,
+            addressDeclaredAt: true,
+          },
+        });
+        if (
+          saved.addressDeclaredAt &&
+          saved.address === address &&
+          saved.city === city &&
+          saved.state === state
+        ) {
+          return saved.addressDeclaredAt;
+        }
+        const now = new Date();
+        await tx.userProfile.update({
+          where: { userId },
+          data: { address, city, state, addressDeclaredAt: now },
+        });
+        await logUserActivity(tx, {
+          userId,
+          action: USER_ACTIVITY.ADDRESS_DECLARED,
+          description: 'Address saved by the customer',
+        });
+        return now;
+      })
+      .catch((error: unknown) =>
+        rethrowTransientConflictAs503(error, ADDRESS_SAVE_RETRY),
+      );
+    return {
+      message: 'Address saved',
+      data: { address, city, state, addressDeclaredAt },
+    };
   }
 
   async updateNotificationSettings(
