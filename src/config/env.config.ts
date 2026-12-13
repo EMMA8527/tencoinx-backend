@@ -140,6 +140,20 @@ export function yellowCardServerEnvironment(): string {
   return process.env.YELLOWCARD_ENVIRONMENT?.trim() ?? '';
 }
 
+/** The longest wait between syncs: two may fail before the copy is too old to trade on (CATALOG_MAX_AGE_MS, RATE_MAX_AGE_MS). */
+const MAX_YELLOWCARD_SYNC_MINUTES = 20;
+
+/** YC3: how often the Yellow Card catalog and the exchange rates are synced (queue/yellowcard.consumer.ts). */
+export function yellowCardSyncConfig() {
+  const every = (name: string) =>
+    Math.min(positiveIntFromEnv(name, 10), MAX_YELLOWCARD_SYNC_MINUTES) *
+    MINUTE_MS;
+  return {
+    catalogIntervalMs: every('YELLOWCARD_CATALOG_SYNC_MINUTES'),
+    ratesIntervalMs: every('YELLOWCARD_RATES_SYNC_MINUTES'),
+  };
+}
+
 /**
  * B44: how long the country payment config (fiat_currency_configs) is served from memory before it is read again. The
  * admin edits the table directly, so a change reaches every instance within this time.

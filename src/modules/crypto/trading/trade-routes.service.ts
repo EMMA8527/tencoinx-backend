@@ -1,6 +1,11 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
-import type { PaymentMethodType, TradeDirection } from '@prisma/client';
+import {
+  type PaymentMethodType,
+  type TradeDirection,
+  TradeProviderId,
+} from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
+import { CountryReadinessService } from './country-readiness.service';
 import type { TradeProvider } from './trade-provider';
 import { TradeProviders } from './trade-providers.service';
 
@@ -20,12 +25,16 @@ export class TradeRoutes {
   constructor(
     private readonly prisma: PrismaService,
     private readonly providers: TradeProviders,
+    private readonly readiness: CountryReadinessService,
   ) {}
 
   /**
    * The provider of the enabled route, or a 400. Never another provider instead: that would change the price, the fees and
    * who holds the customer's data. `countryCode` is the caller's stored profile country, never request input. One read by
    * unique key, not cached, so closing a route stops the next trade.
+   *
+   * YC3: a route to Yellow Card must also be ready (countryReadiness) every time it is used, not only when it is turned on:
+   * a channel that closed or a catalog nobody could refresh stops new trades with the same 400. Not asked for Quidax.
    */
   async providerForNewTrade(input: {
     countryCode: string;
@@ -46,10 +55,24 @@ export class TradeRoutes {
     });
     if (route?.enabled) {
       const provider = this.providers.find(route.provider);
-      if (provider) return provider;
-      this.logger.error(
-        `Trade route ${countryCode}/${direction}/${paymentMethod} is enabled for ${route.provider}, which is not registered in this build: trade refused`,
-      );
+      const name = `Trade route ${countryCode}/${direction}/${paymentMethod}`;
+      if (!provider) {
+        this.logger.error(
+          `${name} is enabled for ${route.provider}, which is not registered in this build: trade refused`,
+        );
+      } else if (route.provider !== TradeProviderId.YELLOW_CARD) {
+        return provider;
+      } else {
+        const failures = await this.readiness.recentReadiness({
+          countryCode,
+          direction,
+          paymentMethod,
+        });
+        if (failures.length === 0) return provider;
+        this.logger.warn(
+          `${name} is enabled for ${route.provider}, but the country is not ready: trade refused (${failures.map((f) => `${f.item} ${f.code}`).join(', ')})`,
+        );
+      }
     }
     throw new BadRequestException(TRADE_NOT_AVAILABLE[direction]);
   }

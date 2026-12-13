@@ -21,6 +21,8 @@ import {
 import {
   resolveYellowCardConnection,
   type YellowCardConnection,
+  type YellowCardEnvironment,
+  type YellowCardProblem,
   YellowCardUnavailableException,
 } from './yellowcard-environment';
 import { CAN_READ_EXACT_JSON, parseExactJson } from './yellowcard-json';
@@ -173,7 +175,30 @@ export class YellowCardService {
     readRetryDelaysMs: READ_RETRY_DELAYS_MS as readonly number[],
   };
 
+  /** What callableEnvironment last logged; undefined before the first look. */
+  private knownProblem: YellowCardProblem | null | undefined = undefined;
+
   constructor(private readonly apiKeyService: ApiKeyService) {}
+
+  /**
+   * Which environment a call would go to, or null when none can be made. For scheduled work, where "not set up" is an
+   * ordinary state and not an error: it is logged when it starts and when it ends, never once per run. Sends nothing.
+   */
+  async callableEnvironment(): Promise<YellowCardEnvironment | null> {
+    const resolved = await this.resolveConnection();
+    const problem = resolved.ok ? null : resolved.problem;
+    if (problem !== this.knownProblem) {
+      if (problem) {
+        this.logger.warn(
+          `Yellow Card is not set up (${problem}): its catalog and rates are not synced until it is`,
+        );
+      } else {
+        this.logger.log('Yellow Card is set up: its catalog and rates sync');
+      }
+      this.knownProblem = problem;
+    }
+    return resolved.ok ? resolved.connection.environment : null;
+  }
 
   // ------------------------------------------------------------------------------------------------------------------
   // Reads
@@ -623,22 +648,27 @@ export class YellowCardService {
 
   /** Settings are read on every call, so a change applies at once. Throws a 503 when there is nothing safe to call. */
   private async connect(): Promise<YellowCardConnection> {
-    if (!CAN_READ_EXACT_JSON) {
-      this.logger.error('Yellow Card needs Node 21 or later to read amounts');
-      throw new YellowCardUnavailableException('runtime-too-old');
-    }
-    const stored = await this.apiKeyService.getYellowCardConfig();
-    const resolved = resolveYellowCardConnection({
-      keysEnvironment: stored.environment,
-      serverEnvironment: yellowCardServerEnvironment(),
-      apiKey: stored.apiKey,
-      secretKey: stored.secretKey,
-    });
+    const resolved = await this.resolveConnection();
     if (!resolved.ok) {
       this.logger.error(`Yellow Card is not callable: ${resolved.problem}`);
       throw new YellowCardUnavailableException(resolved.problem);
     }
     return resolved.connection;
+  }
+
+  private async resolveConnection(): Promise<
+    | { ok: true; connection: YellowCardConnection }
+    | { ok: false; problem: YellowCardProblem }
+  > {
+    if (!CAN_READ_EXACT_JSON) return { ok: false, problem: 'runtime-too-old' };
+    const stored = await this.apiKeyService.getYellowCardConfig();
+    return resolveYellowCardConnection({
+      keysEnvironment: stored.environment,
+      serverEnvironment: yellowCardServerEnvironment(),
+      apiKey: stored.apiKey,
+      secretKey: stored.secretKey,
+      production: process.env.NODE_ENV === 'production',
+    });
   }
 }
 

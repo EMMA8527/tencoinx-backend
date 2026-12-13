@@ -20,8 +20,9 @@ export interface ExchangeRateView {
 }
 
 /**
- * Every rate the app shows or uses comes from the stored rows (getRate, listRates). Nothing in this repo writes them: they
- * were synced from Yellow Card by the old admin dashboard. getLiveRate asks Yellow Card itself; nothing calls it today.
+ * Every rate the app shows or uses comes from the stored rows (getRate, listRates), which ExchangeRateSyncService keeps
+ * fresh from Yellow Card (YC3). A row is served whatever its age; `syncedAt` says how old it is. getLiveRate asks Yellow
+ * Card itself; nothing calls it today.
  */
 @Injectable()
 export class ExchangeRateService {
@@ -73,7 +74,7 @@ export class ExchangeRateService {
     };
   }
 
-  /** Stored rate synced from the admin dashboard. */
+  /** The stored rate. */
   async getRate(currency: string): Promise<ExchangeRateView> {
     const code = currency.toUpperCase();
     if (code === 'USD') return this.usdRate();

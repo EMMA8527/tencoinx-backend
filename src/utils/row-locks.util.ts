@@ -34,6 +34,9 @@ import { isTransientTransactionConflict } from './prisma-error.util';
  *     the charge deposit before); that is allowed because share locks never wait for each other and no transaction that
  *     holds a `users` or `user_profiles` row exclusively (steps 2 to 4) ever takes a lock in step 8.
  *
+ * The Yellow Card catalog sync (YC3) is outside the list: it locks its own `provider_catalog_syncs` row first, then writes
+ * only the provider tables, which no other transaction writes. It takes nothing above and nothing above takes it.
+ *
  * Foreign-key inserts take FOR KEY SHARE on the rows they name, outside this order. On `users` only the username change
  * makes them wait, and while it holds that row it waits only for a username lock, which no inserter holds. That covers the paths that insert first and write
  * the profile after: the virtual account (profile.service.ts createVirtualAccount) and mobile money (linkMobileMoneyAccount)

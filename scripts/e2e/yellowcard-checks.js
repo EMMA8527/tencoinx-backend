@@ -125,7 +125,7 @@ async function yellowCardChecks({ app, api, check, prisma, dist, Prisma, capture
   const table = [
     [['', 'sandbox'], 'keys-environment-not-set'], [['', ''], 'keys-environment-not-set'], [['staging', 'staging'], 'keys-environment-unknown'], [['Sandbox', 'sandbox'], 'keys-environment-unknown'], [['toString', 'toString'], 'keys-environment-unknown'],
     [['https://evil.example', 'production'], 'keys-environment-unknown'], [['sandbox', ''], 'server-environment-not-set'], [['production', ''], 'server-environment-not-set'], [['production', 'true'], 'server-environment-unknown'],
-    [['production', 'sandbox'], 'environments-differ'], [['sandbox', 'production'], 'environments-differ'], [['sandbox', 'sandbox', { apiKey: '' }], 'keys-not-set'], [['sandbox', 'sandbox', { secretKey: '' }], 'keys-not-set'],
+    [['production', 'sandbox'], 'environments-differ'], [['sandbox', 'production'], 'environments-differ'], [['sandbox', 'sandbox', { apiKey: '' }], 'keys-not-set'], [['sandbox', 'sandbox', { secretKey: '' }], 'keys-not-set'], [['sandbox', 'sandbox', { production: true }], 'sandbox-in-production'],
     [['sandbox', 'sandbox'], 'https://sandbox.api.yellowcard.io'], [['production', 'production'], 'https://api.yellowcard.io'],
   ];
   const wrong = table.filter(([input, expected]) => resolve(...input) !== expected).map(([input]) => [input, resolve(...input)]);
@@ -397,4 +397,4 @@ async function yellowCardChecks({ app, api, check, prisma, dist, Prisma, capture
     valueProblem('yellowcard_environment', 'live') !== null && valueProblem('yellowcard_environment', 'sandbox') === null && valueProblem('dojah_base_url', 'http://x') !== null && all.length === 3 && setProblem('yellowcard', all) === null && setProblem('yellowcard', []) === null && [0, 1, 2].every((i) => setProblem('yellowcard', all.filter((_, at) => at !== i)) !== null) && setProblem('quidax', [['quidax_private_key', 'x']]) === null);
 }
 
-module.exports = { yellowCardChecks };
+module.exports = { yellowCardChecks, startStub, STUB_API_KEY: API_KEY };

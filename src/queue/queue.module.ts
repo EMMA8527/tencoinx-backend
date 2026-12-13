@@ -2,12 +2,15 @@ import { Global, Logger, Module } from '@nestjs/common';
 import { BullModule } from '@nestjs/bull';
 import { queueConfig } from '../config/env.config';
 import { ReconciliationModule } from '../modules/reconciliation/reconciliation.module';
+import { ExchangeRateModule } from '../services/exchange-rate/exchange-rate.module';
 import { NotificationDeliveryModule } from '../services/notification/notification-delivery.module';
+import { YellowCardCatalogModule } from '../services/yellowcard-catalog/yellowcard-catalog.module';
 import { QUEUES } from './bull-job';
 import { CryptoBalanceConsumer } from './crypto-balance.consumer';
 import { CryptoBalanceRefreshProducer } from './crypto-balance.producer';
 import { NotificationConsumer } from './notification.consumer';
 import { ReconcileConsumer } from './reconcile.consumer';
+import { YellowCardConsumer } from './yellowcard.consumer';
 
 const { backoffDelayMs, processorsEnabled } = queueConfig();
 
@@ -53,6 +56,21 @@ const SharedQueues = BullModule.registerQueue(
     },
   },
   {
+    name: QUEUES.YELLOW_CARD,
+    // As for the reconciler: a run waits on slow provider calls, and the next tick is the retry. The rates run asks for one
+    // currency after another, each up to 3 tries of 10 s.
+    settings: {
+      lockDuration: 10 * 60 * 1000,
+      stalledInterval: 60 * 1000,
+      maxStalledCount: 1,
+    },
+    defaultJobOptions: {
+      removeOnComplete: true,
+      removeOnFail: 50,
+      attempts: 1,
+    },
+  },
+  {
     name: QUEUES.CRYPTO_BALANCE,
     // M4: OpenXSwitch usually lists a new token's balance within seconds. 12 attempts at the default 5s base spread over
     // about 5.7 hours (5s x (2^12 - 1)), inside the 12 hours OpenXSwitch itself keeps retrying a webhook. A job that gives
@@ -71,6 +89,7 @@ const QUEUE_CONSUMERS = [
   NotificationConsumer,
   ReconcileConsumer,
   CryptoBalanceConsumer,
+  YellowCardConsumer,
 ];
 
 if (!processorsEnabled) {
@@ -81,7 +100,13 @@ if (!processorsEnabled) {
 
 @Global()
 @Module({
-  imports: [SharedQueues, NotificationDeliveryModule, ReconciliationModule],
+  imports: [
+    SharedQueues,
+    NotificationDeliveryModule,
+    ReconciliationModule,
+    ExchangeRateModule,
+    YellowCardCatalogModule,
+  ],
   providers: [
     CryptoBalanceRefreshProducer,
     ...(processorsEnabled ? QUEUE_CONSUMERS : []),

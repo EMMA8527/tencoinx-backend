@@ -120,6 +120,14 @@ enum TradeDirection {
   SELL
 }
 
+/// YC3: what a person confirms before a country can trade (CountryLaunchCheck).
+enum LaunchCheck {
+  SMS_DELIVERY
+  IDENTITY_FLOW
+  REFUND_ROUTE
+  LIVE_TRADE
+}
+
 enum TransactionMethod {
   BANK_TRANSFER
   MOBILE_MONEY
@@ -1326,15 +1334,17 @@ model TradeableAssetBlockchain {
   @@map("tradeable_asset_blockchains")
 }
 
-/// USD → local currency rates synced from Yellow Card by the admin dashboard, one currency at a time; `sell` is the rate used across the app.
+/// USD → local currency rates, synced from Yellow Card by ExchangeRateSyncService (YC3), one row per currency; `sell` is the
+/// rate used across the app. Both sides are stored exactly as sent. Countries that share a currency (XOF, XAF) share its row:
+/// `locale` says whose rate it is (exchange-rate-choice.ts). Hand-written CHECK exchange_rates_positive_check.
 model ExchangeRate {
   id           String @id @default(uuid(7)) @db.Uuid
   currency     String @unique // local currency code, e.g. "NGN"
   baseCurrency String @default("USD") @map("base_currency")
 
   // Local-currency units per 1 USD
-  buy  Decimal @db.Decimal(24, 8)
-  sell Decimal @db.Decimal(24, 8)
+  buy  Decimal @db.Decimal(38, 18)
+  sell Decimal @db.Decimal(38, 18)
 
   locale String?
   rateId String? @map("rate_id")
@@ -1347,6 +1357,21 @@ model ExchangeRate {
   updatedAt DateTime? @updatedAt @map("updated_at") @db.Timestamptz
 
   @@map("exchange_rates")
+}
+
+/// YC3: a rate held back because it is far from the stored one (exchange-rate-choice.ts). At most one per currency: the
+/// latest seen. It replaces the stored rate once Yellow Card has kept to it long enough, and the row is then removed.
+model ExchangeRateHold {
+  currency String @id
+
+  buy  Decimal @db.Decimal(38, 18)
+  sell Decimal @db.Decimal(38, 18)
+
+  firstSeenAt DateTime @map("first_seen_at") @db.Timestamptz
+  lastSeenAt  DateTime @map("last_seen_at") @db.Timestamptz
+  timesSeen   Int      @map("times_seen")
+
+  @@map("exchange_rate_holds")
 }
 
 model CryptoTradeTransaction {
@@ -1466,8 +1491,15 @@ model TradeRoute {
   direction     TradeDirection
   paymentMethod PaymentMethodType @map("payment_method")
   provider      TradeProviderId
-  // Off until someone turns the route on.
+  // Off until someone turns the route on. A YELLOW_CARD route that is on still trades only while countryReadiness is empty.
   enabled       Boolean           @default(false)
+
+  // YC3 (B214): our own limits per trade on this route, in `currency`: what the customer pays (buy) or is paid (sell).
+  // Required for a YELLOW_CARD route, unused for QUIDAX (platform_settings applies there). All three or none, and
+  // 0 < min <= max (hand-written CHECK trade_routes_limits_check).
+  minAmount Decimal? @map("min_amount") @db.Decimal(20, 2)
+  maxAmount Decimal? @map("max_amount") @db.Decimal(20, 2)
+  currency  String?
 
   modifiedBy String? @map("modified_by")
 
@@ -1476,6 +1508,120 @@ model TradeRoute {
 
   @@unique([countryCode, direction, paymentMethod])
   @@map("trade_routes")
+}
+
+/// YC3: one row per provider, written in the same transaction as the three tables below, so `syncedAt` is the age of all
+/// of them. Its row is also the lock that puts two syncs in order.
+model ProviderCatalogSync {
+  provider    TradeProviderId @id
+  // Which of the provider's environments the catalog came from. A sandbox catalog never opens a live route.
+  environment String
+  // When the lists were asked for, not when they were saved.
+  syncedAt    DateTime        @map("synced_at") @db.Timestamptz
+
+  @@map("provider_catalog_syncs")
+}
+
+/// YC3: a provider's ways to pay in (BUY) and out (SELL), as last synced. Never deleted: a channel the provider no longer
+/// lists is `active = false`. Written only by the catalog sync. Hand-written CHECK provider_channels_shape_check.
+model ProviderChannel {
+  id            String            @id @default(uuid(7)) @db.Uuid
+  provider      TradeProviderId
+  providerId    String            @map("provider_id")
+  countryCode   String            @map("country_code")
+  currency      String
+  direction     TradeDirection
+  paymentMethod PaymentMethodType @map("payment_method")
+  active        Boolean
+
+  // Per transaction, in `currency`, as sent. Null: not stated. A max of 0: the provider sets no maximum.
+  minAmount Decimal? @map("min_amount") @db.Decimal(38, 18)
+  maxAmount Decimal? @map("max_amount") @db.Decimal(38, 18)
+
+  // "instant", "manual" or "other"
+  settlement                 String
+  estimatedSettlementSeconds Decimal? @map("estimated_settlement_seconds") @db.Decimal(38, 18)
+
+  // The last sync that listed it.
+  lastSeenAt DateTime @map("last_seen_at") @db.Timestamptz
+  // When anything above last differed from the row before.
+  changedAt  DateTime @map("changed_at") @db.Timestamptz
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@unique([provider, providerId])
+  @@index([provider, countryCode, direction, paymentMethod])
+  @@map("provider_channels")
+}
+
+/// YC3: the banks and mobile money operators behind the channels. Same rules as ProviderChannel.
+model ProviderNetwork {
+  id          String             @id @default(uuid(7)) @db.Uuid
+  provider    TradeProviderId
+  providerId  String             @map("provider_id")
+  // Null when the provider does not say; `channelIds` is what links a network to a country.
+  countryCode String?            @map("country_code")
+  name        String
+  code        String?
+  // MOBILE_MONEY (a phone number) or BANK_TRANSFER (an account number); null for a kind we do not use.
+  accountType PaymentMethodType? @map("account_type")
+  active      Boolean
+  // ProviderChannel.providerId, sorted.
+  channelIds  String[]           @map("channel_ids")
+
+  lastSeenAt DateTime @map("last_seen_at") @db.Timestamptz
+  // When anything above last differed from the row before.
+  changedAt  DateTime @map("changed_at") @db.Timestamptz
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@unique([provider, providerId])
+  @@index([provider, countryCode])
+  @@map("provider_networks")
+}
+
+/// YC3: a coin on one of the provider's networks. Same rules as ProviderChannel. Our chain names are mapped to the
+/// provider's network in code (yellowcard-networks.ts), never stored here.
+model ProviderAsset {
+  id           String          @id @default(uuid(7)) @db.Uuid
+  provider     TradeProviderId
+  coin         String
+  // The provider's own code, e.g. "TRC20"
+  network      String
+  // The coin and the network are both on.
+  active       Boolean
+  // Null when the provider does not say. Only false means an address alone is enough.
+  requiresMemo Boolean?        @map("requires_memo")
+
+  contractAddress String? @map("contract_address")
+  // The coin's own limits per local currency, amounts as exact text: provider-asset-limits.ts reads and writes it.
+  limits          Json
+
+  lastSeenAt DateTime @map("last_seen_at") @db.Timestamptz
+  // When anything above last differed from the row before.
+  changedAt  DateTime @map("changed_at") @db.Timestamptz
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@unique([provider, coin, network])
+  @@map("provider_assets")
+}
+
+/// YC3 (docs-yellowcard-design.md 1.5): the parts of a launch only a person can confirm. Append-only: the newest row for
+/// the same check and scope decides, so withdrawing one is a new row with `passed = false` and the history stays.
+/// Hand-written CHECK country_launch_checks_shape_check.
+model CountryLaunchCheck {
+  id            String             @id @default(uuid(7)) @db.Uuid
+  countryCode   String             @map("country_code")
+  check         LaunchCheck
+  // SMS_DELIVERY and IDENTITY_FLOW cover the country: both null. REFUND_ROUTE and LIVE_TRADE cover one direction and method.
+  direction     TradeDirection?
+  paymentMethod PaymentMethodType? @map("payment_method")
+  passed        Boolean
+  // Where the proof is: a ticket, a letter, trade references. No customer details.
+  evidence      String
+  recordedBy    String             @map("recorded_by")
+  recordedAt    DateTime           @default(now()) @map("recorded_at") @db.Timestamptz
+
+  @@index([countryCode, recordedAt])
+  @@map("country_launch_checks")
 }
 
 model QuidaxRampQuote {

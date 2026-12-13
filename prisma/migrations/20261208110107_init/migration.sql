@@ -47,6 +47,9 @@ CREATE TYPE "TradeProviderId" AS ENUM ('QUIDAX', 'YELLOW_CARD');
 CREATE TYPE "TradeDirection" AS ENUM ('BUY', 'SELL');
 
 -- CreateEnum
+CREATE TYPE "LaunchCheck" AS ENUM ('SMS_DELIVERY', 'IDENTITY_FLOW', 'REFUND_ROUTE', 'LIVE_TRADE');
+
+-- CreateEnum
 CREATE TYPE "TransactionMethod" AS ENUM ('BANK_TRANSFER', 'MOBILE_MONEY', 'TCX_USER');
 
 -- CreateEnum
@@ -814,8 +817,8 @@ CREATE TABLE "exchange_rates" (
     "id" UUID NOT NULL,
     "currency" TEXT NOT NULL,
     "base_currency" TEXT NOT NULL DEFAULT 'USD',
-    "buy" DECIMAL(24,8) NOT NULL,
-    "sell" DECIMAL(24,8) NOT NULL,
+    "buy" DECIMAL(38,18) NOT NULL,
+    "sell" DECIMAL(38,18) NOT NULL,
     "locale" TEXT,
     "rate_id" TEXT,
     "source" TEXT NOT NULL DEFAULT 'YELLOWCARD',
@@ -825,6 +828,18 @@ CREATE TABLE "exchange_rates" (
     "updated_at" TIMESTAMPTZ,
 
     CONSTRAINT "exchange_rates_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
+CREATE TABLE "exchange_rate_holds" (
+    "currency" TEXT NOT NULL,
+    "buy" DECIMAL(38,18) NOT NULL,
+    "sell" DECIMAL(38,18) NOT NULL,
+    "first_seen_at" TIMESTAMPTZ NOT NULL,
+    "last_seen_at" TIMESTAMPTZ NOT NULL,
+    "times_seen" INTEGER NOT NULL,
+
+    CONSTRAINT "exchange_rate_holds_pkey" PRIMARY KEY ("currency")
 );
 
 -- CreateTable
@@ -893,11 +908,94 @@ CREATE TABLE "trade_routes" (
     "payment_method" "PaymentMethodType" NOT NULL,
     "provider" "TradeProviderId" NOT NULL,
     "enabled" BOOLEAN NOT NULL DEFAULT false,
+    "min_amount" DECIMAL(20,2),
+    "max_amount" DECIMAL(20,2),
+    "currency" TEXT,
     "modified_by" TEXT,
     "created_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updated_at" TIMESTAMPTZ,
 
     CONSTRAINT "trade_routes_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
+CREATE TABLE "provider_catalog_syncs" (
+    "provider" "TradeProviderId" NOT NULL,
+    "environment" TEXT NOT NULL,
+    "synced_at" TIMESTAMPTZ NOT NULL,
+
+    CONSTRAINT "provider_catalog_syncs_pkey" PRIMARY KEY ("provider")
+);
+
+-- CreateTable
+CREATE TABLE "provider_channels" (
+    "id" UUID NOT NULL,
+    "provider" "TradeProviderId" NOT NULL,
+    "provider_id" TEXT NOT NULL,
+    "country_code" TEXT NOT NULL,
+    "currency" TEXT NOT NULL,
+    "direction" "TradeDirection" NOT NULL,
+    "payment_method" "PaymentMethodType" NOT NULL,
+    "active" BOOLEAN NOT NULL,
+    "min_amount" DECIMAL(38,18),
+    "max_amount" DECIMAL(38,18),
+    "settlement" TEXT NOT NULL,
+    "estimated_settlement_seconds" DECIMAL(38,18),
+    "last_seen_at" TIMESTAMPTZ NOT NULL,
+    "changed_at" TIMESTAMPTZ NOT NULL,
+    "created_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT "provider_channels_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
+CREATE TABLE "provider_networks" (
+    "id" UUID NOT NULL,
+    "provider" "TradeProviderId" NOT NULL,
+    "provider_id" TEXT NOT NULL,
+    "country_code" TEXT,
+    "name" TEXT NOT NULL,
+    "code" TEXT,
+    "account_type" "PaymentMethodType",
+    "active" BOOLEAN NOT NULL,
+    "channel_ids" TEXT[],
+    "last_seen_at" TIMESTAMPTZ NOT NULL,
+    "changed_at" TIMESTAMPTZ NOT NULL,
+    "created_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT "provider_networks_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
+CREATE TABLE "provider_assets" (
+    "id" UUID NOT NULL,
+    "provider" "TradeProviderId" NOT NULL,
+    "coin" TEXT NOT NULL,
+    "network" TEXT NOT NULL,
+    "active" BOOLEAN NOT NULL,
+    "requires_memo" BOOLEAN,
+    "contract_address" TEXT,
+    "limits" JSONB NOT NULL,
+    "last_seen_at" TIMESTAMPTZ NOT NULL,
+    "changed_at" TIMESTAMPTZ NOT NULL,
+    "created_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT "provider_assets_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
+CREATE TABLE "country_launch_checks" (
+    "id" UUID NOT NULL,
+    "country_code" TEXT NOT NULL,
+    "check" "LaunchCheck" NOT NULL,
+    "direction" "TradeDirection",
+    "payment_method" "PaymentMethodType",
+    "passed" BOOLEAN NOT NULL,
+    "evidence" TEXT NOT NULL,
+    "recorded_by" TEXT NOT NULL,
+    "recorded_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT "country_launch_checks_pkey" PRIMARY KEY ("id")
 );
 
 -- CreateTable
@@ -1214,6 +1312,24 @@ CREATE UNIQUE INDEX "crypto_trade_transactions_sequence_id_key" ON "crypto_trade
 CREATE UNIQUE INDEX "trade_routes_country_code_direction_payment_method_key" ON "trade_routes"("country_code", "direction", "payment_method");
 
 -- CreateIndex
+CREATE INDEX "provider_channels_provider_country_code_direction_payment_m_idx" ON "provider_channels"("provider", "country_code", "direction", "payment_method");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "provider_channels_provider_provider_id_key" ON "provider_channels"("provider", "provider_id");
+
+-- CreateIndex
+CREATE INDEX "provider_networks_provider_country_code_idx" ON "provider_networks"("provider", "country_code");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "provider_networks_provider_provider_id_key" ON "provider_networks"("provider", "provider_id");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "provider_assets_provider_coin_network_key" ON "provider_assets"("provider", "coin", "network");
+
+-- CreateIndex
+CREATE INDEX "country_launch_checks_country_code_recorded_at_idx" ON "country_launch_checks"("country_code", "recorded_at");
+
+-- CreateIndex
 CREATE UNIQUE INDEX "quidax_ramp_quotes_merchant_reference_key" ON "quidax_ramp_quotes"("merchant_reference");
 
 -- CreateIndex
@@ -1430,6 +1546,38 @@ ALTER TABLE "platform_settings" ADD CONSTRAINT "platform_settings_agreement_vers
 -- (country_code, direction, payment_method) index cannot be dodged by case or spaces and no route is silently unreachable
 -- (schema.prisma, TradeRoute).
 ALTER TABLE "trade_routes" ADD CONSTRAINT "trade_routes_country_code_check" CHECK ("country_code" ~ '^[A-Z]{2}$');
+
+-- Written by hand (YC3, B214): a route's own limits are an amount range in one named currency, or absent altogether
+-- (schema.prisma, TradeRoute; trading/trade-limits.ts).
+ALTER TABLE "trade_routes" ADD CONSTRAINT "trade_routes_limits_check" CHECK (
+  ("min_amount" IS NULL AND "max_amount" IS NULL AND "currency" IS NULL)
+  OR ("min_amount" IS NOT NULL AND "max_amount" IS NOT NULL AND "currency" IS NOT NULL
+      AND "min_amount" > 0 AND "min_amount" <= "max_amount" AND "currency" ~ '^[A-Z]{3}$')
+);
+
+-- Written by hand (YC3): a synced channel names a real country and currency, and a range that is not upside down; a max of
+-- 0 is the provider's "no maximum" (schema.prisma, ProviderChannel).
+ALTER TABLE "provider_channels" ADD CONSTRAINT "provider_channels_shape_check" CHECK (
+  "country_code" ~ '^[A-Z]{2}$' AND "currency" ~ '^[A-Z]{3}$'
+  AND ("min_amount" IS NULL OR "min_amount" >= 0)
+  AND ("max_amount" IS NULL OR "max_amount" = 0 OR "max_amount" >= COALESCE("min_amount", 0))
+);
+
+-- Written by hand (YC3): a rate of zero or less is no rate: balances are divided by it (schema.prisma, ExchangeRate).
+ALTER TABLE "exchange_rates" ADD CONSTRAINT "exchange_rates_positive_check" CHECK ("buy" > 0 AND "sell" > 0);
+
+-- Written by hand (YC3): a person's confirmation says who and what proves it, and covers what its kind covers
+-- (schema.prisma, CountryLaunchCheck).
+ALTER TABLE "country_launch_checks" ADD CONSTRAINT "country_launch_checks_shape_check" CHECK (
+  "country_code" ~ '^[A-Z]{2}$' AND btrim("evidence") <> '' AND btrim("recorded_by") <> ''
+  AND CASE "check"
+    WHEN 'SMS_DELIVERY' THEN "direction" IS NULL AND "payment_method" IS NULL
+    WHEN 'IDENTITY_FLOW' THEN "direction" IS NULL AND "payment_method" IS NULL
+    WHEN 'REFUND_ROUTE' THEN "direction" IS NOT NULL AND "direction" = 'BUY' AND "payment_method" IS NOT NULL
+    WHEN 'LIVE_TRADE' THEN "direction" IS NOT NULL AND "payment_method" IS NOT NULL
+    ELSE false
+  END
+);
 
 -- Written by hand (YC1): the routes the app has always had. Inserted here, not by the app: a route someone later deletes or
 -- turns off must stay off, and a first deploy must not refuse every trade until someone adds them.

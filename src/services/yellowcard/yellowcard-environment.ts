@@ -30,6 +30,7 @@ export type ConnectionProblem =
   | 'server-environment-not-set'
   | 'server-environment-unknown'
   | 'environments-differ'
+  | 'sandbox-in-production'
   | 'keys-not-set';
 
 /**
@@ -41,12 +42,16 @@ export type ConnectionProblem =
  * row travels (a copy, a laptop pointed at it); the process setting does not. So `production` on the server is the
  * deliberate statement "this machine's address is whitelisted", and without it production keys are never used. It also
  * stops a live server from trading on sandbox keys. Nothing is assumed when a value is missing. Pure, O(1).
+ *
+ * `production` (NODE_ENV): such a server never uses the sandbox, even when both settings say so (design 9.5). The rates it
+ * syncs are shown to customers, and sandbox rates are invented.
  */
 export function resolveYellowCardConnection(input: {
   keysEnvironment: string;
   serverEnvironment: string;
   apiKey: string;
   secretKey: string;
+  production?: boolean;
 }):
   | { ok: true; connection: YellowCardConnection }
   | { ok: false; problem: ConnectionProblem } {
@@ -62,6 +67,9 @@ export function resolveYellowCardConnection(input: {
     return no('server-environment-unknown');
   }
   if (keysEnvironment !== serverEnvironment) return no('environments-differ');
+  if (input.production && keysEnvironment === 'sandbox') {
+    return no('sandbox-in-production');
+  }
   if (!apiKey || !secretKey) return no('keys-not-set');
   return {
     ok: true,
@@ -74,9 +82,12 @@ export function resolveYellowCardConnection(input: {
   };
 }
 
+/** Why Yellow Card cannot be called. `runtime-too-old`: this Node cannot read its amounts exactly. */
+export type YellowCardProblem = ConnectionProblem | 'runtime-too-old';
+
 /** Yellow Card cannot be called as this server is set up. Always thrown before anything is sent. 503. */
 export class YellowCardUnavailableException extends ServiceUnavailableException {
-  constructor(readonly problem: ConnectionProblem | 'runtime-too-old') {
+  constructor(readonly problem: YellowCardProblem) {
     super('This service is not available right now. Please try again later.');
   }
 }

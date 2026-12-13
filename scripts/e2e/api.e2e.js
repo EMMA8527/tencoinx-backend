@@ -315,6 +315,7 @@ const { ReconcileConsumer } = dist('queue/reconcile.consumer');
 const Bull = require('bull');
 const { recordQuidaxTrading } = require('./quidax-recording');
 const { yellowCardChecks } = require('./yellowcard-checks');
+const { yellowCardCatalogChecks } = require('./yellowcard-catalog-checks');
 
 let app;
 let prisma;
@@ -416,6 +417,8 @@ async function boot() {
   configureApp(app);
 
   prisma = app.get(PrismaService);
+  // The syncs must not fire on their own mid-run (their interval is capped at 20 minutes): YC3 runs them itself.
+  await app.get(getQueueToken('yellowcard-queue'), { strict: false }).pause();
 
   // MailService is provided by two modules, so it has two instances: stub the class.
   const mail = MailService.prototype;
@@ -8002,6 +8005,7 @@ async function main() {
   await section('YC1 routes: trade_routes picks the provider of a new trade; an open trade keeps its own', async () => {
     const { TradeProviders } = dist('modules/crypto/trading/trade-providers.service');
     const { TradeRoutes } = dist('modules/crypto/trading/trade-routes.service');
+    const { CountryReadinessService } = dist('modules/crypto/trading/country-readiness.service');
     const registry = app.get(TradeProviders, { strict: false });
     const reconciler = app.get(WithdrawalReconcilerService, { strict: false });
     const qdx = app.get(QuidaxService);
@@ -8122,13 +8126,15 @@ async function main() {
       syncSale: async (trade) => { asked.push(`syncSale ${trade.id}`); return { kind: 'unclear', reason: 'test' }; },
     };
     let others;
-    const withOther = await quidaxRequests(() => withPatched(registry, 'byId', new Map([...registry.byId, ['YELLOW_CARD', other]]), async () => {
+    // YC3: a Yellow Card route also needs a ready country; that gate has its own section.
+    const readiness = app.get(CountryReadinessService, { strict: false });
+    const withOther = await quidaxRequests(() => withPatched(readiness, 'recentReadiness', async () => [], () => withPatched(registry, 'byId', new Map([...registry.byId, ['YELLOW_CARD', other]]), async () => {
       const answers = await inTurn(everything(ada));
       others = [await tradeOf(answers[2]), await tradeOf(answers[3])];
       for (const trade of others) await due(trade);
       const run = await reconciler.runOnce();
       return { answers, run };
-    }));
+    })));
     check('YC1: with the route\'s provider registered, quotes and trades go to it, it is saved on the trade, and the requery asks it, not Quidax',
       withOther.count === 0 && withOther.value.answers.map((r) => r.status).join() === '200,200,201,201' && withOther.value.answers[0].body.data.merchantReference === null && others.every((t) => t.provider === 'YELLOW_CARD')
       && asked.join() === `quoteBuy,quoteSell,placeBuy,placeSell,syncBuy ${others[0].id},syncSale ${others[1].id}`, { count: withOther.count, asked, answers: withOther.value.answers.map((r) => [r.status, r.body.message]), providers: others.map((t) => t.provider) });
@@ -8189,6 +8195,10 @@ async function main() {
 
   await section('YC2: the Yellow Card client, against a local stub that checks the signature', async () => {
     await yellowCardChecks({ app, api, check, prisma, dist, Prisma, capturedLogs, blockedAttempts, secretKey: SECRETS.yellowcardSecretKey });
+  });
+
+  await section('YC3: the Yellow Card catalog, exchange rates, limits and country readiness', async () => {
+    await yellowCardCatalogChecks({ app, api, check, prisma, dist, Prisma, capturedLogs, secretKey: SECRETS.yellowcardSecretKey, redis, signUpAndIn, resetLimits, withPatched, waitFor, getQueueToken, PIN });
   });
 
   await section('Database errors never reach the client', async () => {
