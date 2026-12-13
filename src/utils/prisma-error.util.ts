@@ -37,3 +37,41 @@ export function uniqueViolationFields(
   const cause = asObject(asObject(meta?.driverAdapterError)?.cause);
   return stringArray(asObject(cause?.constraint)?.fields);
 }
+
+/** Postgres SQLSTATEs for a transaction the server rolled back so another could proceed: deadlock, serialization. */
+const TRANSIENT_CONFLICT_SQLSTATES: ReadonlySet<string> = new Set([
+  '40P01',
+  '40001',
+]);
+
+/** How far the error's cause chain is followed: Prisma -> driverAdapterError -> cause is three links. */
+const TRANSIENT_CONFLICT_MAX_DEPTH = 4;
+
+/**
+ * B28.3 R2: whether `error` is Postgres giving up on a transaction to break a deadlock (40P01) or a serialization
+ * failure (40001). Every write the transaction made is rolled back, so the same request can simply be sent again.
+ * Prisma 7 with @prisma/adapter-pg reports these as:
+ * - P2034 (adapter kind TransactionWriteConflict, 40001);
+ * - P2010 from a raw query, the SQLSTATE at meta.driverAdapterError.cause.originalCode;
+ * - the adapter error itself from a model query (kind "postgres", no P-code), the SQLSTATE at cause.originalCode.
+ * Each place is read, following meta.driverAdapterError and cause links. Pure, O(depth) with depth <= 4.
+ */
+export function isTransientTransactionConflict(error: unknown): boolean {
+  let current: Record<string, unknown> | null = asObject(error);
+  for (
+    let depth = 0;
+    current !== null && depth < TRANSIENT_CONFLICT_MAX_DEPTH;
+    depth += 1
+  ) {
+    if (current.code === 'P2034') return true;
+    for (const code of [current.originalCode, current.code]) {
+      if (typeof code === 'string' && TRANSIENT_CONFLICT_SQLSTATES.has(code)) {
+        return true;
+      }
+    }
+    current =
+      asObject(asObject(current.meta)?.driverAdapterError) ??
+      asObject(current.cause);
+  }
+  return false;
+}

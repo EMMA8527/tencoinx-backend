@@ -25,6 +25,8 @@ import { generateReference, maskAccountNumber } from '../../utils/money.util';
 import {
   BANK_ACCOUNT_NAME_MISMATCH,
   namesMatch,
+  maskedTypedDisplayName,
+  recipientTypedName,
   recipientVerifiedName,
   type StoredVerifiedNameColumns,
   STORED_VERIFIED_NAME_SELECT,
@@ -451,6 +453,8 @@ export class PayService {
       throw new NotFoundException('Recipient not found');
     }
 
+    // B192 (B28.3): the typed name, masked like the verified one only while MASK_RECIPIENT_TYPED_NAME is on (off today).
+    const typed = recipientTypedName(recipient);
     return {
       data: {
         id: recipient.id,
@@ -459,9 +463,11 @@ export class PayService {
         // The name the recipient typed (D-013), and (B28.1 F5, additive) the verified KYC name, null before verification:
         // the send screen can show who the money actually reaches. B28.2 N3: masked ("Tunde A*** O***") so lookups
         // cannot harvest legal names (recipientVerifiedName, MASK_RECIPIENT_VERIFIED_NAME).
-        firstName: recipient.firstName,
-        lastName: recipient.lastName,
-        otherName: recipient.otherName,
+        firstName: typed.firstName,
+        lastName: typed.lastName,
+        otherName: typed.otherName,
+        // B28.3 (additive): the typed name to show, following the same switch.
+        displayName: typed.displayName,
         verifiedName: recipientVerifiedName(recipient.profile),
         avatar: recipient.profile?.avatar ?? null,
         countryCode: recipient.profile?.countryCode ?? null,
@@ -594,7 +600,8 @@ export class PayService {
         await logUserActivity(tx, {
           userId,
           action: USER_ACTIVITY.FIAT_TRANSFER_SENT,
-          description: `Sent ${formattedAmount} ${currency} to ${recipient.username ?? formatUserName(recipient)}`,
+          // B197 (B28.3): the username, or the name masked as another member sees it; never a full name.
+          description: `Sent ${formattedAmount} ${currency} to ${recipient.username ?? maskedTypedDisplayName(recipient) ?? 'a member'}`,
           meta: { reference, transactionId: sendTransaction.id },
         });
 

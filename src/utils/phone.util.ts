@@ -129,3 +129,11 @@ export function e164Digits(value: string): string | null {
   const parsed = parsePhone(value);
   return parsed.ok ? parsed.digits : null;
 }
+
+/**
+ * B197 (B28.3): the most of a phone number an audit or log text may carry: its last four digits ("6789"), so support can
+ * tell numbers apart without the text holding the number. Non-digits are ignored. Pure, O(length).
+ */
+export function phoneLastFour(phone: string): string {
+  return phone.replace(/\D/g, '').slice(-4);
+}

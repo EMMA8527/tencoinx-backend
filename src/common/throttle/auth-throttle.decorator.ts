@@ -180,9 +180,8 @@ export const AUTH_THROTTLE_PRESETS = {
    * B28.2 N3: looking another member up (POST /pay/send/find-recipient). Each answer can show a masked verified name, so
    * a session cannot walk the directory: 30 lookups per 15 minutes, keyed on the session alone (identity only), so
    * rotating addresses does not help. A send needs one or two lookups. Sessions, not users: the throttler runs before
-   * AuthGuard, so it cannot see who the session belongs to. Each new session costs a sign-in (password and email code,
-   * or the PIN), itself limited per account (login, pin presets), which bounds how far several sessions stretch this
-   * (FINDINGS B196).
+   * AuthGuard, so it cannot see who the session belongs to. B196 (B28.3): the per-user budget is a second counter after
+   * AuthGuard (UserRateLimit('recipientLookup'), 60 an hour), so new sessions do not stretch it.
    */
   recipientLookup: {
     identity: { limit: 30, ttl: 15 * MINUTE, blockDuration: 15 * MINUTE },

@@ -10,13 +10,10 @@ import {
   Req,
   UseGuards,
 } from '@nestjs/common';
-import {
-  ApiBearerAuth,
-  ApiOperation,
-  ApiTags,
-} from '@nestjs/swagger';
+import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AuthGuard } from '../../common/guards/auth.guard';
 import { AuthThrottle } from '../../common/throttle/auth-throttle.decorator';
+import { UserRateLimit } from '../../common/throttle/user-rate-limit.guard';
 import {
   FindRecipientDto,
   InitiateWithdrawDto,
@@ -36,7 +33,7 @@ import { WithdrawalRateLimit } from 'src/common/interceptor/withdrawal-rate-limi
 @Controller('pay')
 @UseGuards(AuthGuard)
 export class PayController {
-  constructor(private readonly payService: PayService) { }
+  constructor(private readonly payService: PayService) {}
 
   @Get('deposit')
   @RequirePlatformFeature('fiatDepositsEnabled')
@@ -53,26 +50,22 @@ export class PayController {
   @RequirePlatformFeature('fiatWithdrawalsEnabled')
   @WithdrawalRateLimit('fiat')
   @ApiOperation({ summary: 'Initiate a withdrawal to a saved payout account' })
-  initiateWithdraw(
-    @Req() req: AuthRequest,
-    @Body() dto: InitiateWithdrawDto,
-  ) {
+  initiateWithdraw(@Req() req: AuthRequest, @Body() dto: InitiateWithdrawDto) {
     return this.payService.initiateWithdraw(req, dto);
   }
 
   @Post('send/find-recipient')
   @HttpCode(HttpStatus.OK)
-  // B28.2 N3: 30 lookups per 15 minutes per session (429 after), so the directory cannot be walked.
+  // B28.2 N3: 30 lookups per 15 minutes per session (429 after), so the directory cannot be walked; B196 (B28.3): and 60
+  // an hour per user, however many sessions the account opens (counted after AuthGuard).
   @AuthThrottle('recipientLookup', 'session')
+  @UserRateLimit('recipientLookup')
   @ApiOperation({
     summary: 'Find a TENCOINX member to send money to',
     description:
-      'Rate limited: 30 per 15 minutes per session (429). By phone, only a verified number finds its owner. verifiedName is masked ("Tunde A*** O***").',
+      'Rate limited: 30 per 15 minutes per session and 60 per hour per user (429). By phone, only a verified number finds its owner. verifiedName is masked ("Tunde A*** O***"). displayName is the typed name to show.',
   })
-  findRecipient(
-    @Req() req: AuthRequest,
-    @Body() dto: FindRecipientDto,
-  ) {
+  findRecipient(@Req() req: AuthRequest, @Body() dto: FindRecipientDto) {
     return this.payService.findRecipient(req.user.id, dto);
   }
 
@@ -81,10 +74,7 @@ export class PayController {
   @UseGuards(UserPhoneVerificationGuard, UserPinGuard, NewDeviceGuard)
   @RequirePlatformFeature('fiatSendEnabled')
   @ApiOperation({ summary: 'Send money to a TENCOINX member' })
-  sendMoney(
-    @Req() req: AuthRequest,
-    @Body() dto: SendMoneyDto,
-  ) {
+  sendMoney(@Req() req: AuthRequest, @Body() dto: SendMoneyDto) {
     return this.payService.sendMoney(req, dto);
   }
 

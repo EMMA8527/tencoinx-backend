@@ -23,7 +23,11 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { FlutterWaveService } from '../../services/flutterwave/flutterwave.service';
 import { OtpService } from '../../services/otp/otp.service';
 import { TermiiService } from '../../services/termii/termii.service';
-import { e164Digits, normalizePhoneNumber } from '../../utils/phone.util';
+import {
+  e164Digits,
+  normalizePhoneNumber,
+  phoneLastFour,
+} from '../../utils/phone.util';
 import { maskAccountNumber } from '../../utils/money.util';
 import {
   BANK_ACCOUNT_NAME_MISMATCH,
@@ -37,7 +41,14 @@ import {
   VERIFY_BEFORE,
 } from '../../utils/verified-name.util';
 import { cleanJson } from '../../utils/text.util';
-import { uniqueViolationFields } from '../../utils/prisma-error.util';
+import {
+  isTransientTransactionConflict,
+  uniqueViolationFields,
+} from '../../utils/prisma-error.util';
+import {
+  lockProfileRow,
+  rethrowTransientConflictAs503,
+} from '../../utils/row-locks.util';
 import {
   DEFAULT_MOBILE_MONEY_PROVIDERS,
   PLATFORM_PAYMENT_METHOD_SLUGS,
@@ -78,7 +89,7 @@ function rethrowPhoneTaken(error: unknown): never {
 /**
  * B28.2 N2: a transaction-scoped advisory lock on one phone number. The key is the number's sha256 (as the KYC identity
  * lock does, dojah.service.ts), so the number is never a bound parameter Postgres statement logs would show. Lock order:
- * this lock first, then user rows; nothing else takes a `phone:` lock. O(1).
+ * the profile row, then this lock, then user rows (utils/row-locks.util.ts); nothing else takes a `phone:` lock. O(1).
  */
 async function lockPhoneNumber(
   tx: Prisma.TransactionClient,
@@ -87,6 +98,30 @@ async function lockPhoneNumber(
   const key = `phone:${createHash('sha256').update(phone).digest('hex')}`;
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
 }
+
+/**
+ * B28.3 R2: lock order step 4 for a phone confirmation: the confirming account's row and the row of every account that
+ * typed `phone` without verifying it, in ascending id, in one statement, before anything is written. Two confirmations
+ * that would each clear the other's row (each typed the other's number) then wait in the same order instead of
+ * deadlocking. FOR NO KEY UPDATE is the lock the UPDATEs that follow take anyway; unlike FOR UPDATE it lets foreign-key
+ * inserts (audit rows) for these users proceed. A row that stops matching while this waits (its holder verified another
+ * number) is skipped by Postgres's recheck. O(k log k) for k holders (users_phone_idx, then the sort).
+ */
+async function lockPhoneVerificationRows(
+  tx: Prisma.TransactionClient,
+  phone: string,
+  userId: string,
+): Promise<void> {
+  await tx.$queryRaw`
+    SELECT id FROM users
+    WHERE id = ${userId}::uuid OR (phone = ${phone} AND NOT phone_verified)
+    ORDER BY id
+    FOR NO KEY UPDATE`;
+}
+
+/** B28.3 R2: the 503 when Postgres rolled a confirmation back to break a lock conflict; the code is still unspent. */
+const PHONE_VERIFY_RETRY =
+  'We could not confirm your phone number just now. Please try again.';
 
 type UserPaymentContext = {
   countryCode: string;
@@ -281,7 +316,12 @@ export class ProfileService {
    *   so no reader can ever take a squatter for the owner. Cleared rather than kept: an unverified number proves
    *   nothing, and a stale copy on another account would only confuse support and lookups;
    * - users.phone and users.phone_verified are written with user_profiles.phone_verified, which the guard reads together.
-   * O(k) for k unverified holders (index users_phone_idx).
+   * B28.3 R2, R3: locks follow the global order (utils/row-locks.util.ts): the profile row, the number's advisory lock,
+   * then this account's row and every unverified holder's row in ascending id, in one statement, before any write. Two
+   * customers who each typed the other's number at sign-up then take turns instead of deadlocking, and so do a name
+   * edit and this for one customer. A deadlock that still happens is a 503 "try again" (everything rolled back, the code
+   * included). The level and tier are read under the profile lock: a phone never lowers either (B200).
+   * O(k log k) for k unverified holders (index users_phone_idx, then a sort of k + 1 ids).
    */
   async verifyPhoneNumber(userId: string, payload: VerifyPhoneNumberOTPDto) {
     const code = payload.code.trim();
@@ -301,21 +341,22 @@ export class ProfileService {
     }
     const now = new Date();
 
-    const profile = await this.prisma.userProfile.findUnique({
+    // The country config never changes after sign-up, so the tier can be looked up before the transaction.
+    const config = await this.prisma.userProfile.findUnique({
       where: { userId },
-      select: { kycLevel: true, countryCode: true, fiatCurrencyConfigId: true },
+      select: { fiatCurrencyConfigId: true },
     });
 
-    if (!profile) {
+    if (!config) {
       throw new NotFoundException('User profile not found');
     }
 
     // Tiers belong to the country config the customer signed up with.
-    const kycTier = profile.fiatCurrencyConfigId
+    const kycTier = config.fiatCurrencyConfigId
       ? await this.prisma.kycTierRule.findUnique({
           where: {
             fiatCurrencyConfigId_level: {
-              fiatCurrencyConfigId: profile.fiatCurrencyConfigId,
+              fiatCurrencyConfigId: config.fiatCurrencyConfigId,
               level: 1,
             },
           },
@@ -326,60 +367,85 @@ export class ProfileService {
       throw new NotFoundException('KYC tier not found');
     }
 
-    await this.prisma.$transaction(async (tx) => {
-      // B63: spend the code with the change it authorizes; a parallel request with the same code gets nothing.
-      if (!(await this.otpService.consume(otp.id, tx))) {
-        throw new BadRequestException(API_MESSAGES.INVALID_VERIFICATION_CODE);
-      }
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        // Lock order step 2: the profile row, which the name edit and the Dojah webhook lock first too.
+        if (!(await lockProfileRow(tx, userId))) {
+          throw new NotFoundException('User profile not found');
+        }
+        const profile = await tx.userProfile.findUniqueOrThrow({
+          where: { userId },
+          select: { kycLevel: true, kycTierId: true },
+        });
 
-      // Confirmations of one number take turns: without this, two accounts that both typed it would each clear the
-      // other's row and then wait on it (a deadlock). The second then sees the first's verified number: 409.
-      await lockPhoneNumber(tx, phoneNumber);
-      if (await this.verifiedPhoneHolder(tx, phoneNumber, userId)) {
-        throw new ConflictException(PHONE_TAKEN);
-      }
-      await this.releaseUnverifiedHolders(tx, phoneNumber, userId);
+        // B63: spend the code with the change it authorizes; a parallel request with the same code gets nothing.
+        if (!(await this.otpService.consume(otp.id, tx))) {
+          throw new BadRequestException(API_MESSAGES.INVALID_VERIFICATION_CODE);
+        }
 
-      await tx.user
-        .update({
-          where: { id: userId },
+        // Step 3: confirmations of one number take turns. The second then sees the first's verified number: 409.
+        await lockPhoneNumber(tx, phoneNumber);
+        // Step 4: this account and every unverified holder of the number, in id order, before any write.
+        await lockPhoneVerificationRows(tx, phoneNumber, userId);
+        if (await this.verifiedPhoneHolder(tx, phoneNumber, userId)) {
+          throw new ConflictException(PHONE_TAKEN);
+        }
+        await this.releaseUnverifiedHolders(tx, phoneNumber, userId);
+
+        await tx.user
+          .update({
+            where: { id: userId },
+            data: {
+              phone: phoneNumber,
+              phoneVerified: true,
+              lastActiveAt: now,
+            },
+          })
+          .catch(rethrowPhoneTaken);
+
+        const level = Math.max(profile.kycLevel, 1);
+        await tx.userProfile.update({
+          where: { userId },
           data: {
-            phone: phoneNumber,
             phoneVerified: true,
-            lastActiveAt: now,
+            kycLevel: level,
+            identityVerifiedPhone: phoneNumber,
+            // The level 1 tier only while the customer is at level 1 at most: a verified identity's tier (level 2,
+            // Dojah) is never replaced by the phone's when the customer verifies a new number.
+            ...(profile.kycLevel <= 1 || profile.kycTierId === null
+              ? { kycTierId: kycTier.id }
+              : {}),
+            updatedAt: now,
           },
-        })
-        .catch(rethrowPhoneTaken);
+        });
 
-      await tx.userProfile.update({
-        where: { userId },
-        data: {
-          phoneVerified: true,
-          kycLevel: Math.max(profile.kycLevel, 1),
-          identityVerifiedPhone: phoneNumber,
-          kycTierId: kycTier.id,
-          updatedAt: now,
-        },
-      });
+        await tx.kycHistory.create({
+          data: {
+            userId,
+            status: KycStatus.VERIFIED,
+            level,
+            provider: 'INTERNAL',
+            verificationType: 'PHONE',
+            verificationStatus: 'COMPLETED',
+            message: 'Phone number verified successfully',
+          },
+        });
 
-      await tx.kycHistory.create({
-        data: {
+        // B197: the last four digits only; the audit text is shown in the admin.
+        await logUserActivity(tx, {
           userId,
-          status: KycStatus.VERIFIED,
-          level: Math.max(profile.kycLevel, 1),
-          provider: 'INTERNAL',
-          verificationType: 'PHONE',
-          verificationStatus: 'COMPLETED',
-          message: 'Phone number verified successfully',
-        },
+          action: USER_ACTIVITY.PHONE_VERIFIED,
+          description: `Phone number ending ${phoneLastFour(phoneNumber)} verified`,
+        });
       });
-
-      await logUserActivity(tx, {
-        userId,
-        action: USER_ACTIVITY.PHONE_VERIFIED,
-        description: `Phone number ${phoneNumber} verified`,
-      });
-    });
+    } catch (error) {
+      if (isTransientTransactionConflict(error)) {
+        this.logger.warn(
+          `Phone verification for user ${userId} rolled back by a lock conflict; the customer is asked to retry`,
+        );
+      }
+      rethrowTransientConflictAs503(error, PHONE_VERIFY_RETRY);
+    }
 
     await this.otpService.clearUnverifiedPhoneVerificationCodes(userId);
 
@@ -831,7 +897,8 @@ export class ProfileService {
       await logUserActivity(tx, {
         userId,
         action: USER_ACTIVITY.PAYOUT_ACCOUNT_ADDED,
-        description: `Mobile money added: ${created.bankName} ${created.accountNumber}`,
+        // B197 (B28.3): a mobile money account number is a phone number: the last four digits only.
+        description: `Mobile money added: ${created.bankName} number ending ${phoneLastFour(created.accountNumber)}`,
       });
 
       return created;

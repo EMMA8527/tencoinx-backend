@@ -123,6 +123,15 @@ export function verifiedDisplayName(
  */
 export const MASK_RECIPIENT_VERIFIED_NAME = true;
 
+/**
+ * B192 (B28.3, CTO decision pending): whether find-recipient masks the name the recipient TYPED (firstName, lastName,
+ * otherName and displayName) the way MASK_RECIPIENT_VERIFIED_NAME masks the verified one: the first name in full, every
+ * other word its initial plus "***". Off: shipped apps show the typed name on the send screen, and masking it changes
+ * what they show. Turning it on is this one constant. Lookups of the caller's own account (never returned) and
+ * beneficiaries are not affected.
+ */
+export const MASK_RECIPIENT_TYPED_NAME = false;
+
 /** What replaces all but the initial of a masked word. */
 const NAME_MASK = '***';
 
@@ -132,13 +141,25 @@ const NAME_MASK = '***';
  * whole code point, so a name outside the BMP is never cut in half. Pure, O(length).
  */
 export function maskVerifiedName(name: VerifiedName): string {
-  const rest = [name.middle, name.last]
-    .filter((part): part is string => part !== null)
-    .flatMap((part) => part.split(' '))
+  return [
+    name.first,
+    ...maskedWords(name.middle),
+    ...maskedWords(name.last),
+  ].join(' ');
+}
+
+/**
+ * Every word of `part` (split on spaces, empty words dropped) as its initial plus NAME_MASK. The initial is a whole code
+ * point. Pure, O(length).
+ */
+function maskedWords(part: string | null): string[] {
+  if (part === null) return [];
+  return part
+    .split(' ')
+    .filter((word) => word !== '')
     .map(
       (word) => `${String.fromCodePoint(word.codePointAt(0) ?? 0)}${NAME_MASK}`,
     );
-  return [name.first, ...rest].join(' ');
 }
 
 /**
@@ -275,4 +296,64 @@ export function namesMatch(verified: VerifiedName, candidate: string): boolean {
     if (tail && (end < head.length || !hasRunAt(c, end, tail))) return false;
     return isSubMultiset(c.slice(head.length, end), middles);
   });
+}
+
+/** The typed name columns on users (D-013 parts; otherName is legacy). */
+export type TypedNameColumns = {
+  firstName: string | null;
+  lastName: string | null;
+  otherName: string | null;
+};
+
+/** The typed name as find-recipient returns it for another member (B192). */
+export type RecipientTypedName = TypedNameColumns & {
+  /**
+   * B28.3 (additive): the name a send screen should show, "first other last" (formatUserName's order), masked exactly
+   * when MASK_RECIPIENT_TYPED_NAME is on; null when no part is set.
+   */
+  displayName: string | null;
+};
+
+/**
+ * B192 (B28.3): the typed name for a lookup of ANOTHER member. With MASK_RECIPIENT_TYPED_NAME on, firstName stays whole
+ * and every word of lastName and otherName becomes its initial plus "***" ("Tunde", "O***"; displayName "Tunde O***");
+ * off, the columns as stored and displayName in full. Pure, O(length).
+ */
+export function recipientTypedName(row: TypedNameColumns): RecipientTypedName {
+  const shown = MASK_RECIPIENT_TYPED_NAME
+    ? maskTypedName(row)
+    : {
+        firstName: row.firstName,
+        lastName: row.lastName,
+        otherName: row.otherName,
+      };
+  return { ...shown, displayName: typedDisplayName(shown) };
+}
+
+/**
+ * B197 (B28.3): the typed name masked as another member may see it ("Tunde O***"), whatever the switch says: for texts
+ * that name a counterparty (audit descriptions). Null when no part is set. Pure, O(length).
+ */
+export function maskedTypedDisplayName(row: TypedNameColumns): string | null {
+  return typedDisplayName(maskTypedName(row));
+}
+
+/** firstName whole, every word of lastName and otherName masked (maskedWords); null stays null. O(length). */
+function maskTypedName(row: TypedNameColumns): TypedNameColumns {
+  const masked = (part: string | null): string | null =>
+    part === null ? null : maskedWords(part.trim()).join(' ');
+  return {
+    firstName: row.firstName,
+    lastName: masked(row.lastName),
+    otherName: masked(row.otherName),
+  };
+}
+
+/** "first other last" (formatUserName's order), blank parts left out; null when nothing is left. O(length). */
+function typedDisplayName(row: TypedNameColumns): string | null {
+  const shown = [row.firstName, row.otherName, row.lastName]
+    .map((part) => part?.trim() ?? '')
+    .filter((part) => part !== '')
+    .join(' ');
+  return shown === '' ? null : shown;
 }

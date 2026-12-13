@@ -948,8 +948,8 @@ async function main() {
     const leaked = shown.filter((d) => 'email' in d || 'phone' in d || JSON.stringify(d).includes(alice.phone) || /@e2e\.tencoinx\.test/i.test(JSON.stringify(d)));
     check('M1: find-recipient returns no email or phone, even when searched by them', byPhone.status === 200 && leaked.length === 0, { leaked, byPhone: byPhone.status });
     const keys = Object.keys(exact.body.data).sort().join(',');
-    check('M1: find-recipient keeps every field the app reads (id, uid, username, names, avatar, country, flag, verified, accountType), plus B28.1 F5 verifiedName',
-      keys === 'accountType,avatar,countryCode,countryName,currencyCode,currencySymbol,firstName,flag,id,isVerified,lastName,otherName,uid,username,verifiedName', keys);
+    check('M1: find-recipient keeps every field the app reads (id, uid, username, names, avatar, country, flag, verified, accountType), plus B28.1 F5 verifiedName and B28.3 displayName',
+      keys === 'accountType,avatar,countryCode,countryName,currencyCode,currencySymbol,displayName,firstName,flag,id,isVerified,lastName,otherName,uid,username,verifiedName', keys);
   });
 
   await section('Flutterwave webhook authentication', async () => {
@@ -7310,6 +7310,229 @@ async function main() {
     const refused = await api('POST', '/pay/withdraw', { token: nia.token, body: { payoutAccountId: account.id, amount: '2000', pin: PIN } });
     check('B28.2: a stored KYC name without the verified flag no longer opens bank payouts (400 "Verify your identity before withdrawing to a bank account"), like every other identity-bound action',
       refused.status === 400 && refused.body.message === 'Verify your identity before withdrawing to a bank account', { status: refused.status, message: refused.body?.message });
+  });
+
+  // ---- B28.3 (re-review follow-up): the global lock order, the per-user lookup budget, typed-name masking, audit texts.
+  /**
+   * B28.3: holds every UPDATE of users matching `when` (SQL over OLD/NEW) open for `seconds`, while `run` executes, and
+   * returns the most ungranted locks seen in pg_locks meanwhile (proof that the requests overlapped and one waited).
+   */
+  const withHeldUserUpdates = async (when, seconds, run) => {
+    await prisma.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION e2e_hold_user_update() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(${Number(seconds)}); RETURN NEW; END $$`);
+    await prisma.$executeRawUnsafe(`CREATE TRIGGER e2e_hold_user_update AFTER UPDATE ON users FOR EACH ROW WHEN (${when}) EXECUTE FUNCTION e2e_hold_user_update()`);
+    let waiters = 0;
+    let done = false;
+    const watch = (async () => {
+      while (!done) {
+        const [{ n }] = await prisma.$queryRaw`SELECT count(*)::int AS n FROM pg_locks WHERE NOT granted`;
+        waiters = Math.max(waiters, n);
+        await sleep(20);
+      }
+    })();
+    try {
+      return { result: await run(), waiters };
+    } finally {
+      done = true;
+      await watch;
+      await prisma.$executeRawUnsafe('DROP TRIGGER IF EXISTS e2e_hold_user_update ON users');
+      await prisma.$executeRawUnsafe('DROP FUNCTION IF EXISTS e2e_hold_user_update()');
+    }
+  };
+  /** B28.3: resolves once some backend is inside a held trigger's pg_sleep (so the next request starts mid-transaction). */
+  const untilSleeping = () => waitFor(async () => Number((await prisma.$queryRaw`SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event = 'PgSleep'`)[0].n) > 0, 5_000, 10);
+
+  await section('B28.3 R2, R3: phone verification, the name edit and account deletion follow one lock order; leftover lock conflicts are a 503', async () => {
+    await resetLimits();
+    // R2: Ada typed N2 at sign-up and verifies N1; Ben typed N1 and verifies N2. Each clears the other's row. Every release
+    // is held for a second, so without the ordered lock each would hold the other's row and wait for its own (40P01).
+    const N1 = '2348093000001';
+    const N2 = '2348093000002';
+    const adaUp = await rawSignup('crossada', { fullName: 'Ada Cross' }, { phone: N2 });
+    const benUp = await rawSignup('crossben', { fullName: 'Ben Cross' }, { phone: N1 });
+    const ada = await signIn(adaUp.email);
+    const ben = await signIn(benUp.email);
+    const adaOtp = await otpFor(ada, N1);
+    const adaCode = smsCodes.get(N1);
+    const benOtp = await otpFor(ben, N2);
+    const benCode = smsCodes.get(N2);
+    const cross = await withHeldUserUpdates(`NEW.phone IS NULL AND OLD.phone IN ('${N1}', '${N2}')`, 1, () => Promise.all([
+      api('POST', '/profile/phone-number/verify', { token: ada.token, body: { code: adaCode } }),
+      api('POST', '/profile/phone-number/verify', { token: ben.token, body: { code: benCode } }),
+    ]));
+    const adaRow = await phoneRow(ada.userId);
+    const benRow = await phoneRow(ben.userId);
+    const crossReleased = await prisma.userAuditLog.count({ where: { userId: { in: [ada.userId, ben.userId] }, action: 'PHONE_RELEASED' } });
+    check('B28.3 R2: two customers who each typed the other\'s number confirm at once (overlap observed in pg_locks): both 201, never a deadlock 500 or a 503; each holds the number they verified; one unverified copy was released',
+      adaUp.status === 201 && benUp.status === 201 && adaOtp.status === 201 && benOtp.status === 201 && cross.waiters >= 1
+      && cross.result.every((r) => r.status === 201)
+      && adaRow.phone === N1 && adaRow.phoneVerified === true && adaRow.profile.phoneVerified === true
+      && benRow.phone === N2 && benRow.phoneVerified === true && benRow.profile.phoneVerified === true && crossReleased === 1,
+      { waiters: cross.waiters, results: cross.result.map((r) => [r.status, r.body?.message]), ada: adaRow, ben: benRow, released: crossReleased });
+
+    // R3: one customer's name edit lands while their phone confirmation is mid-transaction (held after its user row write).
+    // The edit locks the profile first; the confirmation must too, or each holds what the other needs.
+    await resetLimits();
+    const cy = await signUpAndIn('cy_b283', 'ng_ngn', { fullName: 'Cy Order', verifyPhone: false });
+    const P3 = '2348093000003';
+    const cyOtp = await otpFor(cy, P3);
+    const cyCode = smsCodes.get(P3);
+    const pair = await withHeldUserUpdates(`NEW.phone = '${P3}' AND NEW.phone_verified`, 1.5, async () => {
+      const verify = api('POST', '/profile/phone-number/verify', { token: cy.token, body: { code: cyCode } });
+      await untilSleeping();
+      const rename = api('PATCH', '/user/me/name', { token: cy.token, body: { fullName: 'Cyrus Order' } });
+      return Promise.all([verify, rename]);
+    });
+    const cyRow = await prisma.user.findUnique({ where: { id: cy.userId }, select: { fullName: true, phone: true, phoneVerified: true } });
+    check('B28.3 R3: a name edit sent while the same customer\'s phone confirmation is mid-transaction (overlap observed) waits its turn: verify 201, rename 200, never a deadlock; both changes stand',
+      cyOtp.status === 201 && pair.waiters >= 1 && pair.result[0].status === 201 && pair.result[1].status === 200
+      && cyRow.fullName === 'Cyrus Order' && cyRow.phone === P3 && cyRow.phoneVerified === true,
+      { waiters: pair.waiters, results: pair.result.map((r) => [r.status, r.body?.message]), row: cyRow });
+
+    // R3: account deletion took the user row before the profile row (the reverse of the name edit).
+    await resetLimits();
+    const dee = await signUpAndIn('dee_b283', 'ng_ngn', { fullName: 'Dee Leaving' });
+    const gone = await withHeldUserUpdates(`NEW.deleted_at IS NOT NULL AND OLD.deleted_at IS NULL AND NEW.email = '${dee.email}'`, 1.5, async () => {
+      const remove = api('POST', '/user/delete-account', { token: dee.token, body: { currentPassword: PASSWORD, confirmDelete: true } });
+      await untilSleeping();
+      const rename = api('PATCH', '/user/me/name', { token: dee.token, body: { fullName: 'Dee Stayed' } });
+      return Promise.all([remove, rename]);
+    });
+    const deeRow = await prisma.user.findUnique({ where: { id: dee.userId }, select: { deletedAt: true } });
+    check('B28.3 R3: a name edit sent while the same customer\'s account deletion is mid-transaction (overlap observed) waits its turn: neither is a 500 or a 503, and the account is deleted',
+      gone.waiters >= 1 && gone.result[0].status === 200 && ![500, 503].includes(gone.result[1].status) && deeRow.deletedAt !== null,
+      { waiters: gone.waiters, results: gone.result.map((r) => [r.status, r.body?.message]) });
+
+    // Real Postgres deadlocks, both shapes Prisma 7 gives them: a raw query (P2010) and a model query (adapter error). The
+    // transaction that starts waiting first detects the cycle and is the one rolled back.
+    const pe = dist('utils/prisma-error.util');
+    const [lockA, lockB] = [ada.userId, ben.userId].sort();
+    const deadlockOf = async (secondIsRaw) => {
+      const first = prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT 1 FROM users WHERE id = ${lockA}::uuid FOR UPDATE`;
+        await sleep(150);
+        if (secondIsRaw) await tx.$queryRaw`SELECT 1 FROM users WHERE id = ${lockB}::uuid FOR UPDATE`;
+        else await tx.user.update({ where: { id: lockB }, data: { lastActiveAt: new Date() } });
+      }, { timeout: 15_000 });
+      const second = prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT 1 FROM users WHERE id = ${lockB}::uuid FOR UPDATE`;
+        await sleep(450);
+        await tx.$queryRaw`SELECT 1 FROM users WHERE id = ${lockA}::uuid FOR UPDATE`;
+      }, { timeout: 15_000 });
+      const settled = await Promise.allSettled([first, second]);
+      return settled[0].status === 'rejected' && settled[1].status === 'fulfilled' ? settled[0].reason : null;
+    };
+    const rawDeadlock = await deadlockOf(true);
+    const modelDeadlock = await deadlockOf(false);
+    const p2034 = new Prisma.PrismaClientKnownRequestError('write conflict', { code: 'P2034', clientVersion: 'e2e' });
+    const p2002 = new Prisma.PrismaClientKnownRequestError('unique', { code: 'P2002', clientVersion: 'e2e' });
+    check('B28.3 R2: isTransientTransactionConflict recognises a real deadlock from a raw query and from a model query, and P2034 (serialization); not a unique violation or a plain error',
+      rawDeadlock !== null && modelDeadlock !== null && pe.isTransientTransactionConflict(rawDeadlock) && pe.isTransientTransactionConflict(modelDeadlock)
+      && pe.isTransientTransactionConflict(p2034) && !pe.isTransientTransactionConflict(p2002) && !pe.isTransientTransactionConflict(new Error('40P01')),
+      { raw: rawDeadlock && [rawDeadlock.constructor?.name, rawDeadlock.code, String(rawDeadlock.message).slice(0, 120)], model: modelDeadlock && [modelDeadlock.constructor?.name, modelDeadlock.code, String(modelDeadlock.message).slice(0, 120)] });
+
+    // A leftover conflict inside the confirmation is a 503 asking to try again; everything rolled back, the code included.
+    await resetLimits();
+    const ivy = await signUpAndIn('ivy_b283', 'ng_ngn', { fullName: 'Ivy Retry', verifyPhone: false });
+    const P4 = '2348093000004';
+    await otpFor(ivy, P4);
+    const ivyCode = smsCodes.get(P4);
+    const profileSvc = app.get(dist('modules/profile/profile.service').ProfileService);
+    const conflicted = await withPatched(profileSvc, 'releaseUnverifiedHolders', async () => { throw modelDeadlock ?? p2034; },
+      () => api('POST', '/profile/phone-number/verify', { token: ivy.token, body: { code: ivyCode } }));
+    const ivyMid = await phoneRow(ivy.userId);
+    const retried = await api('POST', '/profile/phone-number/verify', { token: ivy.token, body: { code: ivyCode } });
+    const ivyAfter = await phoneRow(ivy.userId);
+    check('B28.3 R2: a deadlock inside the confirmation is a 503 "We could not confirm your phone number just now. Please try again.", nothing written; the same code then verifies (201)',
+      conflicted.status === 503 && conflicted.body.message === 'We could not confirm your phone number just now. Please try again.'
+      && ivyMid.phoneVerified === false && ivyMid.profile.phoneVerified === false && retried.status === 201 && ivyAfter.phone === P4 && ivyAfter.phoneVerified === true,
+      { conflicted: [conflicted.status, conflicted.body?.message], mid: ivyMid, retried: [retried.status, retried.body?.message] });
+
+    // A phone confirmation never lowers a verified identity's tier (level 2) to the phone's (level 1).
+    const ivyL1 = await prisma.userProfile.findUnique({ where: { userId: ivy.userId }, select: { kycTierId: true, fiatCurrencyConfigId: true } });
+    const tier2 = await prisma.kycTierRule.findFirst({ where: { fiatCurrencyConfigId: ivyL1.fiatCurrencyConfigId, level: 2 }, select: { id: true } });
+    await prisma.userProfile.update({ where: { userId: ivy.userId }, data: { kycLevel: 2, kycTierId: tier2.id } });
+    const P5 = '2348093000005';
+    await resetLimits();
+    await otpFor(ivy, P5);
+    const moved = await verifyOtp(ivy, P5);
+    const ivyL2 = await prisma.userProfile.findUnique({ where: { userId: ivy.userId }, select: { kycLevel: true, kycTierId: true } });
+    check('B28.3: a level 2 customer who verifies a new phone number keeps level 2 and the level 2 tier (the phone used to set the level 1 tier, lowering their limits)',
+      tier2 !== null && ivyL1.kycTierId !== tier2.id && moved.status === 201 && ivyL2.kycLevel === 2 && ivyL2.kycTierId === tier2.id,
+      { moved: moved.status, before: ivyL1.kycTierId, after: ivyL2, tier2: tier2?.id });
+  });
+
+  await section('B28.3 B196: find-recipient has a per-user budget (60 an hour) beside the per-session one', async () => {
+    await resetLimits();
+    const ula = await signUpAndIn('ula_b283', 'ng_ngn', { fullName: 'Ula Budget' });
+    const s2 = await signIn(ula.email);
+    const s3 = await signIn(ula.email);
+    let ip = 0;
+    const lookup = (session) => {
+      ip += 1;
+      return api('POST', '/pay/send/find-recipient', { token: session.token, headers: { 'x-forwarded-for': `203.0.113.${(ip % 250) + 1}` }, body: { searchBy: 'username', query: 'alice_e2e' } });
+    };
+    const statuses = [];
+    for (const session of [ula, s2]) for (let i = 0; i < 30; i += 1) statuses.push((await lookup(session)).status);
+    const third = await lookup(s3);
+    const other = await api('POST', '/pay/send/find-recipient', { token: bob.token, body: { searchBy: 'username', query: 'alice_e2e' } });
+    const keys = [];
+    let cursor = '0';
+    do { const [next, found] = await redis.scan(cursor, 'MATCH', `${E2E_REDIS_PREFIX}throttle:user-recipientLookup:*`, 'COUNT', 500); keys.push(...found); cursor = next; } while (cursor !== '0');
+    await resetLimits();
+    check('B28.3 B196: three fresh sessions of one customer share one budget: 30 + 30 lookups pass (each session under its own 30), the 61st, from a third session that has made none, is a 429 "Too many requests. Please wait a moment and try again."; another customer is unaffected; the Redis key holds no user id',
+      [ula, s2, s3].every((s) => typeof s.token === 'string') && new Set([ula.token, s2.token, s3.token]).size === 3
+      && statuses.length === 60 && statuses.every((st) => st === 200) && third.status === 429 && third.body.message === 'Too many requests. Please wait a moment and try again.'
+      && other.status === 200 && keys.length > 0 && keys.every((k) => !k.includes(ula.userId)),
+      { failed: statuses.filter((st) => st !== 200).length, third: [third.status, third.body?.message], other: other.status, keys });
+  });
+
+  await section('B28.3 B192: the typed name on find-recipient follows MASK_RECIPIENT_TYPED_NAME (off); displayName is additive', async () => {
+    await resetLimits();
+    const nm = dist('utils/name-match.util');
+    const tam = await signUpAndIn('tam_b283', 'ng_ngn', { fullName: 'Tamuno Ibim Briggs' });
+    await prisma.user.update({ where: { id: tam.userId }, data: { otherName: 'Ada' } });
+    await prisma.beneficiary.create({ data: { userId: bob.userId, beneficiaryType: 'TCX_USER', tcxUserId: tam.userId, tcxUsername: tam.username, nickname: 'Tamuno Ibim Briggs', isVerified: true } });
+    const find = () => api('POST', '/pay/send/find-recipient', { token: bob.token, body: { searchBy: 'username', query: tam.username } });
+    const beneficiary = async () => ((await api('GET', '/pay/beneficiaries', { token: bob.token })).body?.data ?? []).find((r) => r.tcxUserId === tam.userId);
+    const off = (await find()).body?.data;
+    check('B28.3 B192: the switch is off by default: firstName, lastName and otherName in full, as shipped apps show them, and displayName "first other last" in full',
+      nm.MASK_RECIPIENT_TYPED_NAME === false && off?.firstName === 'Tamuno' && off?.lastName === 'Ibim Briggs' && off?.otherName === 'Ada' && off?.displayName === 'Tamuno Ada Ibim Briggs',
+      { constant: nm.MASK_RECIPIENT_TYPED_NAME, off });
+    const on = await withPatched(nm, 'MASK_RECIPIENT_TYPED_NAME', true, async () => ({ found: (await find()).body?.data, saved: await beneficiary(), me: (await api('GET', '/user/me', { token: tam.token })).body }));
+    check('B28.3 B192: switched on (test-only flip of the one constant), find-recipient keeps the first name and masks every other typed word ("Ibim Briggs" -> "I*** B***", "Ada" -> "A***"; displayName "Tamuno A*** I*** B***"); beneficiaries and the customer\'s own /user/me are unchanged',
+      on.found?.firstName === 'Tamuno' && on.found?.lastName === 'I*** B***' && on.found?.otherName === 'A***' && on.found?.displayName === 'Tamuno A*** I*** B***'
+      && on.saved?.nickname === 'Tamuno Ibim Briggs' && on.me?.fullName === 'Tamuno Ibim Briggs',
+      { found: on.found, saved: on.saved?.nickname, me: on.me?.fullName });
+    const blank = [nm.recipientTypedName({ firstName: 'Kemi', lastName: null, otherName: null }), nm.recipientTypedName({ firstName: null, lastName: null, otherName: null })];
+    check('B28.3 B192: displayName leaves out missing parts and is null when there is no name; the masked form for audit texts ignores the switch',
+      blank[0].displayName === 'Kemi' && blank[1].displayName === null && nm.maskedTypedDisplayName({ firstName: 'Tamuno', lastName: 'Ibim Briggs', otherName: null }) === 'Tamuno I*** B***',
+      { blank, masked: nm.maskedTypedDisplayName({ firstName: 'Tamuno', lastName: 'Ibim Briggs', otherName: null }) });
+  });
+
+  await section('B28.3 B197: audit texts carry no full phone number or full name', async () => {
+    const phoneAudits = await prisma.userAuditLog.findMany({ where: { action: 'PHONE_VERIFIED' }, select: { description: true } });
+    const badPhone = phoneAudits.filter((a) => !/^Phone number ending \d{4} verified$/.test(a.description ?? ''));
+    const cyUser = await prisma.user.findUnique({ where: { email: 'cy_b283@e2e.tencoinx.test' }, select: { id: true } });
+    const cyAudit = cyUser && await prisma.userAuditLog.findFirst({ where: { action: 'PHONE_VERIFIED', userId: cyUser.id }, orderBy: { createdAt: 'desc' } });
+    check('B28.3 B197: every PHONE_VERIFIED audit row reads "Phone number ending dddd verified" (the last 4 digits only)',
+      phoneAudits.length > 0 && badPhone.length === 0 && cyAudit?.description === 'Phone number ending 0003 verified',
+      { rows: phoneAudits.length, bad: badPhone.slice(0, 3), cy: cyAudit?.description });
+    const mobileAudits = await prisma.userAuditLog.findMany({ where: { description: { startsWith: 'Mobile money added' } }, select: { description: true } });
+    check('B28.3 B197: a mobile money audit row names the network and the last 4 digits of the number, never the number',
+      mobileAudits.length > 0 && mobileAudits.every((a) => /number ending \d{4}$/.test(a.description) && !/\d{5,}/.test(a.description)),
+      mobileAudits.map((a) => a.description));
+
+    // A send to a member without a username names them masked in the sender's audit row.
+    await resetLimits();
+    const sid = await signUpAndIn('sid_b283', 'ng_ngn', { fullName: 'Sid Sender' });
+    const rae = await signUpAndIn('rae_b283', 'ng_ngn', { fullName: 'Rae Kemi Recipient' });
+    await prisma.user.update({ where: { id: rae.userId }, data: { username: null } });
+    await deposit(sid.email, 5000);
+    const sent = await api('POST', '/pay/send', { token: sid.token, body: { receiverId: rae.userId, amount: '100', pin: PIN } });
+    const sentAudit = await prisma.userAuditLog.findFirst({ where: { userId: sid.userId, action: 'FIAT_TRANSFER_SENT' }, orderBy: { createdAt: 'desc' } });
+    check('B28.3 B197: the sender\'s audit row for a send to a member with no username names them masked ("Rae K*** R***"), never in full',
+      sent.status === 201 && sentAudit?.description === 'Sent 100.00 NGN to Rae K*** R***',
+      { sent: [sent.status, sent.body?.message], audit: sentAudit?.description });
   });
 
   await section('Database errors never reach the client', async () => {

@@ -3,6 +3,10 @@ import { ThrottlerGuard } from '@nestjs/throttler';
 import type { Request } from 'express';
 import { clientIp } from './auth-throttle.decorator';
 
+/** The 429 message of every throttle, the per-user budgets (user-rate-limit.guard.ts) included. */
+export const TOO_MANY_REQUESTS_MESSAGE =
+  'Too many requests. Please wait a moment and try again.';
+
 /** Provider callbacks are authenticated by signature and retried by the provider; a 429 would only delay money. */
 const SKIP_PATH_PREFIXES = ['/api/webhooks'] as const;
 
@@ -27,8 +31,6 @@ export class AppThrottlerGuard extends ThrottlerGuard {
   }
 
   protected getErrorMessage(): Promise<string> {
-    return Promise.resolve(
-      'Too many requests. Please wait a moment and try again.',
-    );
+    return Promise.resolve(TOO_MANY_REQUESTS_MESSAGE);
   }
 }

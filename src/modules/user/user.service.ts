@@ -38,6 +38,14 @@ import {
   UsernameHeldError,
 } from '../../utils/username-hold.util';
 import { logUserActivity, USER_ACTIVITY } from '../../utils/user-activity.util';
+import {
+  lockProfileRow,
+  rethrowTransientConflictAs503,
+} from '../../utils/row-locks.util';
+
+/** B28.3 R2: the 503 when Postgres rolled a profile write back to break a lock conflict; nothing was changed. */
+const PROFILE_WRITE_RETRY =
+  'We could not save this change just now. Please try again.';
 import { ResetPinDto } from '../authentication/dto/auth.dto';
 import { Logger } from '@nestjs/common';
 import { OtpService } from 'src/services/otp/otp.service';
@@ -553,36 +561,45 @@ export class UserService {
 
     const now = new Date();
 
-    await this.prisma.$transaction(async (tx) => {
-      await tx.userSession.updateMany({
-        where: {
-          userId,
-          status: SessionStatus.ACTIVE,
-        },
-        data: { status: SessionStatus.REVOKED },
-      });
+    // B28.3 R3: lock order (utils/row-locks.util.ts): the profile row, the user row, then the sessions; before, this
+    // took the user row before the profile row, the reverse of the name edit and phone verification (a deadlock).
+    await this.prisma
+      .$transaction(async (tx) => {
+        await lockProfileRow(tx, userId);
 
-      // B28.2 N2: the number is released (no longer verified), so whoever holds it next can verify it; the row and
-      // its number are kept (retention: FINDINGS B178, B193). The profile flag goes with it, as everywhere else.
-      await tx.user.update({
-        where: { id: userId },
-        data: { deletedAt: now, phoneVerified: false },
-      });
-      await tx.userProfile.updateMany({
-        where: { userId },
-        data: { phoneVerified: false },
-      });
+        // B28.2 N2: the number is released (no longer verified), so whoever holds it next can verify it; the row and
+        // its number are kept (retention: FINDINGS B178, B193). The profile flag goes with it, as everywhere else.
+        await tx.user.update({
+          where: { id: userId },
+          data: { deletedAt: now, phoneVerified: false },
+        });
 
-      await tx.userAuditLog.create({
-        data: {
-          userId,
-          sessionId,
-          action: 'ACCOUNT_DELETED',
-          description: 'Account soft-deleted by user',
-          ipAddress: context.ipAddress,
-        },
-      });
-    });
+        await tx.userSession.updateMany({
+          where: {
+            userId,
+            status: SessionStatus.ACTIVE,
+          },
+          data: { status: SessionStatus.REVOKED },
+        });
+
+        await tx.userProfile.updateMany({
+          where: { userId },
+          data: { phoneVerified: false },
+        });
+
+        await tx.userAuditLog.create({
+          data: {
+            userId,
+            sessionId,
+            action: 'ACCOUNT_DELETED',
+            description: 'Account soft-deleted by user',
+            ipAddress: context.ipAddress,
+          },
+        });
+      })
+      .catch((error: unknown) =>
+        rethrowTransientConflictAs503(error, PROFILE_WRITE_RETRY),
+      );
 
     return { message: API_MESSAGES.ACCOUNT_DELETE_SUCCESS };
   }
@@ -606,91 +623,93 @@ export class UserService {
     dto: UpdateFullNameDto,
   ): Promise<{ message: string; user: UserAuthEntity }> {
     const name = signupNameFromFullName(dto.fullName);
-    const user = await this.prisma.$transaction(async (tx) => {
-      const locked = await tx.$queryRaw<{ user_id: string }[]>`
-        SELECT user_id FROM user_profiles WHERE user_id = ${userId}::uuid FOR UPDATE`;
-      const profile =
-        locked.length === 0
+    const user = await this.prisma
+      .$transaction(async (tx) => {
+        // Lock order step 2 (utils/row-locks.util.ts): the profile row before the user row, as phone verification does.
+        const profile = !(await lockProfileRow(tx, userId))
           ? null
           : await tx.userProfile.findUnique({
               where: { userId },
               select: NAME_EDIT_PROFILE_SELECT,
             });
-      if (!profile) throw new NotFoundException('User profile not found');
-      const now = new Date();
-      const decision = decideNameEdit(
-        profile,
-        readLatestKycAttempt(
-          await tx.kycHistory.findFirst(latestDojahAttemptQuery(userId)),
-        ),
-        now,
-      );
-      switch (decision.kind) {
-        case 'refused_verified':
-          throw new ConflictException(NAME_LOCKED_VERIFIED);
-        case 'refused_pending':
-          throw new ConflictException(NAME_LOCKED_PENDING);
-        case 'allowed':
-        case 'clear_name_review':
-        case 'clear_stale_attempt':
-          break;
-        default: {
-          const unreachable: never = decision;
-          throw new Error(
-            `Unhandled name edit decision ${String(unreachable)}`,
-          );
+        if (!profile) throw new NotFoundException('User profile not found');
+        const now = new Date();
+        const decision = decideNameEdit(
+          profile,
+          readLatestKycAttempt(
+            await tx.kycHistory.findFirst(latestDojahAttemptQuery(userId)),
+          ),
+          now,
+        );
+        switch (decision.kind) {
+          case 'refused_verified':
+            throw new ConflictException(NAME_LOCKED_VERIFIED);
+          case 'refused_pending':
+            throw new ConflictException(NAME_LOCKED_PENDING);
+          case 'allowed':
+          case 'clear_name_review':
+          case 'clear_stale_attempt':
+            break;
+          default: {
+            const unreachable: never = decision;
+            throw new Error(
+              `Unhandled name edit decision ${String(unreachable)}`,
+            );
+          }
         }
-      }
 
-      const current = await tx.user.findUniqueOrThrow({
-        where: { id: userId },
-      });
-      if (
-        current.fullName === name.fullName &&
-        current.firstName === name.firstName &&
-        current.lastName === name.lastName
-      ) {
-        return current;
-      }
-      const updated = await tx.user.update({
-        where: { id: userId },
-        data: {
-          fullName: name.fullName,
-          firstName: name.firstName,
-          lastName: name.lastName,
-        },
-      });
-      // No name in the log: the audit row says what happened, not to whom it was changed.
-      await logUserActivity(tx, {
-        userId,
-        action: USER_ACTIVITY.NAME_CHANGED,
-        description: 'Full name changed before identity verification',
-      });
-      if (decision.kind !== 'allowed') {
-        await tx.userProfile.update({
-          where: { userId },
+        const current = await tx.user.findUniqueOrThrow({
+          where: { id: userId },
+        });
+        if (
+          current.fullName === name.fullName &&
+          current.firstName === name.firstName &&
+          current.lastName === name.lastName
+        ) {
+          return current;
+        }
+        const updated = await tx.user.update({
+          where: { id: userId },
           data: {
-            idVerificationIsProcessing: false,
-            isUnderReview: false,
-            reviewMessage: null,
-            idVerificationMsg: null,
+            fullName: name.fullName,
+            firstName: name.firstName,
+            lastName: name.lastName,
           },
         });
+        // No name in the log: the audit row says what happened, not to whom it was changed.
         await logUserActivity(tx, {
           userId,
-          action: USER_ACTIVITY.KYC_REVIEW_CLEARED,
-          description:
-            decision.kind === 'clear_name_review'
-              ? 'Identity review held for the name cleared by a name correction'
-              : 'Identity verification with no result for 30 minutes cleared by a name correction',
-          meta:
-            decision.kind === 'clear_name_review'
-              ? { reasons: [...decision.reasons] }
-              : { inProgressSince: decision.since.toISOString() },
+          action: USER_ACTIVITY.NAME_CHANGED,
+          description: 'Full name changed before identity verification',
         });
-      }
-      return updated;
-    });
+        if (decision.kind !== 'allowed') {
+          await tx.userProfile.update({
+            where: { userId },
+            data: {
+              idVerificationIsProcessing: false,
+              isUnderReview: false,
+              reviewMessage: null,
+              idVerificationMsg: null,
+            },
+          });
+          await logUserActivity(tx, {
+            userId,
+            action: USER_ACTIVITY.KYC_REVIEW_CLEARED,
+            description:
+              decision.kind === 'clear_name_review'
+                ? 'Identity review held for the name cleared by a name correction'
+                : 'Identity verification with no result for 30 minutes cleared by a name correction',
+            meta:
+              decision.kind === 'clear_name_review'
+                ? { reasons: [...decision.reasons] }
+                : { inProgressSince: decision.since.toISOString() },
+          });
+        }
+        return updated;
+      })
+      .catch((error: unknown) =>
+        rethrowTransientConflictAs503(error, PROFILE_WRITE_RETRY),
+      );
     return {
       message: 'Your name has been updated',
       user: UserAuthEntity.from(user),
