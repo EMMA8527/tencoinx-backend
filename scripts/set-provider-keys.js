@@ -9,6 +9,9 @@
  * Press Enter at a prompt to keep the current value. The script prints which
  * fields changed, never their values. Until the admin is wired to the backend
  * (D-003), this is the way to set keys.
+ *
+ * Yellow Card: the environment and both keys are saved together or not at all, so the keys of one environment can never
+ * end up under the name of the other. The server must also have YELLOWCARD_ENVIRONMENT set to the same word.
  */
 'use strict';
 
@@ -41,7 +44,7 @@ const PROVIDERS = {
   ],
   coinmarketcap: [['coinmarketcap_api_key', 'Pro API key (X-CMC_PRO_API_KEY)', true]],
   yellowcard: [
-    ['yellowcard_base_url', 'Base URL', false],
+    ['yellowcard_environment', 'Environment of these keys (sandbox or production)', false],
     ['yellowcard_api_key', 'API key', true],
     ['yellowcard_secret_key', 'Secret key', true],
   ],
@@ -51,6 +54,27 @@ const PROVIDERS = {
     ['termii_api_key', 'API key', true],
   ],
 };
+
+/** Providers whose fields only make sense together: all of them are given, or none is changed. */
+const SAVED_TOGETHER = new Set(['yellowcard']);
+/** The only values a column takes, where there is such a list. */
+const ALLOWED_VALUES = { yellowcard_environment: ['sandbox', 'production'] };
+
+/** Why `value` cannot be saved in `column`, or null. */
+function valueProblem(column, value) {
+  if (/\s/.test(value)) return 'contains whitespace';
+  if (column.endsWith('_base_url') && !/^https:\/\/[^/\s]+/.test(value)) return 'must be an https:// URL';
+  const allowed = ALLOWED_VALUES[column];
+  if (allowed && !allowed.includes(value)) return `must be ${allowed.join(' or ')}`;
+  return null;
+}
+
+/** Why this set of answers ([column, value], blanks left out) cannot be saved, or null. */
+function setProblem(provider, updates) {
+  return SAVED_TOGETHER.has(provider) && updates.length > 0 && updates.length < PROVIDERS[provider].length
+    ? `${provider}: enter every value, not only some. A key belongs to one environment, so they are saved together.`
+    : null;
+}
 
 /** UUID v7 (RFC 9562): 48-bit ms timestamp, version 7, variant 10, random rest. */
 function uuidV7() {
@@ -99,20 +123,23 @@ async function main() {
 
   const host = new URL(url).host;
   console.log(`Saving ${provider} keys into platform_settings on ${host}. Press Enter to keep a value.`);
+  if (SAVED_TOGETHER.has(provider)) console.log('These are saved together: enter all of them, or none.');
 
   const updates = [];
   for (const [column, label, secret] of fields) {
     const value = await ask(`${label}: `, secret);
     if (value === '') continue;
-    if (/\s/.test(value)) {
-      console.error(`${label}: contains whitespace; refused.`);
-      process.exit(1);
-    }
-    if (column.endsWith('_base_url') && !/^https:\/\/[^/\s]+/.test(value)) {
-      console.error(`${label}: must be an https:// URL; refused.`);
+    const problem = valueProblem(column, value);
+    if (problem) {
+      console.error(`${label}: ${problem}; refused.`);
       process.exit(1);
     }
     updates.push([column, value]);
+  }
+  const problem = setProblem(provider, updates);
+  if (problem) {
+    console.error(`${problem} Nothing was saved.`);
+    process.exit(1);
   }
   if (updates.length === 0) {
     console.log('Nothing to change.');
@@ -147,7 +174,11 @@ async function main() {
   console.log(`Saved: ${updates.map(([column]) => column).join(', ')}. The backend picks them up within about 15 seconds.`);
 }
 
-main().catch((error) => {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((error) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exit(1);
+  });
+}
+
+module.exports = { PROVIDERS, valueProblem, setProblem };

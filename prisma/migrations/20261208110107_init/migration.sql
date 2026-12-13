@@ -714,7 +714,7 @@ CREATE TABLE "platform_settings" (
     "dojah_secret_key" TEXT,
     "dojah_webhook_secret" TEXT,
     "dojah_base_url" TEXT,
-    "yellowcard_base_url" TEXT,
+    "yellowcard_environment" TEXT,
     "yellowcard_api_key" TEXT,
     "yellowcard_secret_key" TEXT,
     "quidax_private_key" TEXT,

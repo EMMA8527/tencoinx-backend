@@ -1,330 +1,664 @@
-import { redactForLog } from 'src/utils/text.util';
-import { BadRequestException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
-import {
-  YellowCardBuyCryptoRequest,
-  YellowCardSellCryptoRequest,
-  YellowCardBuyCryptoResponse,
-  YellowCardSellCryptoResponse,
-  YellowCardRate,
-  YellowCardSource,
-} from './yellowcard.interfaces';
-import { HttpClient } from '../http-client';
-import { IUserProfile } from 'src/common/types/profile';
-import { User, VirtualAccount } from '@prisma/client';
-import * as  crypto from 'crypto-js';
+import { Injectable, Logger } from '@nestjs/common';
+import axios, { type AxiosInstance } from 'axios';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { yellowCardServerEnvironment } from '../../config/env.config';
 import { ApiKeyService } from '../api-key/api-key.service';
-import { PrismaService } from 'src/prisma/prisma.service';
-import { Prisma } from '@prisma/client';
-import { formatUserName } from 'src/utils/user-name.util';
+import {
+  readAccount,
+  readBankAccount,
+  readChannels,
+  readCryptoChannels,
+  readError,
+  readFeeConfig,
+  readMomoAccount,
+  readNetworks,
+  readQuote,
+  readRates,
+  readReceiveOrder,
+  readSendOrder,
+  UnreadableAnswer,
+} from './yellowcard-answers';
+import {
+  resolveYellowCardConnection,
+  type YellowCardConnection,
+  YellowCardUnavailableException,
+} from './yellowcard-environment';
+import { CAN_READ_EXACT_JSON, parseExactJson } from './yellowcard-json';
+import {
+  bankAccountBody,
+  feeConfigBody,
+  InvalidInput,
+  momoAccountBody,
+  query,
+  quoteBody,
+  receiveBody,
+  sendBody,
+} from './yellowcard-requests';
+import { yellowCardHeaders } from './yellowcard-signature';
+import {
+  type AccountBalance,
+  type ActionResult,
+  type Channel,
+  type CryptoChannel,
+  type FeeConfig,
+  type FeeConfigInput,
+  type LookupResult,
+  type Network,
+  type OrderId,
+  type PlaceResult,
+  type Quote,
+  type QuoteInput,
+  type Rate,
+  type ReadResult,
+  type ReceiveInput,
+  type ReceiveOrder,
+  type Refusal,
+  type ResolvedBankAccount,
+  type ResolvedMomoAccount,
+  type SendInput,
+  type SendOrder,
+  type SequenceId,
+  type Unclear,
+  type UnclearReason,
+  YELLOW_CARD_ERROR_STATUS,
+  type YellowCardErrorCode,
+} from './yellowcard.types';
 
-interface YellowCardConfig {
-  baseUrl: string;
-  apiKey: string;
-  secretKey: string;
-  isSandBox?: boolean;
+/** Whole-call limits, from connecting to the last byte of the answer. */
+const READ_TIMEOUT_MS = 10_000;
+const ORDER_TIMEOUT_MS = 30_000;
+/** Waits before the second and third try of a read. Order calls are never tried again. */
+const READ_RETRY_DELAYS_MS = [250, 1_000] as const;
+/** The channel and network lists are the largest answers. */
+const MAX_ANSWER_BYTES = 10 * 1024 * 1024;
+
+/**
+ * The codes that are a definite "no" per kind of call, from docs/errors-api and the reference page of each call. Only
+ * these, each with its documented HTTP status, count as one: anything else leaves the outcome open.
+ */
+const REFUSES_ANY = ['AuthenticationError', 'PermissionError'] as const;
+const REFUSES_READ: readonly YellowCardErrorCode[] = [
+  ...REFUSES_ANY,
+  'ValidationError',
+  'InvalidRequestBody',
+  'InvalidPhoneNumberFormat',
+  'ResolveAccountError',
+];
+const REFUSES_PLACE: readonly YellowCardErrorCode[] = [
+  ...REFUSES_ANY,
+  'ValidationError',
+  'PaymentValidationError',
+  'InvalidPhoneNumberFormat',
+];
+const REFUSES_ACTION: readonly YellowCardErrorCode[] = [
+  ...REFUSES_ANY,
+  'ValidationError',
+  'PaymentValidationError',
+  'PaymentExpired',
+  'PaymentInvalidState',
+  'PaymentNotFound',
+  'CollectionNotFoundError',
+];
+/** docs/errors-api names the first two; the reference pages of the lookups show the third. */
+const NOT_FOUND: readonly YellowCardErrorCode[] = [
+  'PaymentNotFound',
+  'CollectionNotFoundError',
+  'NotFoundError',
+];
+
+/**
+ * What a repeated sequenceId answers is not documented. A refusal that mentions one means an order may exist, which is the
+ * opposite of "nothing exists".
+ */
+const SPEAKS_OF_A_DUPLICATE = /sequence[\s_-]*id|duplicate|already/i;
+
+interface Call {
+  method: 'GET' | 'POST';
+  /** Without the query string; ids in it come from SequenceId and OrderId, which are path-safe. */
+  path: string;
+  query?: string;
+  /** Built only when the call is made, so an invalid input is refused before anything is sent. */
+  body?: () => object;
+  /** For the logs: the route, and our or Yellow Card's id of the order. Never anything else. */
+  label: string;
 }
 
+type Answer =
+  | { kind: 'success'; body: unknown; httpStatus: number }
+  | {
+      kind: 'error';
+      code: YellowCardErrorCode;
+      message: string;
+      httpStatus: number;
+    }
+  | Unclear;
+
+type Outcome<T> =
+  | { kind: 'ok'; value: T }
+  | { kind: 'error'; code: YellowCardErrorCode }
+  | { kind: 'invalid'; field: string }
+  | Unclear;
+
+const unclear = (
+  reason: UnclearReason,
+  httpStatus: number | null = null,
+): Unclear => ({ kind: 'unclear', reason, httpStatus });
+
+/**
+ * Yellow Card's HTTP API (YC2, docs-yellowcard-design.md sections 2.1, 4 and 9.5). No customer route uses the order
+ * methods yet.
+ *
+ * - Every method returns a result; none throws for anything Yellow Card does. The one exception thrown is
+ *   YellowCardUnavailableException (503), always before anything is sent: no agreed environment, or no keys.
+ * - Reads are tried up to three times. Placing, accepting, denying, cancelling and refunding are sent once, ever.
+ * - No method is for use inside a database transaction.
+ * - Logs hold the route, the order's id, the HTTP status and a documented error code. Never a key, a signature, a
+ *   request, an answer or Yellow Card's own text.
+ */
 @Injectable()
 export class YellowCardService {
   private readonly logger = new Logger(YellowCardService.name);
-  private client: HttpClient | null = null;
-  private clientBaseUrl: string | null = null;
+  /** axios, not HttpClient: that one parses numbers into doubles and logs the provider's text. */
+  private readonly http: AxiosInstance = axios.create({
+    responseType: 'text',
+    // The text as it came: the exact digits of the amounts are read from it.
+    transformResponse: [(data: unknown) => data],
+    validateStatus: () => true,
+    maxRedirects: 0,
+    maxContentLength: MAX_ANSWER_BYTES,
+  });
+  private readonly timing = {
+    readTimeoutMs: READ_TIMEOUT_MS,
+    orderTimeoutMs: ORDER_TIMEOUT_MS,
+    readRetryDelaysMs: READ_RETRY_DELAYS_MS as readonly number[],
+  };
 
-  constructor(
-    private readonly apiKeyService: ApiKeyService,
-    private readonly prisma: PrismaService,
-  ) { }
+  constructor(private readonly apiKeyService: ApiKeyService) {}
 
-  /** Credentials are read per call (DB first, env fallback) so admin changes apply immediately. */
-  private async getClient(): Promise<{ client: HttpClient; config: YellowCardConfig }> {
-    const config = await this.apiKeyService.getYellowCardConfig();
-    if (!this.client || this.clientBaseUrl !== config.baseUrl) {
-      this.client = new HttpClient({
-        baseURL: config.baseUrl,
-      });
-      this.clientBaseUrl = config.baseUrl;
-    }
-    const isSandBox = (/sandbox/ig).test(config.baseUrl);
+  // ------------------------------------------------------------------------------------------------------------------
+  // Reads
+  // ------------------------------------------------------------------------------------------------------------------
 
-    return { client: this.client, config: { ...config, isSandBox } };
+  /** GET /business/channels */
+  channels(country?: string): Promise<ReadResult<Channel[]>> {
+    return this.read(
+      this.reading('/business/channels', query({ country })),
+      readChannels,
+    );
+  }
+
+  /** GET /business/networks */
+  networks(
+    filter: { country?: string; channelId?: string } = {},
+  ): Promise<ReadResult<Network[]>> {
+    const { country, channelId } = filter;
+    return this.read(
+      this.reading('/business/networks', query({ country, channelId })),
+      readNetworks,
+    );
   }
 
   /**
-   * Generates headers required for Yellow Card YcHmacV1 authentication.
+   * GET /business/channels/crypto: coins, chains and limits for buys and sells. (GET /business/vaults/config has the same
+   * shape, but its page says it describes custody vaults, which we do not use.)
    */
-  private getAuthHeaders(config: YellowCardConfig, method: string, path: string, body?: any): Record<string, string> {
-    if (config.apiKey && config.secretKey) {
-
-      const date = new Date().toISOString();
-      const hmac = crypto.algo.HMAC.create(crypto.algo.SHA256, config.secretKey);
-      // Yellow Card rejects signatures that include the query string.
-      const signedPath = path.split('?')[0];
-
-      hmac.update(date, 'utf8')
-      hmac.update(signedPath, 'utf8')
-      hmac.update(method.toUpperCase(), 'utf8')
-
-      if (body) {
-        let bodyHmac = crypto.SHA256(JSON.stringify(body)).toString(crypto.enc.Base64)
-        hmac.update(bodyHmac)
-      }
-
-      const hash = hmac.finalize();
-      const signature = crypto.enc.Base64.stringify(hash)
-
-      return {
-        "X-YC-Timestamp": date,
-        "Authorization": `YcHmacV1 ${config.apiKey}:${signature}`
-      }
-
-    } else {
-      this.logger.error('YellowCard API key or secret key is missing. Authentication headers will not be set.');
-      return {
-        "X-YC-Timestamp": new Date().toISOString(),
-        "Authorization": ``
-      }
-    }
-
+  cryptoChannels(): Promise<ReadResult<CryptoChannel[]>> {
+    return this.read(
+      this.reading('/business/channels/crypto'),
+      readCryptoChannels,
+    );
   }
 
-  /**
-   * Live partner buy/sell rates for one currency (local units per 1 USD). Throws when the provider can't be reached.
-   * Reference: https://docs.yellowcard.engineering/reference/get-rates
-   */
-  async getRates(currency: string): Promise<YellowCardRate[]> {
-    const path = `/business/rates?currency=${encodeURIComponent(currency.toUpperCase())}`;
-
-    const { client, config } = await this.getClient();
-    if (!config.apiKey || !config.secretKey) {
-      throw new ServiceUnavailableException('Yellow Card API credentials are not configured');
-    }
-
-    const headers = this.getAuthHeaders(config, 'GET', path);
-    const res: any = await client.get(path, { headers });
-    const rates: YellowCardRate[] | undefined = res?.rates ?? res?.data?.rates;
-    if (!Array.isArray(rates)) {
-      throw new ServiceUnavailableException('Yellow Card returned no rates');
-    }
-    return rates;
-  }
-
-  _kycMetadata(user: User, profile: IUserProfile, config: YellowCardConfig) {
-
-    let idDetails = {
-      name: formatUserName(user),
-      dob: profile?.dateOfBirth,
-      idType: profile?.identityType,
-      idNumber: profile?.identityNumber,
-      additionalIdType: "BVN",
-      additionalIdNumber: profile?.identityNumber
-    }
-
-    if (config.isSandBox) {
-      idDetails = {
-        name: formatUserName(user),
-        dob: "04/22/2000",
-        idType: "NIN",
-        idNumber: "0123456789",
-        additionalIdType: "BVN",
-        additionalIdNumber: "0123456789"
-      }
-    }
-
-    return {
-      country: profile?.countryCode,
-      phone: `+${user.phone}`,
-      email: user.email,
-      address: profile?.address || undefined,
-      ...idDetails,
-    }
-
-  }
-
-  _settlementMetadata(data: {walletAddress: string, cryptoCurrency: string, cryptoNetwork: string}, config: YellowCardConfig) {
-
-    let settlementDetails = {
-       walletAddress: data.walletAddress,
-        cryptoCurrency: data.cryptoCurrency,
-        cryptoNetwork: this._resolveOpenXSwitchNetworkName(data.cryptoNetwork),
-    }
-
-    if (config.isSandBox) {
-      settlementDetails = {
-        walletAddress: this._resolveSandBoxAddress(data.cryptoNetwork),
-        cryptoCurrency: data.cryptoCurrency,
-        cryptoNetwork: this._resolveOpenXSwitchNetworkName(data.cryptoNetwork),
-      }
-    }
-
-    return settlementDetails;
-
-  }
-
-  _sourceMetaData(config: YellowCardConfig) {
-
-    let sourceDetails: YellowCardSource = {
-      accountType: 'bank',
-    }
-
-    if (config.isSandBox) {
-      sourceDetails = {
-        accountType: 'bank',
-        accountNumber: '1111111111',
-      }
-    }
-
-    return sourceDetails;
-  }
-
-  _destinationMetaData(
-    config: YellowCardConfig,
-    accountName: string,
-    virtualAccount: VirtualAccount,
-    networkId: string,
-    accountType: string,
-  ) {
-
-    let destinationDetails = {
-      accountName,
-      accountNumber: virtualAccount.accountNumber,
-      accountType,
-      networkId,
-    }
-
-    if (config.isSandBox) {
-      destinationDetails = {
-        accountName,
-        accountNumber: '1111111111',
-        accountType,
-        networkId,
-      }
-    }
-
-    return destinationDetails;
-  }
-
-  _resolveOpenXSwitchNetworkName(network: string): string {
-    const networkMap: Record<string, string> = {
-      'ETHEREUM': 'ERC20',
-      "BASE": "Base",
-      'POLYGON': 'Polygon',
-      'SOL': 'Solana',
-      'TRON': 'TRC20',
-      "BITCOIN": "BTC",
-      "AVALANCHE": "AVAX",
-      "TON": "TON",
-      "CELO": "CELO",
-    };
-
-    return (networkMap[network.toUpperCase()] || network).toUpperCase();
-  }
-
-  _resolveSandBoxAddress(network: string, status: string = 'success'): string {
-    const networkMap: Record<string, string> = status === 'success' ? {
-      "ERC20": "0xde0B295669a9FD93d5F28D9Ec85E40f4cb697BAe",
-      "TRON": "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
-      "BTC": "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq",
-      "SOLANA": "So11111111111111111111111111111111111111112",
-      "POLYGON": "0x1AF3F329e8BE154074D8769D1FFa4eE058B1DBc3"
-    } : {
-      'ETHEREUM': '0x742d35Cc6634C0532925a3b844Bc454e4438f44e',
-      'POLYGON': '0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174',
-      'SOL': 'Vote111111111111111111111111111111111111111',
-      'TRON': 'TFvde3D6NQrjXrjqUsdwLTCvVhdPDYEBRV',
-      "BITCOIN": "bc1qf2kdgu2vlctqlnlxk4smkxd68grl5q2we8dzfd"
-    };
-
-    if(!networkMap[network.toUpperCase()]) {
-      this.logger.warn(`No sandbox address mapping found for network: ${network}. Using default address.`);
-    }
-
-    return networkMap[network.toUpperCase()];
-  }
-
-  async buyCrypto(payload: YellowCardBuyCryptoRequest, user: User, profile: IUserProfile): Promise<YellowCardBuyCryptoResponse> {
-
-    const { client, config } = await this.getClient();
-
-    const { amount, currency, walletAddress, cryptoCurrency, cryptoNetwork, channelType = 'bank' } = payload;
-
-    const country = profile?.countryCode
-
-    const requestData = {
-      recipient: this._kycMetadata(user, profile, config),
-      source: this._sourceMetaData(config),
-      sequenceId: `seq-${Date.now()}`,
-      localAmount: amount,
-      currency,
-      country,
-      channelType,
-      reason: 'other',
-      forceAccept: true,
-      directSettlement: true,
-      settlementInfo: this._settlementMetadata({walletAddress, cryptoCurrency, cryptoNetwork}, config)
-    };
-
-    const path = '/business/receive';
-    const headers = this.getAuthHeaders(config, 'POST', path, requestData);
-
-    try {
-      const res = await client.post(path, requestData, { headers });
-      return res;
-    } catch (apiError: any) {
-      this.logger.error(`YellowCard buyCrypto failed: ${redactForLog(apiError)}`);
-      // Return simulated sandbox response so dev/test users can test end-to-end
-      throw new BadRequestException(apiError?.message || "Unable to process your purchase right now. Please try again later")
-    }
-
-  }
-
-  async sellCrypto(payload: YellowCardSellCryptoRequest, user: User, profile: IUserProfile, virtualAccount: VirtualAccount): Promise<YellowCardSellCryptoResponse> {
-
-    const { client, config } = await this.getClient();
-    const {
-      cryptoAmount,
-      cryptoCurrency,
-      cryptoNetwork,
-      refundAddress,
-      channelType,
-      networkId,
-      accountType,
-    } = payload;
-
-    const requestData = {
-      sender: this._kycMetadata(user, profile, config),
-      destination: this._destinationMetaData(
-        config,
-        formatUserName(user),
-        virtualAccount,
-        networkId,
-        accountType,
+  /** GET /business/rates: every rate for the currency, one per country that uses it. */
+  rates(currency: string): Promise<ReadResult<Rate[]>> {
+    return this.read(
+      this.reading(
+        '/business/rates',
+        query({ currency: currency.toUpperCase() }),
       ),
-      channelType,
-      sequenceId: `seq-${Date.now()}`,
-      currency: profile?.defaultCurrency,
-      country: profile?.countryCode,
-      reason: 'other',
-      forceAccept: true,
-      directSettlement: true,
-      settlementInfo: {
-        cryptoCurrency,
-        cryptoNetwork: this._resolveOpenXSwitchNetworkName(cryptoNetwork),
-        cryptoAmount,
-        refundAddress: refundAddress,
+      readRates,
+    );
+  }
+
+  /** POST /business/fees/get-config, for direct settlement */
+  feeConfig(input: FeeConfigInput): Promise<ReadResult<FeeConfig>> {
+    return this.read(
+      this.asking('/business/fees/get-config', () => feeConfigBody(input)),
+      readFeeConfig,
+    );
+  }
+
+  /** POST /business/api/quote. Places nothing. */
+  quote(input: QuoteInput): Promise<ReadResult<Quote>> {
+    return this.read(
+      this.asking('/business/api/quote', () => quoteBody(input)),
+      (answer) => {
+        const { quote, asked } = readQuote(answer);
+        return asked.direction === input.direction &&
+          asked.currency === input.currency &&
+          asked.coin === input.coin &&
+          asked.network === input.network &&
+          (asked.channelId === null || asked.channelId === input.channelId)
+          ? quote
+          : null;
       },
+    );
+  }
+
+  /** POST /business/details/bank. The docs: Nigeria only. A refusal with ResolveAccountError means no such account. */
+  resolveBank(input: {
+    accountNumber: string;
+    networkId: string;
+  }): Promise<ReadResult<ResolvedBankAccount>> {
+    return this.read(
+      this.asking('/business/details/bank', () => bankAccountBody(input)),
+      (answer) => {
+        const { accountNumber, ...account } = readBankAccount(answer);
+        return accountNumber === input.accountNumber ? account : null;
+      },
+    );
+  }
+
+  /** POST /business/details/momo. The docs: Ghana only, and it names the operator, not the owner. */
+  resolveMomo(phone: string): Promise<ReadResult<ResolvedMomoAccount>> {
+    return this.read(
+      this.asking('/business/details/momo', () => momoAccountBody(phone)),
+      (answer) => {
+        const { accountNumber, ...account } = readMomoAccount(answer);
+        // With or without the "+": the docs' own example has neither it nor the country code.
+        return accountNumber.replace(/^\+/, '') === phone.replace(/^\+/, '')
+          ? account
+          : null;
+      },
+    );
+  }
+
+  /** GET /business/account: our balances at Yellow Card. */
+  account(): Promise<ReadResult<AccountBalance[]>> {
+    return this.read(this.reading('/business/account'), readAccount);
+  }
+
+  // ------------------------------------------------------------------------------------------------------------------
+  // Receive: the customer buys crypto
+  // ------------------------------------------------------------------------------------------------------------------
+
+  /** POST /business/receive. Save the sequenceId first; after `unclear`, use getReceiveBySequenceId and never this again. */
+  submitReceive(input: ReceiveInput): Promise<PlaceResult<ReceiveOrder>> {
+    return this.place(
+      '/business/receive',
+      input.sequenceId,
+      () => receiveBody(input),
+      readReceiveOrder,
+    );
+  }
+
+  /** GET /business/receive/{id} */
+  getReceive(id: OrderId): Promise<LookupResult<ReceiveOrder>> {
+    return this.lookup(
+      this.reading(`/business/receive/${id}`),
+      readReceiveOrder,
+      (order) => order.id === id,
+    );
+  }
+
+  /** GET /business/receive/sequence-id/{id} */
+  getReceiveBySequenceId(id: SequenceId): Promise<LookupResult<ReceiveOrder>> {
+    return this.lookup(
+      this.reading(`/business/receive/sequence-id/${id}`),
+      readReceiveOrder,
+      (order) => order.sequenceId === id,
+    );
+  }
+
+  /** POST /business/receive/{id}/accept */
+  acceptReceive(id: OrderId): Promise<ActionResult<ReceiveOrder>> {
+    return this.act(`/business/receive/${id}/accept`, id, readReceiveOrder);
+  }
+
+  /** POST /business/receive/{id}/deny */
+  denyReceive(id: OrderId): Promise<ActionResult<ReceiveOrder>> {
+    return this.act(`/business/receive/${id}/deny`, id, readReceiveOrder);
+  }
+
+  /** POST /business/receive/{id}/cancel. The docs: Nigeria only, while pending or processing. */
+  cancelReceive(id: OrderId): Promise<ActionResult<ReceiveOrder>> {
+    return this.act(`/business/receive/${id}/cancel`, id, readReceiveOrder);
+  }
+
+  /** POST /business/receive/{id}/refund. The docs: Nigeria only, when complete or cancelled. `done` means it started. */
+  refundReceive(id: OrderId): Promise<ActionResult<ReceiveOrder>> {
+    return this.act(`/business/receive/${id}/refund`, id, readReceiveOrder);
+  }
+
+  // ------------------------------------------------------------------------------------------------------------------
+  // Send: the customer sells crypto
+  // ------------------------------------------------------------------------------------------------------------------
+
+  /** POST /business/send. Save the sequenceId first; after `unclear`, use getSendBySequenceId and never this again. */
+  submitSend(input: SendInput): Promise<PlaceResult<SendOrder>> {
+    return this.place(
+      '/business/send',
+      input.sequenceId,
+      () => sendBody(input),
+      readSendOrder,
+    );
+  }
+
+  /** GET /business/send/{id} */
+  getSend(id: OrderId): Promise<LookupResult<SendOrder>> {
+    return this.lookup(
+      this.reading(`/business/send/${id}`),
+      readSendOrder,
+      (order) => order.id === id,
+    );
+  }
+
+  /** GET /business/send/sequence-id/{id} */
+  getSendBySequenceId(id: SequenceId): Promise<LookupResult<SendOrder>> {
+    return this.lookup(
+      this.reading(`/business/send/sequence-id/${id}`),
+      readSendOrder,
+      (order) => order.sequenceId === id,
+    );
+  }
+
+  /** POST /business/send/{id}/accept, within 10 minutes of submitting (the events page says 5 in production). */
+  acceptSend(id: OrderId): Promise<ActionResult<SendOrder>> {
+    return this.act(`/business/send/${id}/accept`, id, readSendOrder);
+  }
+
+  /** POST /business/send/{id}/deny */
+  denySend(id: OrderId): Promise<ActionResult<SendOrder>> {
+    return this.act(`/business/send/${id}/deny`, id, readSendOrder);
+  }
+
+  // ------------------------------------------------------------------------------------------------------------------
+  // The four kinds of call
+  // ------------------------------------------------------------------------------------------------------------------
+
+  private reading(path: string, queryString = ''): Call {
+    return {
+      method: 'GET',
+      path,
+      query: queryString,
+      label: `GET ${path}`,
     };
+  }
 
-    const path = '/business/send';
-    const headers = this.getAuthHeaders(config, 'POST', path, requestData);
+  private asking(path: string, body?: () => object): Call {
+    return { method: 'POST', path, body, label: `POST ${path}` };
+  }
 
+  /** `parse` returns null when the answer is well formed but about something else. */
+  private async read<T>(
+    call: Call,
+    parse: (answer: unknown) => T | null,
+  ): Promise<ReadResult<T>> {
+    const outcome = await this.run(call, parse, {
+      definite: REFUSES_READ,
+      retry: true,
+    });
+    switch (outcome.kind) {
+      case 'ok':
+      case 'unclear':
+        return outcome;
+      default:
+        return { kind: 'refused', refusal: refusalOf(outcome) };
+    }
+  }
+
+  private async lookup<T>(
+    call: Call,
+    parse: (answer: unknown) => T,
+    isTheOne: (order: T) => boolean,
+  ): Promise<LookupResult<T>> {
+    const outcome = await this.run(
+      call,
+      (answer) => {
+        const order = parse(answer);
+        return isTheOne(order) ? order : null;
+      },
+      { definite: NOT_FOUND, retry: true },
+    );
+    switch (outcome.kind) {
+      case 'ok':
+        return { kind: 'found', order: outcome.value };
+      case 'error':
+        return { kind: 'not_found' };
+      case 'unclear':
+        return outcome;
+      case 'invalid': // A lookup has no input beyond its typed id.
+        return unclear('unexpected-answer');
+    }
+  }
+
+  private async place<T extends { sequenceId: string }>(
+    path: string,
+    sequenceId: SequenceId,
+    body: () => object,
+    parse: (answer: unknown) => T,
+  ): Promise<PlaceResult<T>> {
+    const outcome = await this.run(
+      {
+        method: 'POST',
+        path,
+        body,
+        label: `POST ${path} (sequenceId ${sequenceId})`,
+      },
+      (answer) => {
+        const order = parse(answer);
+        return order.sequenceId === sequenceId ? order : null;
+      },
+      { definite: REFUSES_PLACE, retry: false },
+    );
+    switch (outcome.kind) {
+      case 'ok':
+        return { kind: 'placed', order: outcome.value };
+      case 'unclear':
+        return outcome;
+      default:
+        return { kind: 'refused', refusal: refusalOf(outcome) };
+    }
+  }
+
+  private async act<T extends { id: OrderId }>(
+    path: string,
+    id: OrderId,
+    parse: (answer: unknown) => T,
+  ): Promise<ActionResult<T>> {
+    const outcome = await this.run(
+      this.asking(path),
+      (answer) => {
+        const order = parse(answer);
+        return order.id === id ? order : null;
+      },
+      { definite: REFUSES_ACTION, retry: false },
+    );
+    switch (outcome.kind) {
+      case 'ok':
+        return { kind: 'done', order: outcome.value };
+      case 'unclear':
+        return outcome;
+      default:
+        return { kind: 'refused', refusal: refusalOf(outcome) };
+    }
+  }
+
+  /** One logical call: the connection, the body, the tries, and what the last answer means. */
+  private async run<T>(
+    call: Call,
+    parse: (answer: unknown) => T | null,
+    rules: { definite: readonly YellowCardErrorCode[]; retry: boolean },
+  ): Promise<Outcome<T>> {
+    const connection = await this.connect();
+
+    let body: Buffer | null = null;
     try {
-      const res = await client.post(path, requestData, { headers });
-      return res.data;
-    } catch (apiError: any) {
-      this.logger.error(`YellowCard sellCrypto failed: ${redactForLog(apiError)}`);
-      // Return simulated sandbox response so dev/test users can test end-to-end
-      throw new BadRequestException(apiError?.message || "Unable to process your purchase right now. Please try again later")
+      // These bytes are both signed and sent: signing one text and sending another is the classic 401.
+      if (call.body) body = Buffer.from(JSON.stringify(call.body()), 'utf8');
+    } catch (error) {
+      if (!(error instanceof InvalidInput)) throw error;
+      this.logger.warn(`${call.label} not sent: invalid ${error.field}`);
+      return { kind: 'invalid', field: error.field };
     }
 
+    const { readTimeoutMs, orderTimeoutMs, readRetryDelaysMs } = this.timing;
+    let answer = await this.attempt(
+      connection,
+      call,
+      body,
+      rules.retry ? readTimeoutMs : orderTimeoutMs,
+    );
+    if (rules.retry) {
+      for (const delay of readRetryDelaysMs) {
+        if (!mayPass(answer)) break;
+        await sleep(delay * (1 + Math.random() / 2));
+        answer = await this.attempt(connection, call, body, readTimeoutMs);
+      }
+    }
+
+    const outcome = this.interpret(call, answer, parse, rules.definite);
+    if (outcome.kind === 'unclear') {
+      this.logger.warn(
+        `${call.label} unclear: ${outcome.reason}, HTTP ${outcome.httpStatus ?? 'none'}`,
+      );
+    }
+    return outcome;
   }
+
+  private interpret<T>(
+    call: Call,
+    answer: Answer,
+    parse: (answer: unknown) => T | null,
+    definite: readonly YellowCardErrorCode[],
+  ): Outcome<T> {
+    if (answer.kind === 'unclear') return answer;
+    if (answer.kind === 'error') {
+      const { code, httpStatus } = answer;
+      if (code === 'AuthenticationError' || code === 'PermissionError') {
+        this.logger.error(
+          `Yellow Card refused our key (${code}): it is wrong for this environment, switched off, or this server's address is not whitelisted`,
+        );
+      }
+      if (!definite.includes(code)) {
+        return unclear('unexpected-answer', httpStatus);
+      }
+      if (
+        definite === REFUSES_PLACE &&
+        SPEAKS_OF_A_DUPLICATE.test(answer.message)
+      ) {
+        return unclear('possible-duplicate', httpStatus);
+      }
+      this.logger.warn(`${call.label} refused: ${code}`);
+      return { kind: 'error', code };
+    }
+    try {
+      const value = parse(answer.body);
+      return value === null
+        ? unclear('answer-for-another-order', answer.httpStatus)
+        : { kind: 'ok', value };
+    } catch (error) {
+      // Whatever went wrong here, the call was made: a throw would lose an order that may exist.
+      const where =
+        error instanceof UnreadableAnswer ? error.field : 'not understood';
+      this.logger.error(`${call.label} unreadable answer: ${where}`);
+      return unclear('unreadable-answer', answer.httpStatus);
+    }
+  }
+
+  /** One signed HTTP request. Never throws. */
+  private async attempt(
+    connection: YellowCardConnection,
+    call: Call,
+    body: Buffer | null,
+    timeoutMs: number,
+  ): Promise<Answer> {
+    const signal = AbortSignal.timeout(timeoutMs);
+    let httpStatus: number;
+    let text: unknown;
+    try {
+      const response = await this.http.request<unknown>({
+        method: call.method,
+        url: `${connection.origin}${call.path}${call.query ?? ''}`,
+        data: body ?? undefined,
+        signal,
+        headers: {
+          Accept: 'application/json',
+          ...(body ? { 'Content-Type': 'application/json' } : {}),
+          ...yellowCardHeaders({
+            apiKey: connection.apiKey,
+            secretKey: connection.secretKey,
+            timestamp: new Date().toISOString(),
+            method: call.method,
+            path: call.path,
+            body,
+          }),
+        },
+      });
+      httpStatus = response.status;
+      text = response.data;
+    } catch {
+      // The axios error holds the keys' headers and the body. It is dropped here, unlogged.
+      return unclear(signal.aborted ? 'timeout' : 'network');
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = typeof text === 'string' ? parseExactJson(text) : undefined;
+    } catch {
+      parsed = undefined;
+    }
+    if (httpStatus === 200 || httpStatus === 201) {
+      return parsed === undefined
+        ? unclear('unreadable-answer', httpStatus)
+        : { kind: 'success', body: parsed, httpStatus };
+    }
+    const error = readError(parsed);
+    return error &&
+      isDocumentedCode(error.code) &&
+      YELLOW_CARD_ERROR_STATUS[error.code] === httpStatus
+      ? { kind: 'error', code: error.code, message: error.message, httpStatus }
+      : unclear('unexpected-answer', httpStatus);
+  }
+
+  /** Settings are read on every call, so a change applies at once. Throws a 503 when there is nothing safe to call. */
+  private async connect(): Promise<YellowCardConnection> {
+    if (!CAN_READ_EXACT_JSON) {
+      this.logger.error('Yellow Card needs Node 21 or later to read amounts');
+      throw new YellowCardUnavailableException('runtime-too-old');
+    }
+    const stored = await this.apiKeyService.getYellowCardConfig();
+    const resolved = resolveYellowCardConnection({
+      keysEnvironment: stored.environment,
+      serverEnvironment: yellowCardServerEnvironment(),
+      apiKey: stored.apiKey,
+      secretKey: stored.secretKey,
+    });
+    if (!resolved.ok) {
+      this.logger.error(`Yellow Card is not callable: ${resolved.problem}`);
+      throw new YellowCardUnavailableException(resolved.problem);
+    }
+    return resolved.connection;
+  }
+}
+
+function isDocumentedCode(code: string): code is YellowCardErrorCode {
+  return Object.hasOwn(YELLOW_CARD_ERROR_STATUS, code);
+}
+
+function refusalOf(
+  outcome:
+    | { kind: 'error'; code: YellowCardErrorCode }
+    | { kind: 'invalid'; field: string },
+): Refusal {
+  return outcome.kind === 'invalid'
+    ? { by: 'us', field: outcome.field }
+    : { by: 'yellow-card', code: outcome.code };
+}
+
+/** Worth trying a read again: no answer, a server error, or "too many requests". Never a refused key. */
+function mayPass(answer: Answer): boolean {
+  if (answer.kind !== 'unclear') return false;
+  const { httpStatus } = answer;
+  return httpStatus === null || httpStatus === 429 || httpStatus >= 500;
 }

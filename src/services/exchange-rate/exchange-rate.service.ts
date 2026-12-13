@@ -1,4 +1,8 @@
-import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { ExchangeRate } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { YellowCardService } from '../yellowcard/yellowcard.service';
@@ -16,8 +20,8 @@ export interface ExchangeRateView {
 }
 
 /**
- * Stored rates are synced from Yellow Card by the admin dashboard, one currency at a time, and are used
- * everywhere except trade quotes, which ask Yellow Card for the live rate.
+ * Every rate the app shows or uses comes from the stored rows (getRate, listRates). Nothing in this repo writes them: they
+ * were synced from Yellow Card by the old admin dashboard. getLiveRate asks Yellow Card itself; nothing calls it today.
  */
 @Injectable()
 export class ExchangeRateService {
@@ -26,37 +30,44 @@ export class ExchangeRateService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly yellowCardService: YellowCardService,
-  ) { }
+  ) {}
 
   /** Live Yellow Card rate, preferring the locale of the customer's country when several share a currency. Not stored. */
-  async getLiveRate(currency: string, countryCode?: string | null): Promise<ExchangeRateView> {
+  async getLiveRate(
+    currency: string,
+    countryCode?: string | null,
+  ): Promise<ExchangeRateView> {
     const code = currency.toUpperCase();
     if (code === 'USD') return this.usdRate();
 
-    let rates;
-    try {
-      rates = await this.yellowCardService.getRates(code);
-    } catch (error: any) {
-      this.logger.warn(`Live rate request for ${code} failed: ${error?.message}`);
-      throw new ServiceUnavailableException(`Live exchange rate for ${code} is currently unavailable`);
+    const answer = await this.yellowCardService.rates(code);
+    if (answer.kind !== 'ok') {
+      this.logger.warn(`Live rate request for ${code} failed: ${answer.kind}`);
+      throw new ServiceUnavailableException(
+        `Live exchange rate for ${code} is currently unavailable`,
+      );
     }
 
-    const matches = rates.filter(
-      (r) => r.code?.toUpperCase() === code && Number(r.buy) > 0 && Number(r.sell) > 0,
+    const matches = answer.value.filter(
+      (r) => r.code === code && r.buy.gt(0) && r.sell.gt(0),
     );
     const rate =
-      matches.find((r) => countryCode && r.locale?.toUpperCase() === countryCode.toUpperCase()) ?? matches[0];
+      matches.find(
+        (r) => countryCode && r.locale === countryCode.toUpperCase(),
+      ) ?? matches[0];
     if (!rate) {
-      throw new ServiceUnavailableException(`Live exchange rate for ${code} is currently unavailable`);
+      throw new ServiceUnavailableException(
+        `Live exchange rate for ${code} is currently unavailable`,
+      );
     }
 
     return {
       currency: code,
       baseCurrency: 'USD',
-      buy: Number(rate.buy),
-      sell: Number(rate.sell),
-      usdToLocal: Number(rate.sell),
-      rateId: rate.rateId ?? null,
+      buy: rate.buy.toNumber(),
+      sell: rate.sell.toNumber(),
+      usdToLocal: rate.sell.toNumber(),
+      rateId: rate.rateId,
       source: 'YELLOWCARD_LIVE',
       syncedAt: new Date(),
     };
@@ -67,16 +78,22 @@ export class ExchangeRateService {
     const code = currency.toUpperCase();
     if (code === 'USD') return this.usdRate();
 
-    const rate = await this.prisma.exchangeRate.findUnique({ where: { currency: code } });
+    const rate = await this.prisma.exchangeRate.findUnique({
+      where: { currency: code },
+    });
     if (!rate) {
-      throw new ServiceUnavailableException(`Exchange rate for ${code} is currently unavailable`);
+      throw new ServiceUnavailableException(
+        `Exchange rate for ${code} is currently unavailable`,
+      );
     }
 
     return this.toView(rate);
   }
 
   async listRates(): Promise<ExchangeRateView[]> {
-    const rates = await this.prisma.exchangeRate.findMany({ orderBy: { currency: 'asc' } });
+    const rates = await this.prisma.exchangeRate.findMany({
+      orderBy: { currency: 'asc' },
+    });
     return rates.map((rate) => this.toView(rate));
   }
 

@@ -133,6 +133,14 @@ export function reconcileConfig() {
 }
 
 /**
+ * YC2: which Yellow Card this process may call, `sandbox` or `production`; '' when not set, and then it calls neither. Set
+ * `production` only on a server whose outgoing addresses are on Yellow Card's whitelist (yellowcard-environment.ts).
+ */
+export function yellowCardServerEnvironment(): string {
+  return process.env.YELLOWCARD_ENVIRONMENT?.trim() ?? '';
+}
+
+/**
  * B44: how long the country payment config (fiat_currency_configs) is served from memory before it is read again. The
  * admin edits the table directly, so a change reaches every instance within this time.
  */

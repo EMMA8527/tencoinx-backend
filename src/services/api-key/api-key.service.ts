@@ -15,7 +15,8 @@ export interface ApiKeyConfig {
   dojahSecretKey: string;
   dojahWebhookSecret: string;
   dojahBaseUrl: string;
-  yellowcardBaseUrl: string;
+  /** Which environment the Yellow Card keys are for, as stored: not checked here. */
+  yellowcardEnvironment: string;
   yellowcardApiKey: string;
   yellowcardSecretKey: string;
   quidaxPrivateKey: string;
@@ -56,7 +57,7 @@ type ProviderSettings = Pick<
   | 'dojahSecretKey'
   | 'dojahWebhookSecret'
   | 'dojahBaseUrl'
-  | 'yellowcardBaseUrl'
+  | 'yellowcardEnvironment'
   | 'yellowcardApiKey'
   | 'yellowcardSecretKey'
   | 'quidaxPrivateKey'
@@ -114,10 +115,8 @@ export class ApiKeyService {
       dojahSecretKey: firstSet(doc?.dojahSecretKey),
       dojahWebhookSecret: firstSet(doc?.dojahWebhookSecret),
       dojahBaseUrl: firstSet(doc?.dojahBaseUrl, 'https://api.dojah.io'),
-      yellowcardBaseUrl: firstSet(
-        doc?.yellowcardBaseUrl,
-        'https://sandbox.api.yellowcard.io',
-      ),
+      // No default: a guess could send production keys from the wrong place, or trade on the sandbox (B216).
+      yellowcardEnvironment: firstSet(doc?.yellowcardEnvironment),
       yellowcardApiKey: firstSet(doc?.yellowcardApiKey),
       yellowcardSecretKey: firstSet(doc?.yellowcardSecretKey),
       quidaxPrivateKey: firstSet(
@@ -174,14 +173,15 @@ export class ApiKeyService {
     };
   }
 
+  /** As stored, from one read of the row, so the environment and the keys belong together. Checked by YellowCardService. */
   async getYellowCardConfig(): Promise<{
-    baseUrl: string;
+    environment: string;
     apiKey: string;
     secretKey: string;
   }> {
     const keys = await this.getApiKeys();
     return {
-      baseUrl: keys.yellowcardBaseUrl.replace(/\/$/, ''),
+      environment: keys.yellowcardEnvironment,
       apiKey: keys.yellowcardApiKey,
       secretKey: keys.yellowcardSecretKey,
     };

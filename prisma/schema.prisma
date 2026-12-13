@@ -1184,9 +1184,11 @@ model PlatformSetting {
   dojahBaseUrl       String? @map("dojah_base_url")
 
   // Yellow Card
-  yellowcardBaseUrl   String? @map("yellowcard_base_url")
-  yellowcardApiKey    String? @map("yellowcard_api_key")
-  yellowcardSecretKey String? @map("yellowcard_secret_key")
+  // Which environment the two keys are for: "sandbox" or "production". Saved together with them
+  // (scripts/set-provider-keys.js). It must equal the server's YELLOWCARD_ENVIRONMENT, or Yellow Card is not called (YC2).
+  yellowcardEnvironment String? @map("yellowcard_environment")
+  yellowcardApiKey      String? @map("yellowcard_api_key")
+  yellowcardSecretKey   String? @map("yellowcard_secret_key")
 
   // Quidax Ramp
   quidaxPrivateKey    String? @map("quidax_private_key")

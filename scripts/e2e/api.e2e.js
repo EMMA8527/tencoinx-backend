@@ -314,6 +314,7 @@ const { NotificationListener } = dist('services/notification/notification.listen
 const { ReconcileConsumer } = dist('queue/reconcile.consumer');
 const Bull = require('bull');
 const { recordQuidaxTrading } = require('./quidax-recording');
+const { yellowCardChecks } = require('./yellowcard-checks');
 
 let app;
 let prisma;
@@ -8184,6 +8185,10 @@ async function main() {
     check('YC1: the stored trades and quotes are the same, column by column, as ad8616f',
       baseline.stored.trades.length > 0 && baseline.stored.trades.length === recording.stored.trades.length && baseline.stored.quotes.length === recording.stored.quotes.length
       && rows('trades').length === 0 && rows('quotes').length === 0, [...rows('trades'), ...rows('quotes')].slice(0, 1));
+  });
+
+  await section('YC2: the Yellow Card client, against a local stub that checks the signature', async () => {
+    await yellowCardChecks({ app, api, check, prisma, dist, Prisma, capturedLogs, blockedAttempts, secretKey: SECRETS.yellowcardSecretKey });
   });
 
   await section('Database errors never reach the client', async () => {
