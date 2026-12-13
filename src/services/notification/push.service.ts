@@ -4,6 +4,7 @@ import { cert, getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getMessaging, type Messaging } from 'firebase-admin/messaging';
 import { firebaseCredentials } from '../../config/env.config';
 import { PrismaService } from '../../prisma/prisma.service';
+import { lockPushTokenRows } from '../../utils/row-locks.util';
 
 /** Our own named app, so a library that initialises the default Firebase app cannot clash with it. */
 const FIREBASE_APP_NAME = 'tencoinx-push';
@@ -148,16 +149,21 @@ export class PushService implements OnModuleInit {
    */
   private async clearTokens(tokens: string[]): Promise<number> {
     const now = new Date();
-    const [devices] = await this.prisma.$transaction([
-      this.prisma.userDevice.updateMany({
-        where: { pushToken: { in: tokens } },
-        data: { pushToken: null, pushTokenUpdatedAt: now },
-      }),
-      this.prisma.userProfile.updateMany({
-        where: { pushNotificationToken: { in: tokens } },
+    return this.prisma.$transaction(async (tx) => {
+      // Lock order steps 2, 6 (utils/row-locks.util.ts), as the token save does (B202).
+      const { profileIds, deviceIds } = await lockPushTokenRows(tx, tokens);
+      await tx.userProfile.updateMany({
+        where: {
+          id: { in: profileIds },
+          pushNotificationToken: { in: tokens },
+        },
         data: { pushNotificationToken: null },
-      }),
-    ]);
-    return devices.count;
+      });
+      const { count } = await tx.userDevice.updateMany({
+        where: { id: { in: deviceIds }, pushToken: { in: tokens } },
+        data: { pushToken: null, pushTokenUpdatedAt: now },
+      });
+      return count;
+    });
   }
 }

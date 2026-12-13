@@ -435,7 +435,9 @@ export class DojahService {
         await logUserActivity(tx, {
           userId,
           action: USER_ACTIVITY.KYC_FAILED,
-          description: message,
+          // B209: `message` can be Dojah's own text, which may quote personal data; the audit row gets ours and a code.
+          description: FAILED_MESSAGE,
+          meta: { reason: assessment.reason },
         });
         return;
       case 'in_progress':

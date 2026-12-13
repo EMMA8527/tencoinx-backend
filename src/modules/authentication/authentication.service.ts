@@ -59,6 +59,10 @@ import {
 } from '../../utils/username-hold.util';
 import { uniqueViolationFields } from '../../utils/prisma-error.util';
 import {
+  lockActiveSessions,
+  lockUserDevices,
+} from '../../utils/row-locks.util';
+import {
   type AgreementVersions,
   PlatformSettingsService,
 } from '../../services/platform-settings/platform-settings.service';
@@ -586,6 +590,7 @@ export class AuthenticationService {
         );
       }
 
+      await lockActiveSessions(tx, user.id);
       await tx.userSession.updateMany({
         where: {
           userId: user.id,
@@ -657,10 +662,11 @@ export class AuthenticationService {
       if (options.deviceId) {
         // B30: sign-ins for one user take turns on the user row, so the device count below cannot be read by two of them
         // before either writes. Otherwise two first sign-ins would both see 0 and both become the first device.
-        await tx.$queryRaw`SELECT 1 FROM users WHERE id = ${user.id}::uuid FOR UPDATE`;
-        const deviceCount = await tx.userDevice.count({
-          where: { userId: user.id },
-        });
+        // B206: FOR NO KEY UPDATE conflicts with itself, so they still take turns, but not with the FOR KEY SHARE of a
+        // foreign-key insert: a device sign-out holds the devices this waits for while its audit row needs the user row.
+        // Lock order steps 4, 6 (utils/row-locks.util.ts).
+        await tx.$queryRaw`SELECT 1 FROM users WHERE id = ${user.id}::uuid FOR NO KEY UPDATE`;
+        const deviceCount = await lockUserDevices(tx, user.id);
         // The first device is exempt from the new-device withdrawal hold (NewDeviceGuard).
         const isFirstDevice = deviceCount === 0;
 

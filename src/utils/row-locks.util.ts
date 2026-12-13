@@ -1,30 +1,47 @@
-import { ServiceUnavailableException } from '@nestjs/common';
+import {
+  ServiceUnavailableException,
+  UnauthorizedException,
+} from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { isTransientTransactionConflict } from './prisma-error.util';
 
 /**
- * THE GLOBAL LOCK ORDER (B28.3 R2, R3). Every transaction that takes more than one of these takes them in this order,
- * skipping the ones it does not need, so no two transactions can each hold what the other waits for (a deadlock, 40P01).
+ * THE GLOBAL LOCK ORDER (B28.3 R2, R3; B28.4). Every transaction that takes more than one of these takes them in this
+ * order, skipping the ones it does not need, so no two transactions can each hold what the other waits for (a deadlock,
+ * 40P01).
  *
  *  1. Event locks, always first and only on their own path: `flw-charge:<id>` (charge-deposit.ts) and
  *     `oxs-deposit:<id>` (openxswitch-webhook.ts) advisory locks.
- *  2. The customer's `user_profiles` row, FOR UPDATE (lockProfileRow): phone verification, the name edit, account
- *     deletion, the Dojah webhook.
+ *  2. `user_profiles` rows: the customer's own, FOR UPDATE (lockProfileRow: phone verification, the name edit, account
+ *     deletion; the Dojah webhook locks the same row itself), or several in ascending id, in one statement
+ *     (lockPushTokenRows: the push-token save and the clearing of dead tokens).
  *  3. The `phone:<sha256>` advisory lock (phone verification only, profile.service.ts lockPhoneNumber).
  *  4. `users` rows, in ascending id, in ONE statement when there are several (phone verification locks itself and every
- *     unverified holder of the number together). Writers take FOR NO KEY UPDATE, the lock a plain UPDATE takes, so the
- *     FOR KEY SHARE that every foreign-key insert (audit rows, KYC history, virtual accounts) takes on its user row never
- *     waits for it; sign-in and the username change take FOR UPDATE on their own row only and take nothing in 2 or 3.
- *  5. `user_sessions` rows (account deletion, password reset and change: after the user row).
- *  6. Name and identity advisory locks: `username:<name>` in sorted order (username-hold.util.ts, after the user row in
+ *     unverified holder of the number together). Writers take FOR NO KEY UPDATE, the lock an UPDATE of ordinary columns
+ *     takes, so the FOR KEY SHARE that every foreign-key insert (audit rows, KYC history, sessions) takes on its user row
+ *     never waits for it. The one exception is the username change, FOR UPDATE on its own row: `username` is in a
+ *     unique index, so its UPDATE takes that lock whatever was asked for first. It takes nothing in 2, 3, 5, 6 or 8.
+ *  5. `user_sessions` rows, in ascending id (lockActiveSessions: both device sign-outs, password reset and change,
+ *     account deletion).
+ *  6. `user_devices` rows, in ascending id: all of the customer's (lockUserDevices: sign-in, after the user row; sign-out
+ *     of all devices, after the sessions), one (sign-out of a device, after its sessions), or the holders of a push token
+ *     (lockPushTokenRows, after the profiles; FOR UPDATE, because `push_token` is in a unique index).
+ *  7. Name and identity advisory locks: `username:<name>` in sorted order (username-hold.util.ts, after the user row in
  *     the username change; sign-up holds no existing row), `kyc-identity:<sha256>` (Dojah, after the profile row).
- *  7. Money: `fiat-wallet:<user>:<currency>` advisory locks in sorted order (lockFiatWallets), then the crypto wallet row
+ *  8. Money: `fiat-wallet:<user>:<currency>` advisory locks in sorted order (lockFiatWallets), then the crypto wallet row
  *     (lockCryptoWallet). The money paths read `users` FOR SHARE on either side of the wallet locks (sendMoney after,
  *     the charge deposit before); that is allowed because share locks never wait for each other and no transaction that
- *     holds a `users` or `user_profiles` row exclusively (steps 2 to 4) ever takes a lock in step 7.
+ *     holds a `users` or `user_profiles` row exclusively (steps 2 to 4) ever takes a lock in step 8.
  *
- * A path that cannot follow the order must say why in place. Any deadlock that still happens is answered as a 503 that
- * asks the customer to try again (rethrowTransientConflictAs503): Postgres rolled the whole transaction back.
+ * Foreign-key inserts take FOR KEY SHARE on the rows they name, outside this order. On `users` only the username change
+ * makes them wait, and while it holds that row it waits only for a username lock, which no inserter holds. That covers the paths that insert first and write
+ * the profile after: the virtual account (profile.service.ts createVirtualAccount) and mobile money (linkMobileMoneyAccount)
+ * hold FOR KEY SHARE on the user row while they wait for the profile row, the reverse of 2 then 4, and cannot deadlock
+ * with phone verification, the name edit or deletion, whose user-row lock does not conflict with it.
+ *
+ * A path that cannot follow the order must say why in place. A deadlock that still happens rolls the whole transaction
+ * back. Three endpoints answer it as a 503 that asks the customer to try again (rethrowTransientConflictAs503): phone
+ * verification, the name edit and account deletion. Everywhere else it is the HTTP filter's generic 500.
  */
 
 /** The customer's profile row, FOR UPDATE: step 2 of the lock order. Whether the row exists. O(1), the primary key. */
@@ -35,6 +52,88 @@ export async function lockProfileRow(
   const locked = await tx.$queryRaw<{ user_id: string }[]>`
     SELECT user_id FROM user_profiles WHERE user_id = ${userId}::uuid FOR UPDATE`;
   return locked.length > 0;
+}
+
+/**
+ * B207: refuses (401, what AuthGuard answers once deletion has revoked the sessions) when the account was deleted after
+ * the request passed AuthGuard. Call with the profile row locked (lockProfileRow): deletion locks it first too, so the
+ * answer cannot change before this transaction ends. O(1), the primary key.
+ */
+export async function assertAccountNotDeleted(
+  tx: Prisma.TransactionClient,
+  userId: string,
+): Promise<void> {
+  const user = await tx.user.findUnique({
+    where: { id: userId },
+    select: { deletedAt: true },
+  });
+  if (!user || user.deletedAt !== null) throw new UnauthorizedException();
+}
+
+/**
+ * Step 5: the customer's active sessions (one device's when `deviceId` is given), in ascending id, before they are
+ * revoked. O(k log k) for k sessions, index (user_id, status).
+ */
+export async function lockActiveSessions(
+  tx: Prisma.TransactionClient,
+  userId: string,
+  deviceId: string | null = null,
+): Promise<void> {
+  await tx.$queryRaw`
+    SELECT id FROM user_sessions
+    WHERE user_id = ${userId}::uuid AND status = 'ACTIVE'
+      AND (${deviceId}::uuid IS NULL OR device_id = ${deviceId}::uuid)
+    ORDER BY id
+    FOR NO KEY UPDATE`;
+}
+
+/** Step 6: every device of the customer, in ascending id. How many there are. O(k log k), index (user_id, device_id). */
+export async function lockUserDevices(
+  tx: Prisma.TransactionClient,
+  userId: string,
+): Promise<number> {
+  const locked = await tx.$queryRaw<{ id: string }[]>`
+    SELECT id FROM user_devices WHERE user_id = ${userId}::uuid
+    ORDER BY id
+    FOR NO KEY UPDATE`;
+  return locked.length;
+}
+
+/** The rows lockPushTokenRows locked. Write only these: a row outside the sets would be locked out of order. */
+export type LockedPushTokenRows = {
+  profileIds: string[];
+  deviceIds: string[];
+};
+
+/**
+ * B202: steps 2 then 6 for push tokens: every profile, then every device, that holds one of `tokens`, plus the ones
+ * `registering` a token, each set in ascending id in one statement before anything is written. Two phones swapping
+ * accounts then take turns instead of each clearing the row the other is writing. Devices are FOR UPDATE, the lock a
+ * change of `push_token` (unique index) takes anyway, so it is never upgraded halfway.
+ * O(profiles): `push_notification_token` has no index, as for the UPDATE that follows; devices by unique index.
+ */
+export async function lockPushTokenRows(
+  tx: Prisma.TransactionClient,
+  tokens: readonly string[],
+  registering: { userId: string; deviceId: string | null } | null = null,
+): Promise<LockedPushTokenRows> {
+  const userId = registering?.userId ?? null;
+  const deviceId = registering?.deviceId ?? null;
+  const profiles = await tx.$queryRaw<{ id: string }[]>`
+    SELECT id FROM user_profiles
+    WHERE push_notification_token = ANY(${[...tokens]}::text[]) OR user_id = ${userId}::uuid
+    ORDER BY id
+    FOR NO KEY UPDATE`;
+  const devices = await tx.$queryRaw<{ id: string }[]>`
+    SELECT id FROM user_devices
+    WHERE push_token = ANY(${[...tokens]}::text[])
+      OR (id = ${deviceId}::uuid AND user_id = ${userId}::uuid)
+    ORDER BY id
+    FOR UPDATE`;
+  return {
+    profileIds: profiles.map(({ id }) => id),
+    deviceIds: devices.map(({ id }) => id),
+  };
 }
 
 /**

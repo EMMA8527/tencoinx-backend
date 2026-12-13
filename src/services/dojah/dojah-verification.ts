@@ -68,9 +68,16 @@ export type VerifiedIdentity = {
   phone: string | null;
 };
 
+/** Why a verification failed outright, from Dojah's status. Codes only, for the audit log: never Dojah's own text (B209). */
+export type FailureReason =
+  | 'verification_failed'
+  | 'verification_abandoned'
+  /** Dojah completed the verification and its answer was no. */
+  | 'verification_rejected';
+
 export type VerificationAssessment =
   | { outcome: 'in_progress'; status: string }
-  | { outcome: 'failed'; status: string }
+  | { outcome: 'failed'; status: string; reason: FailureReason }
   | { outcome: 'review'; status: string; reasons: ReviewReason[] }
   | {
       outcome: 'approved';
@@ -83,7 +90,10 @@ export type VerificationAssessment =
 type JsonRecord = Record<string, unknown>;
 
 const IN_PROGRESS_STATUSES = new Set(['pending', 'ongoing']);
-const FAILED_STATUSES = new Set(['failed', 'abandoned']);
+const FAILED_STATUSES: ReadonlyMap<string, FailureReason> = new Map([
+  ['failed', 'verification_failed'],
+  ['abandoned', 'verification_abandoned'],
+]);
 const MAX_ID_NUMBER_LENGTH = 64;
 
 function asRecord(value: unknown): JsonRecord | null {
@@ -345,10 +355,11 @@ export function assessVerification(
 
   if (IN_PROGRESS_STATUSES.has(status))
     return { outcome: 'in_progress', status };
-  if (FAILED_STATUSES.has(status)) return { outcome: 'failed', status };
+  const failure = FAILED_STATUSES.get(status);
+  if (failure) return { outcome: 'failed', status, reason: failure };
   // Dojah finished and said no.
   if (record.status === false && status === 'completed') {
-    return { outcome: 'failed', status };
+    return { outcome: 'failed', status, reason: 'verification_rejected' };
   }
 
   const reasons: ReviewReason[] = [];

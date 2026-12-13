@@ -30,7 +30,6 @@ import {
   recipientVerifiedName,
   type StoredVerifiedNameColumns,
   STORED_VERIFIED_NAME_SELECT,
-  verifiedDisplayName,
   type VerifiedName,
 } from '../../utils/name-match.util';
 import { e164Digits } from '../../utils/phone.util';
@@ -167,7 +166,10 @@ type SendRecipient = Prisma.UserGetPayload<{
   select: typeof SEND_RECIPIENT_FIELDS;
 }>;
 
-/** The send answer; a replay (B39) gives the same shape. */
+/**
+ * The send answer; a replay (B39) gives the same shape. D-020: it names the recipient in full, so call it only for a
+ * send that committed: after sendMoney's transaction, or for the COMPLETED row a replay found.
+ */
 function sendResponse(
   reference: string,
   amount: Prisma.Decimal,
@@ -453,20 +455,19 @@ export class PayService {
       throw new NotFoundException('Recipient not found');
     }
 
-    // B192 (B28.3): the typed name, masked like the verified one only while MASK_RECIPIENT_TYPED_NAME is on (off today).
+    // D-020 (B192): masked before money moves, typed and verified alike; the send result then names them in full.
     const typed = recipientTypedName(recipient);
     return {
       data: {
         id: recipient.id,
         uid: recipient.uid,
         username: recipient.username,
-        // The name the recipient typed (D-013), and (B28.1 F5, additive) the verified KYC name, null before verification:
-        // the send screen can show who the money actually reaches. B28.2 N3: masked ("Tunde A*** O***") so lookups
-        // cannot harvest legal names (recipientVerifiedName, MASK_RECIPIENT_VERIFIED_NAME).
+        // The name the recipient typed (D-013) and (B28.1 F5, additive) the verified KYC name, null before verification,
+        // both masked ("Tunde A*** O***"), so lookups cannot harvest names: enough to check who the money reaches.
         firstName: typed.firstName,
         lastName: typed.lastName,
         otherName: typed.otherName,
-        // B28.3 (additive): the typed name to show, following the same switch.
+        // B28.3 (additive): the typed name to show, masked the same way.
         displayName: typed.displayName,
         verifiedName: recipientVerifiedName(recipient.profile),
         avatar: recipient.profile?.avatar ?? null,
@@ -750,9 +751,10 @@ export class PayService {
         momoProvider: item.momoProvider,
         tcxUsername: item.tcxUsername,
         tcxUserId: item.tcxUserId,
-        // B28.1 F5 (additive): a TCX user's verified KYC name; null for bank and mobile money beneficiaries, and before
-        // the user is verified. `nickname` stays the typed name it was saved with.
-        verifiedName: verifiedDisplayName(item.tcxUser?.profile),
+        // B28.1 F5 (additive): a TCX user's verified KYC name, masked (D-020); null for bank and mobile money
+        // beneficiaries, and before the user is verified. `nickname` is the full typed name: only a completed send saves a
+        // TCX user (saveSendBeneficiary), and no route lets a customer add one.
+        verifiedName: recipientVerifiedName(item.tcxUser?.profile),
         createdAt: item.createdAt,
       })),
     };

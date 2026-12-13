@@ -46,7 +46,9 @@ import {
   uniqueViolationFields,
 } from '../../utils/prisma-error.util';
 import {
+  assertAccountNotDeleted,
   lockProfileRow,
+  lockPushTokenRows,
   rethrowTransientConflictAs503,
 } from '../../utils/row-locks.util';
 import {
@@ -341,42 +343,24 @@ export class ProfileService {
     }
     const now = new Date();
 
-    // The country config never changes after sign-up, so the tier can be looked up before the transaction.
-    const config = await this.prisma.userProfile.findUnique({
-      where: { userId },
-      select: { fiatCurrencyConfigId: true },
-    });
-
-    if (!config) {
-      throw new NotFoundException('User profile not found');
-    }
-
-    // Tiers belong to the country config the customer signed up with.
-    const kycTier = config.fiatCurrencyConfigId
-      ? await this.prisma.kycTierRule.findUnique({
-          where: {
-            fiatCurrencyConfigId_level: {
-              fiatCurrencyConfigId: config.fiatCurrencyConfigId,
-              level: 1,
-            },
-          },
-        })
-      : null;
-
-    if (!kycTier) {
-      throw new NotFoundException('KYC tier not found');
-    }
-
     try {
       await this.prisma.$transaction(async (tx) => {
         // Lock order step 2: the profile row, which the name edit and the Dojah webhook lock first too.
         if (!(await lockProfileRow(tx, userId))) {
           throw new NotFoundException('User profile not found');
         }
+        // B207: a deletion that committed while this waited for the profile row; the number must stay free.
+        await assertAccountNotDeleted(tx, userId);
         const profile = await tx.userProfile.findUniqueOrThrow({
           where: { userId },
-          select: { kycLevel: true, kycTierId: true },
+          select: {
+            kycLevel: true,
+            kycTierId: true,
+            fiatCurrencyConfigId: true,
+          },
         });
+        const level = Math.max(profile.kycLevel, 1);
+        const kycTierId = await this.tierAfterPhone(tx, userId, profile, level);
 
         // B63: spend the code with the change it authorizes; a parallel request with the same code gets nothing.
         if (!(await this.otpService.consume(otp.id, tx))) {
@@ -403,18 +387,13 @@ export class ProfileService {
           })
           .catch(rethrowPhoneTaken);
 
-        const level = Math.max(profile.kycLevel, 1);
         await tx.userProfile.update({
           where: { userId },
           data: {
             phoneVerified: true,
             kycLevel: level,
             identityVerifiedPhone: phoneNumber,
-            // The level 1 tier only while the customer is at level 1 at most: a verified identity's tier (level 2,
-            // Dojah) is never replaced by the phone's when the customer verifies a new number.
-            ...(profile.kycLevel <= 1 || profile.kycTierId === null
-              ? { kycTierId: kycTier.id }
-              : {}),
+            kycTierId,
             updatedAt: now,
           },
         });
@@ -452,6 +431,45 @@ export class ProfileService {
     return {
       message: API_MESSAGES.PHONE_VERIFIED,
     };
+  }
+
+  /**
+   * The tier to store when a phone is verified at `level` (the customer's level, at least 1). A level 2 customer keeps
+   * the tier they have (B200); one who has none gets the tier of their own level, never the level 1 tier, and stays
+   * without one (logged) when the country has no such rule (B208: the limits then fall back, kyc-limits.ts resolveTier).
+   * At level 1 the rule must exist (404). Tiers belong to the country config the customer signed up with. Call with the
+   * profile row locked. O(1), a unique index.
+   */
+  private async tierAfterPhone(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    profile: {
+      kycLevel: number;
+      kycTierId: string | null;
+      fiatCurrencyConfigId: string | null;
+    },
+    level: number,
+  ): Promise<string | null> {
+    if (profile.kycLevel > 1 && profile.kycTierId !== null) {
+      return profile.kycTierId;
+    }
+    const tier = profile.fiatCurrencyConfigId
+      ? await tx.kycTierRule.findUnique({
+          where: {
+            fiatCurrencyConfigId_level: {
+              fiatCurrencyConfigId: profile.fiatCurrencyConfigId,
+              level,
+            },
+          },
+          select: { id: true },
+        })
+      : null;
+    if (tier) return tier.id;
+    if (level === 1) throw new NotFoundException('KYC tier not found');
+    this.logger.warn(
+      `No KYC tier rule for level ${level} in the country config of user ${userId}; the profile keeps no tier`,
+    );
+    return null;
   }
 
   /** Whether another live or deleted account holds `phone` VERIFIED (B28.2 N2). O(1): the partial unique index. */
@@ -641,7 +659,9 @@ export class ProfileService {
     const ctx = await this.getUserPaymentContext(userId);
 
     if (ctx.hasMobileMoneyAccount) {
-      console.error('Mobile money account already exists');
+      this.logger.warn(
+        `Mobile money account requested for user ${userId}, who already has one; nothing created`,
+      );
       return {
         message: 'Mobile money account already exists',
       };
@@ -1027,22 +1047,18 @@ export class ProfileService {
     const save = () =>
       this.prisma.$transaction(async (tx) => {
         const now = new Date();
-        if (deviceId) {
-          await tx.userDevice.updateMany({
-            where: { pushToken: token, id: { not: deviceId } },
-            data: { pushToken: null, pushTokenUpdatedAt: now },
-          });
-          // The device is the session's own, and its owner is the caller: the where clause says both.
-          const { count } = await tx.userDevice.updateMany({
-            where: { id: deviceId, userId },
-            data: { pushToken: token, pushTokenUpdatedAt: now },
-          });
-          if (count !== 1) {
-            throw new NotFoundException('Device not found');
-          }
-        }
+        // B202: every row this writes, profiles then devices, each in id order, before the first write. A row that
+        // gains the token after this is another save's device, so the unique index below sends us round again.
+        const { profileIds, deviceIds } = await lockPushTokenRows(tx, [token], {
+          userId,
+          deviceId,
+        });
         await tx.userProfile.updateMany({
-          where: { pushNotificationToken: token, userId: { not: userId } },
+          where: {
+            id: { in: profileIds },
+            pushNotificationToken: token,
+            userId: { not: userId },
+          },
           data: { pushNotificationToken: null },
         });
         await tx.userProfile.update({
@@ -1055,6 +1071,21 @@ export class ProfileService {
           where: { userId, pushPreferenceSetAt: null },
           data: { pushNotificationEnable: true },
         });
+        if (deviceId) {
+          await tx.userDevice.updateMany({
+            where: { id: { in: deviceIds, not: deviceId }, pushToken: token },
+            data: { pushToken: null, pushTokenUpdatedAt: now },
+          });
+          // Last: waiting on the unique index for another save of this token then never holds up a lock that save needs.
+          // The device is the session's own, and its owner is the caller: the where clause says both.
+          const { count } = await tx.userDevice.updateMany({
+            where: { id: deviceId, userId },
+            data: { pushToken: token, pushTokenUpdatedAt: now },
+          });
+          if (count !== 1) {
+            throw new NotFoundException('Device not found');
+          }
+        }
       });
 
     try {

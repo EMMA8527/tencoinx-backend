@@ -117,53 +117,58 @@ export function verifiedDisplayName(
 }
 
 /**
- * B28.2 N3: whether find-recipient masks the verified name (maskVerifiedName). The CTO may choose full names (B183);
- * that is this one constant. Beneficiaries (the caller's own saved entries) and /user/me (the caller's own name) always
- * show it in full.
+ * D-020 (B28.2 N3, B183): whether another member's VERIFIED (legal) name is masked: on find-recipient and on saved
+ * beneficiaries. /user/me (the caller's own name) always shows it in full.
  */
 export const MASK_RECIPIENT_VERIFIED_NAME = true;
 
 /**
- * B192 (B28.3, CTO decision pending): whether find-recipient masks the name the recipient TYPED (firstName, lastName,
- * otherName and displayName) the way MASK_RECIPIENT_VERIFIED_NAME masks the verified one: the first name in full, every
- * other word its initial plus "***". Off: shipped apps show the typed name on the send screen, and masking it changes
- * what they show. Turning it on is this one constant. Lookups of the caller's own account (never returned) and
- * beneficiaries are not affected.
+ * D-020 (B192): whether find-recipient masks the name the recipient TYPED (firstName, lastName, otherName and
+ * displayName): the first word in full, every other word its initial plus "***". The full typed name is shown only once
+ * money has moved between the two: the send result, history, notifications and the beneficiary a completed send saves.
  */
-export const MASK_RECIPIENT_TYPED_NAME = false;
+export const MASK_RECIPIENT_TYPED_NAME = true;
 
 /** What replaces all but the initial of a masked word. */
 const NAME_MASK = '***';
 
 /**
- * B28.2 N3: a verified name as another member may see it: the first name in full, then the initial of every remaining
- * word (middle names and last name) followed by "***": "Tunde Adewale Okafor" -> "Tunde A*** O***". The initial is a
- * whole code point, so a name outside the BMP is never cut in half. Pure, O(length).
+ * B28.2 N3: a verified name as another member may see it: the first word in full, then the initial of every remaining
+ * word followed by "***": "Tunde Adewale Okafor" -> "Tunde A*** O***". A record's first name of several words keeps only
+ * the first (D-020): "Mary Ann | Okafor" -> "Mary A*** O***". Pure, O(length).
  */
 export function maskVerifiedName(name: VerifiedName): string {
   return [
-    name.first,
+    maskAfterFirstWord(name.first),
     ...maskedWords(name.middle),
     ...maskedWords(name.last),
   ].join(' ');
 }
 
-/**
- * Every word of `part` (split on spaces, empty words dropped) as its initial plus NAME_MASK. The initial is a whole code
- * point. Pure, O(length).
- */
+/** The words of `part`, split on any whitespace, empty ones dropped. Pure, O(length). */
+function wordsOf(part: string | null): string[] {
+  return part === null ? [] : part.split(/\s+/u).filter((word) => word !== '');
+}
+
+/** A word as its initial plus NAME_MASK. The initial is a whole code point, never half of one outside the BMP. O(1). */
+function maskWord(word: string): string {
+  return `${String.fromCodePoint(word.codePointAt(0) ?? 0)}${NAME_MASK}`;
+}
+
+/** Every word of `part` masked (maskWord). Pure, O(length). */
 function maskedWords(part: string | null): string[] {
-  if (part === null) return [];
-  return part
-    .split(' ')
-    .filter((word) => word !== '')
-    .map(
-      (word) => `${String.fromCodePoint(word.codePointAt(0) ?? 0)}${NAME_MASK}`,
-    );
+  return wordsOf(part).map(maskWord);
+}
+
+/** The first word of `part` whole, every later one masked: "Ada Grace" -> "Ada G***". Pure, O(length). */
+function maskAfterFirstWord(part: string): string {
+  return wordsOf(part)
+    .map((word, index) => (index === 0 ? word : maskWord(word)))
+    .join(' ');
 }
 
 /**
- * B28.2 N3: the verified display name for a lookup of ANOTHER member (find-recipient): masked unless
+ * B28.2 N3, D-020: ANOTHER member's verified display name (find-recipient, beneficiaries): masked unless
  * MASK_RECIPIENT_VERIFIED_NAME is off; null when there is none or it cannot be read. O(length).
  */
 export function recipientVerifiedName(
@@ -315,9 +320,9 @@ export type RecipientTypedName = TypedNameColumns & {
 };
 
 /**
- * B192 (B28.3): the typed name for a lookup of ANOTHER member. With MASK_RECIPIENT_TYPED_NAME on, firstName stays whole
- * and every word of lastName and otherName becomes its initial plus "***" ("Tunde", "O***"; displayName "Tunde O***");
- * off, the columns as stored and displayName in full. Pure, O(length).
+ * B192, D-020: the typed name for a lookup of ANOTHER member. With MASK_RECIPIENT_TYPED_NAME on, only the first word of
+ * firstName stays whole (a legacy sign-up may hold several there); every other word of the three parts becomes its
+ * initial plus "***" ("Tunde", "O***"; displayName "Tunde O***"). Off: the columns as stored. Pure, O(length).
  */
 export function recipientTypedName(row: TypedNameColumns): RecipientTypedName {
   const shown = MASK_RECIPIENT_TYPED_NAME
@@ -338,12 +343,13 @@ export function maskedTypedDisplayName(row: TypedNameColumns): string | null {
   return typedDisplayName(maskTypedName(row));
 }
 
-/** firstName whole, every word of lastName and otherName masked (maskedWords); null stays null. O(length). */
+/** The first word of firstName whole, every other word of the three parts masked; null stays null. O(length). */
 function maskTypedName(row: TypedNameColumns): TypedNameColumns {
   const masked = (part: string | null): string | null =>
-    part === null ? null : maskedWords(part.trim()).join(' ');
+    part === null ? null : maskedWords(part).join(' ');
   return {
-    firstName: row.firstName,
+    firstName:
+      row.firstName === null ? null : maskAfterFirstWord(row.firstName),
     lastName: masked(row.lastName),
     otherName: masked(row.otherName),
   };

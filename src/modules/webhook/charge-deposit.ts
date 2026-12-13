@@ -130,7 +130,7 @@ export async function creditVerifiedCharge(
  * `fiat-wallet:<user>:<currency>` (lockFiatWallets, through postFiatEntries). Nothing else takes a `flw-charge:` lock, so
  * a holder of any other lock never waits for one. sendMoney takes `fiat-wallet:` then `users` FOR SHARE, the reverse of
  * this path's last two, which cannot deadlock: share locks do not conflict with each other, and no transaction that
- * locks a `users` row exclusively (account delete, profile writes, sign-in's FOR UPDATE, KYC) ever takes a `fiat-wallet:`
+ * locks a `users` row exclusively (account delete, profile writes, sign-in, username change) ever takes a `fiat-wallet:`
  * lock. The crypto wallet row lock (lockCryptoWallet) is never taken on this path.
  */
 async function lockCharge(

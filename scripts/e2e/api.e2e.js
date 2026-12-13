@@ -6377,10 +6377,10 @@ async function main() {
     const toluKyc = await kycWebhook(tolu);
     const after = await findTolu();
     const meAfter = await api('GET', '/user/me', { token: tolu.token });
-    check('B28.1 F5, B28.2 N3: find-recipient and /user/me add verifiedName: null before identity verification; after it, find-recipient shows it MASKED (first name, then initials: "TOLU A*** B***") and /user/me (the caller\'s own) in full; the typed names are unchanged',
+    check('B28.1 F5, B28.2 N3: find-recipient and /user/me add verifiedName: null before identity verification; after it, find-recipient shows it MASKED (first name, then initials: "TOLU A*** B***") and /user/me (the caller\'s own) in full; D-020: the typed name is masked on the lookup ("Tolu", "B***") and whole on /user/me',
       before.status === 200 && before.body.data.verifiedName === null && meBefore.status === 200 && meBefore.body.verifiedName === null
       && toluKyc.status === 200 && after.status === 200 && after.body.data.verifiedName === 'TOLU A*** B***' && meAfter.body.verifiedName === 'TOLU ADUKE BEE'
-      && after.body.data.firstName === 'Tolu' && after.body.data.lastName === 'Bee' && meAfter.body.fullName === 'Tolu Bee',
+      && after.body.data.firstName === 'Tolu' && after.body.data.lastName === 'B***' && meAfter.body.fullName === 'Tolu Bee',
       { before: before.body?.data?.verifiedName, after: after.body?.data, me: [meBefore.body?.verifiedName, meAfter.body?.verifiedName], kyc: toluKyc.status });
 
     const uly = await signUpAndIn('uly_b281', 'ng_ngn', { fullName: 'Uly Unverified' });
@@ -6396,8 +6396,8 @@ async function main() {
     const toluRow = rows.find((r) => r.tcxUserId === tolu.userId);
     const ulyRow = rows.find((r) => r.tcxUserId === uly.userId);
     const bankRow = rows.find((r) => r.accountNumber === '0123456781');
-    check('B28.1 F5: beneficiaries add verifiedName: the TCX user\'s verified name, null for one not yet verified and for a bank beneficiary; nickname stays the typed name',
-      list.status === 200 && toluRow?.verifiedName === 'TOLU ADUKE BEE' && toluRow?.nickname === 'Tolu Bee' && ulyRow?.verifiedName === null && bankRow?.verifiedName === null
+    check('B28.1 F5, D-020: beneficiaries add verifiedName: the TCX user\'s verified name MASKED ("TOLU A*** B***"), null for one not yet verified and for a bank beneficiary; nickname stays the typed name',
+      list.status === 200 && toluRow?.verifiedName === 'TOLU A*** B***' && toluRow?.nickname === 'Tolu Bee' && ulyRow?.verifiedName === null && bankRow?.verifiedName === null
       && rows.every((r) => 'verifiedName' in r && 'nickname' in r && 'tcxUsername' in r),
       { status: list.status, tolu: toluRow, uly: ulyRow, bank: bankRow });
   });
@@ -7106,8 +7106,9 @@ async function main() {
       [['Mary-Jane', null, 'O\'Neil Ade'], 'Mary-Jane O*** A***'],
       [['Ọlá', 'Ẹni', 'Ọ̀ṣun'.normalize('NFC')], 'Ọlá Ẹ*** Ọ***'],
       [['Ann', null, '𐐀ward'], 'Ann 𐐀***'],
+      [['Mary Ann', 'Grace', 'Okafor'], 'Mary A*** G*** O***'],
     ].map(([parts, want]) => ({ parts, want, got: nm.maskVerifiedName(nm.verifiedNameFromParts(...parts)) }));
-    check('B28.2 N3: maskVerifiedName keeps the first name and turns every other word into its initial plus "***" (middle names too; accented and non-BMP initials whole)',
+    check('B28.2 N3: maskVerifiedName keeps the first word and turns every other word into its initial plus "***" (middle names too; accented and non-BMP initials whole)',
       masked.every((r) => r.got === r.want), masked.filter((r) => r.got !== r.want));
     check('B28.2 N3: masking is on (MASK_RECIPIENT_VERIFIED_NAME), and a missing verified name stays null',
       nm.MASK_RECIPIENT_VERIFIED_NAME === true && nm.recipientVerifiedName(null) === null
@@ -7314,12 +7315,14 @@ async function main() {
 
   // ---- B28.3 (re-review follow-up): the global lock order, the per-user lookup budget, typed-name masking, audit texts.
   /**
-   * B28.3: holds every UPDATE of users matching `when` (SQL over OLD/NEW) open for `seconds`, while `run` executes, and
-   * returns the most ungranted locks seen in pg_locks meanwhile (proof that the requests overlapped and one waited).
+   * B28.3, B28.4: holds every write that fires `event` (e.g. 'AFTER UPDATE ON users') and matches `when` (SQL over OLD/NEW)
+   * open for `seconds`, while `run` executes, and returns the most ungranted locks seen in pg_locks meanwhile (proof that
+   * the requests overlapped and one waited).
    */
-  const withHeldUserUpdates = async (when, seconds, run) => {
-    await prisma.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION e2e_hold_user_update() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(${Number(seconds)}); RETURN NEW; END $$`);
-    await prisma.$executeRawUnsafe(`CREATE TRIGGER e2e_hold_user_update AFTER UPDATE ON users FOR EACH ROW WHEN (${when}) EXECUTE FUNCTION e2e_hold_user_update()`);
+  const withHeldWrites = async (event, when, seconds, run) => {
+    const table = event.split(' ').at(-1);
+    await prisma.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION e2e_hold_write() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(${Number(seconds)}); RETURN NEW; END $$`);
+    await prisma.$executeRawUnsafe(`CREATE TRIGGER e2e_hold_write ${event} FOR EACH ROW WHEN (${when}) EXECUTE FUNCTION e2e_hold_write()`);
     let waiters = 0;
     let done = false;
     const watch = (async () => {
@@ -7334,10 +7337,11 @@ async function main() {
     } finally {
       done = true;
       await watch;
-      await prisma.$executeRawUnsafe('DROP TRIGGER IF EXISTS e2e_hold_user_update ON users');
-      await prisma.$executeRawUnsafe('DROP FUNCTION IF EXISTS e2e_hold_user_update()');
+      await prisma.$executeRawUnsafe(`DROP TRIGGER IF EXISTS e2e_hold_write ON ${table}`);
+      await prisma.$executeRawUnsafe('DROP FUNCTION IF EXISTS e2e_hold_write()');
     }
   };
+  const withHeldUserUpdates = (when, seconds, run) => withHeldWrites('AFTER UPDATE ON users', when, seconds, run);
   /** B28.3: resolves once some backend is inside a held trigger's pg_sleep (so the next request starts mid-transaction). */
   const untilSleeping = () => waitFor(async () => Number((await prisma.$queryRaw`SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event = 'PgSleep'`)[0].n) > 0, 5_000, 10);
 
@@ -7397,10 +7401,38 @@ async function main() {
       const rename = api('PATCH', '/user/me/name', { token: dee.token, body: { fullName: 'Dee Stayed' } });
       return Promise.all([remove, rename]);
     });
-    const deeRow = await prisma.user.findUnique({ where: { id: dee.userId }, select: { deletedAt: true } });
-    check('B28.3 R3: a name edit sent while the same customer\'s account deletion is mid-transaction (overlap observed) waits its turn: neither is a 500 or a 503, and the account is deleted',
-      gone.waiters >= 1 && gone.result[0].status === 200 && ![500, 503].includes(gone.result[1].status) && deeRow.deletedAt !== null,
-      { waiters: gone.waiters, results: gone.result.map((r) => [r.status, r.body?.message]) });
+    const deeRow = await prisma.user.findUnique({ where: { id: dee.userId }, select: { deletedAt: true, fullName: true } });
+    // B207 (B28.4): what AuthGuard answers the deleted customer's own token; a request that was past it must get the same.
+    const afterDelete = await api('GET', '/user/me', { token: dee.token });
+    check('B28.3 R3, B207: a name edit sent while the same customer\'s account deletion is mid-transaction (overlap observed) waits its turn, then gets the 401 AuthGuard gives a deleted account; the name is unchanged and the account is deleted',
+      gone.waiters >= 1 && gone.result[0].status === 200 && gone.result[1].status === 401 && afterDelete.status === 401
+      && gone.result[1].body.message === afterDelete.body.message && deeRow.deletedAt !== null && deeRow.fullName === 'Dee Leaving',
+      { waiters: gone.waiters, results: gone.result.map((r) => [r.status, r.body?.message]), guard: [afterDelete.status, afterDelete.body?.message], row: deeRow });
+
+    // B207: the same overlap with a phone confirmation: the number must stay free for someone else.
+    await resetLimits();
+    const P6 = '2348093000006';
+    const una = await signUpAndIn('una_b284', 'ng_ngn', { fullName: 'Una Leaving', verifyPhone: false });
+    const next = await signUpAndIn('next_b284', 'ng_ngn', { fullName: 'Next Holder', verifyPhone: false });
+    await otpFor(una, P6);
+    const unaCode = smsCodes.get(P6);
+    const late = await withHeldUserUpdates(`NEW.deleted_at IS NOT NULL AND OLD.deleted_at IS NULL AND NEW.email = '${una.email}'`, 1.5, async () => {
+      const remove = api('POST', '/user/delete-account', { token: una.token, body: { currentPassword: PASSWORD, confirmDelete: true } });
+      await untilSleeping();
+      const verify = api('POST', '/profile/phone-number/verify', { token: una.token, body: { code: unaCode } });
+      return Promise.all([remove, verify]);
+    });
+    const unaRow = await phoneRow(una.userId);
+    const unaAudits = await prisma.userAuditLog.count({ where: { userId: una.userId, action: 'PHONE_VERIFIED' } });
+    await resetLimits();
+    await otpFor(next, P6);
+    const nextVerify = await verifyOtp(next, P6);
+    const nextRow = await phoneRow(next.userId);
+    check('B207: a phone confirmation sent while the same customer\'s account deletion is mid-transaction (overlap observed) gets AuthGuard\'s 401 and writes nothing; another customer then verifies that number (201)',
+      late.waiters >= 1 && late.result[0].status === 200 && late.result[1].status === 401 && late.result[1].body.message === afterDelete.body.message
+      && unaRow.deletedAt !== null && unaRow.phoneVerified === false && unaRow.profile.phoneVerified === false && unaRow.phone !== P6 && unaAudits === 0
+      && nextVerify.status === 201 && nextRow.phone === P6 && nextRow.phoneVerified === true,
+      { waiters: late.waiters, results: late.result.map((r) => [r.status, r.body?.message]), una: unaRow, next: [nextVerify.status, nextVerify.body?.message, nextRow] });
 
     // Real Postgres deadlocks, both shapes Prisma 7 gives them: a raw query (P2010) and a model query (adapter error). The
     // transaction that starts waiting first detects the cycle and is the one rolled back.
@@ -7486,27 +7518,84 @@ async function main() {
       { failed: statuses.filter((st) => st !== 200).length, third: [third.status, third.body?.message], other: other.status, keys });
   });
 
-  await section('B28.3 B192: the typed name on find-recipient follows MASK_RECIPIENT_TYPED_NAME (off); displayName is additive', async () => {
+  await section('D-020 (B192, B183, B210): names are masked before paying and shown in full after', async () => {
     await resetLimits();
     const nm = dist('utils/name-match.util');
-    const tam = await signUpAndIn('tam_b283', 'ng_ngn', { fullName: 'Tamuno Ibim Briggs' });
+    const pat = await signUpAndIn('pat_b284', 'ng_ngn', { fullName: 'Patience Sender Eze' });
+    // A legacy sign-up may hold several words in firstName.
+    const tam = await signUpAndIn('tam_b284', 'ng_ngn', { legacyName: { firstName: 'Tamuno Grace', lastName: 'Ibim Briggs' }, verifiedAs: 'TAMUNO GRACIOUS BRIGGSON' });
     await prisma.user.update({ where: { id: tam.userId }, data: { otherName: 'Ada' } });
-    await prisma.beneficiary.create({ data: { userId: bob.userId, beneficiaryType: 'TCX_USER', tcxUserId: tam.userId, tcxUsername: tam.username, nickname: 'Tamuno Ibim Briggs', isVerified: true } });
-    const find = () => api('POST', '/pay/send/find-recipient', { token: bob.token, body: { searchBy: 'username', query: tam.username } });
-    const beneficiary = async () => ((await api('GET', '/pay/beneficiaries', { token: bob.token })).body?.data ?? []).find((r) => r.tcxUserId === tam.userId);
-    const off = (await find()).body?.data;
-    check('B28.3 B192: the switch is off by default: firstName, lastName and otherName in full, as shipped apps show them, and displayName "first other last" in full',
-      nm.MASK_RECIPIENT_TYPED_NAME === false && off?.firstName === 'Tamuno' && off?.lastName === 'Ibim Briggs' && off?.otherName === 'Ada' && off?.displayName === 'Tamuno Ada Ibim Briggs',
-      { constant: nm.MASK_RECIPIENT_TYPED_NAME, off });
-    const on = await withPatched(nm, 'MASK_RECIPIENT_TYPED_NAME', true, async () => ({ found: (await find()).body?.data, saved: await beneficiary(), me: (await api('GET', '/user/me', { token: tam.token })).body }));
-    check('B28.3 B192: switched on (test-only flip of the one constant), find-recipient keeps the first name and masks every other typed word ("Ibim Briggs" -> "I*** B***", "Ada" -> "A***"; displayName "Tamuno A*** I*** B***"); beneficiaries and the customer\'s own /user/me are unchanged',
-      on.found?.firstName === 'Tamuno' && on.found?.lastName === 'I*** B***' && on.found?.otherName === 'A***' && on.found?.displayName === 'Tamuno A*** I*** B***'
-      && on.saved?.nickname === 'Tamuno Ibim Briggs' && on.me?.fullName === 'Tamuno Ibim Briggs',
-      { found: on.found, saved: on.saved?.nickname, me: on.me?.fullName });
-    const blank = [nm.recipientTypedName({ firstName: 'Kemi', lastName: null, otherName: null }), nm.recipientTypedName({ firstName: null, lastName: null, otherName: null })];
-    check('B28.3 B192: displayName leaves out missing parts and is null when there is no name; the masked form for audit texts ignores the switch',
-      blank[0].displayName === 'Kemi' && blank[1].displayName === null && nm.maskedTypedDisplayName({ firstName: 'Tamuno', lastName: 'Ibim Briggs', otherName: null }) === 'Tamuno I*** B***',
-      { blank, masked: nm.maskedTypedDisplayName({ firstName: 'Tamuno', lastName: 'Ibim Briggs', otherName: null }) });
+    const FULL = 'Tamuno Grace Ada Ibim Briggs';
+    const SECRET_WORDS = /Grace|Ada\b|Ibim|Briggs|GRACIOUS/;
+    const as = (session) => (method, route, body) => api(method, route, { token: session.token, body });
+    const patApi = as(pat);
+    const find = async (searchBy, query) => (await patApi('POST', '/pay/send/find-recipient', { searchBy, query })).body;
+    const beneficiaryOf = async () => ((await patApi('GET', '/pay/beneficiaries')).body?.data ?? []).find((r) => r.tcxUserId === tam.userId);
+    const send = (body) => patApi('POST', '/pay/send', { receiverId: tam.userId, amount: '100', pin: PIN, ...body });
+
+    const uid = (await prisma.user.findUnique({ where: { id: tam.userId }, select: { uid: true } })).uid;
+    const found = [await find('username', tam.username), await find('email', tam.email), await find('phone', `+${tam.phone}`), await find('uid', uid)];
+    check('D-020 B192: find-recipient, by username, email, phone or uid, shows only the first word of the typed name whole: "Tamuno G***", "A***", "I*** B***", displayName "Tamuno G*** A*** I*** B***"; the verified name is masked too',
+      nm.MASK_RECIPIENT_TYPED_NAME === true && nm.MASK_RECIPIENT_VERIFIED_NAME === true
+      && found.every((r) => r?.data?.firstName === 'Tamuno G***' && r.data.otherName === 'A***' && r.data.lastName === 'I*** B***' && r.data.displayName === 'Tamuno G*** A*** I*** B***' && r.data.verifiedName === 'TAMUNO G*** B***' && !SECRET_WORDS.test(JSON.stringify(r))), found);
+    const blank = [nm.recipientTypedName({ firstName: 'Kemi', lastName: null, otherName: null }), nm.recipientTypedName({ firstName: null, lastName: null, otherName: null }), nm.recipientTypedName({ firstName: ' Ada  Grace ', lastName: '𐐀ward', otherName: '' })];
+    check('D-020 B192: missing parts stay null and are left out of displayName (null with no name); extra spaces and non-BMP initials are handled',
+      blank[0].displayName === 'Kemi' && blank[0].lastName === null && blank[1].displayName === null && blank[1].firstName === null && blank[2].displayName === 'Ada G*** 𐐀***', blank);
+
+    // The bypass: no name before money moves. Nothing a customer can call adds a member as a contact, and a refused or
+    // failed send names nobody and saves nothing.
+    const adds = await Promise.all([
+      patApi('POST', '/pay/beneficiaries', { tcxUserId: tam.userId, beneficiaryType: 'TCX_USER', nickname: 'x' }),
+      patApi('PUT', '/pay/beneficiaries', { tcxUserId: tam.userId }),
+      patApi('POST', '/profile/beneficiaries', { tcxUserId: tam.userId }),
+    ]);
+    const refusals = [['no balance', await send({})]];
+    await deposit(pat.email, 5000);
+    refusals.push(['wrong PIN', await send({ pin: '0000' })], ['zero', await send({ amount: '0' })], ['over the maximum', await send({ amount: '999999999' })]);
+    await createFailingLedgerTrigger();
+    try { refusals.push(['rolled back', await send({ idempotencyKey: randomUUID() })]); } finally { await dropFailingLedgerTrigger(); }
+    await prisma.user.update({ where: { id: tam.userId }, data: { accountStatus: 'SUSPENDED' } });
+    refusals.push(['suspended recipient', await send({})]);
+    await prisma.user.update({ where: { id: tam.userId }, data: { accountStatus: 'ACTIVE' } });
+    const overviewBefore = await patApi('GET', '/user/overview');
+    const historyBefore = await patApi('GET', '/pay/transactions');
+    const notesBefore = await patApi('GET', '/profile/notifications');
+    check('D-020 bypass: no route adds a member as a beneficiary (404), and six refused or rolled-back sends (balance, PIN, zero, maximum, database failure, suspended recipient) answer without any of the hidden names and leave no beneficiary, quick-send contact, history row or notification naming the recipient',
+      adds.every((r) => r.status === 404) && refusals.length === 6 && refusals.every(([, r]) => r.status >= 400 && !SECRET_WORDS.test(JSON.stringify(r.body)))
+      && (await beneficiaryOf()) === undefined && (await prisma.beneficiary.count({ where: { userId: pat.userId } })) === 0
+      && overviewBefore.status === 200 && overviewBefore.body.data.quickSend.length === 0
+      && historyBefore.status === 200 && notesBefore.status === 200 && [overviewBefore, historyBefore, notesBefore].every((r) => !/tam_b284/.test(JSON.stringify(r.body)) && !SECRET_WORDS.test(JSON.stringify(r.body))),
+      { adds: adds.map((r) => r.status), refusals: refusals.map(([why, r]) => [why, r.status, r.body?.message]), quickSend: overviewBefore.body?.data?.quickSend });
+
+    // After a completed send: the full typed name. The member has no username here, so history and notifications use the name.
+    const username = tam.username;
+    await prisma.user.update({ where: { id: tam.userId }, data: { username: null } });
+    await resetLimits();
+    const idempotencyKey = randomUUID();
+    const sent = await send({ idempotencyKey });
+    const replay = await send({ idempotencyKey });
+    const named = (r) => [200, 201].includes(r.status) && r.body.data.recipient.firstName === 'Tamuno Grace' && r.body.data.recipient.otherName === 'Ada' && r.body.data.recipient.lastName === 'Ibim Briggs';
+    check('D-020 B210: the result of a completed send and its idempotent replay name the recipient in full (typed name), for one payment',
+      named(sent) && named(replay) && sent.body.data.reference === replay.body.data.reference && (await prisma.fiatTransaction.count({ where: { userId: pat.userId, type: 'SEND' } })) === 1,
+      { sent, replay });
+    await notificationQueueIdle();
+    const history = (await patApi('GET', '/pay/transactions')).body?.data?.items ?? [];
+    const receipt = await patApi('GET', `/pay/transactions/${sent.body?.data?.reference}`);
+    const tamHistory = (await as(tam)('GET', '/pay/transactions')).body?.data?.items ?? [];
+    const note = await waitFor(() => prisma.notification.findFirst({ where: { userId: pat.userId, title: 'Transfer sent' } }));
+    check('D-020 B210: after the send, history, the receipt and the notification name a member without a username in full',
+      history.some((t) => t.title === `Sent to @${FULL}`) && receipt.body?.data?.title === `Sent to @${FULL}` && tamHistory.some((t) => t.title === `Received from @${pat.username}`)
+      && note?.body === `You sent 100.00 NGN to ${FULL}.`,
+      { history: history.map((t) => t.title), receipt: receipt.body?.data?.title, received: tamHistory.map((t) => t.title), note: note?.body });
+    const saved = await beneficiaryOf();
+    check('D-020 B183: the beneficiary a completed send saves has the full typed name as nickname and the verified name masked ("TAMUNO G*** B***")',
+      saved?.nickname === FULL && saved?.verifiedName === 'TAMUNO G*** B***', saved);
+    await prisma.user.update({ where: { id: tam.userId }, data: { username } });
+    const again = await find('username', username);
+    const me = await as(tam)('GET', '/user/me');
+    check('D-020: a later lookup of someone already paid is still masked; the customer\'s own /user/me keeps their typed and verified names in full',
+      again?.data?.displayName === 'Tamuno G*** A*** I*** B***' && me.body?.firstName === 'Tamuno Grace' && me.body?.lastName === 'Ibim Briggs' && me.body?.verifiedName === 'TAMUNO GRACIOUS BRIGGSON',
+      { again: again?.data, me: [me.body?.firstName, me.body?.lastName, me.body?.verifiedName] });
   });
 
   await section('B28.3 B197: audit texts carry no full phone number or full name', async () => {
@@ -7533,6 +7622,244 @@ async function main() {
     check('B28.3 B197: the sender\'s audit row for a send to a member with no username names them masked ("Rae K*** R***"), never in full',
       sent.status === 201 && sentAudit?.description === 'Sent 100.00 NGN to Rae K*** R***',
       { sent: [sent.status, sent.body?.message], audit: sentAudit?.description });
+  });
+
+  // ---- B28.4 (B28.3 review follow-ups): devices and sessions in the lock order, tiers, audit texts, push tokens.
+  const ua = (name) => `TencoinX/2.1 (${name}) e2e-b284`;
+  const pinSignIn = (userId, userAgent) => api('POST', '/auth/signin/pin', { userAgent, body: { userId, pin: PIN } });
+  const devicesOf = (userId) => prisma.userDevice.findMany({ where: { userId }, orderBy: { id: 'asc' } });
+  /**
+   * Holds the rows `lockSql` locks in a transaction of our own, sends `request`, waits until a backend waits for a lock,
+   * then says whether the row `probeSql` selects is free ('free') or locked by the waiting request ('locked').
+   */
+  const probeWhileWaiting = async (lockSql, request, probeSql) => {
+    let pending;
+    let waited = false;
+    let probe = null;
+    await prisma.$transaction(async (tx) => {
+      await tx.$queryRawUnsafe(`${lockSql} FOR UPDATE`);
+      pending = request();
+      pending.catch(() => undefined);
+      waited = await waitFor(async () => Number((await prisma.$queryRaw`SELECT count(*)::int AS n FROM pg_locks WHERE NOT granted`)[0].n) > 0, 5_000, 10);
+      probe = await prisma.$queryRawUnsafe(`${probeSql} FOR UPDATE NOWAIT`).then((rows) => (rows.length === 1 ? 'free' : 'missing'), () => 'locked');
+    }, { timeout: 15_000 });
+    return { waited: Boolean(waited), probe, response: await pending };
+  };
+
+  await section('B28.4 B206: sign-in and device sign-out never deadlock; sign-ins still take turns', async () => {
+    await resetLimits();
+    for (const [label, action, signOut] of [
+      ['one device', 'DEVICE_SIGNOUT', (s) => api('POST', '/user/device/logout', { token: s.token, userAgent: ua('A'), body: { deviceId: JSON.stringify(ua('A')) } })],
+      ['all devices', 'ALL_DEVICES_SIGNOUT', (s) => api('POST', '/user/logout-all', { token: s.token, userAgent: ua('A') })],
+    ]) {
+      const who = await signUpAndIn(`out${label.split(' ')[0]}_b284`, 'ng_ngn', { fullName: 'Ola Devices', userAgent: ua('A') });
+      // The sign-out has its devices and is about to write its audit row (which needs a share of the user row); the sign-in
+      // then takes the user row and waits for the devices.
+      const overlap = await withHeldWrites('BEFORE INSERT ON user_audit_logs', `NEW.action = '${action}' AND NEW.user_id = '${who.userId}'`, 1.5, async () => {
+        const out = signOut(who);
+        await untilSleeping();
+        return Promise.all([out, pinSignIn(who.userId, ua('B'))]);
+      });
+      const [out, back] = overlap.result;
+      const old = await api('GET', '/user/me', { token: who.token, userAgent: ua('A') });
+      const fresh = await api('GET', '/user/me', { token: back.body?.accessToken, userAgent: ua('B') });
+      const current = (await devicesOf(who.userId)).filter((d) => d.isCurrent).map((d) => d.deviceId);
+      check(`B206: a sign-in that lands while a sign-out of ${label} is mid-transaction (overlap observed): both 200, never a deadlock 500; the old session is revoked, the new one works, only the new device is current`,
+        overlap.waiters >= 1 && out.status === 200 && back.status === 200 && old.status === 401 && fresh.status === 200 && current.length === 1 && current[0] === JSON.stringify(ua('B')),
+        { waiters: overlap.waiters, out: [out.status, out.body?.message], back: [back.status, back.body?.message], old: old.status, fresh: fresh.status, current });
+    }
+
+    const pairUp = await rawSignup('turns_b284', { fullName: 'Tola Turns' });
+    const turns = await prisma.user.findUniqueOrThrow({ where: { email: pairUp.email }, select: { id: true } });
+    const two = await withHeldWrites('BEFORE INSERT ON user_sessions', `NEW.user_id = '${turns.id}'`, 1, async () => {
+      const one = pinSignIn(turns.id, ua('first'));
+      await untilSleeping();
+      return Promise.all([one, pinSignIn(turns.id, ua('second'))]);
+    });
+    const turnDevices = await devicesOf(turns.id);
+    check('B206: two first sign-ins of one customer still take turns on the user row (overlap observed): both 200, two devices, one of them the first device, one current',
+      two.waiters >= 1 && two.result.every((r) => r.status === 200) && turnDevices.length === 2 && turnDevices.filter((d) => d.isFirstDevice).length === 1 && turnDevices.filter((d) => d.isCurrent).length === 1,
+      { waiters: two.waiters, statuses: two.result.map((r) => r.status), devices: turnDevices.map((d) => [d.deviceId, d.isFirstDevice, d.isCurrent]) });
+
+    // Lock order step 6: devices in id order. The first device (lowest id) sorts last by name, the index order.
+    const many = await signUpAndIn('order_b284', 'ng_ngn', { fullName: 'Ola Order', userAgent: ua('zz') });
+    await pinSignIn(many.userId, ua('aa'));
+    const [low, high] = await devicesOf(many.userId);
+    const row = (id) => `SELECT id FROM user_devices WHERE id = '${id}'::uuid`;
+    // Rewritten last, so the lowest id also comes last in a table scan: only an ORDER BY id reaches it first.
+    const rewriteLow = () => prisma.userDevice.update({ where: { id: low.id }, data: { lastSeenAt: new Date() } });
+    await rewriteLow();
+    const inProbe = await probeWhileWaiting(row(low.id), () => pinSignIn(many.userId, ua('zz')), row(high.id));
+    await rewriteLow();
+    const outProbe = await probeWhileWaiting(row(low.id), () => api('POST', '/user/logout-all', { token: many.token, userAgent: ua('zz') }), row(high.id));
+    check('B206: sign-in and sign-out of all devices lock the customer\'s devices in ascending id: while the lowest is held by someone else, the other is still free; both then succeed',
+      low.deviceId === JSON.stringify(ua('zz')) && inProbe.waited && inProbe.probe === 'free' && inProbe.response.status === 200 && outProbe.waited && outProbe.probe === 'free' && outProbe.response.status === 200,
+      { in: [inProbe.waited, inProbe.probe, inProbe.response.status], out: [outProbe.waited, outProbe.probe, outProbe.response.status] });
+
+    // Lock order step 5: sessions in id order, on every path that revokes several. Same device, two sessions each; the
+    // lowest id is rewritten last, so it also comes last in an index or table scan.
+    const revokers = [
+      ['logout-all', (s) => api('POST', '/user/logout-all', { token: s.token })],
+      ['device logout', (s) => api('POST', '/user/device/logout', { token: s.token, body: { deviceId: JSON.stringify(USER_AGENT) } })],
+      ['password change', (s) => api('POST', '/user/change-password', { token: s.token, body: { currentPassword: PASSWORD, newPassword: `${PASSWORD}Q7`, confirmNewPassword: `${PASSWORD}Q7` } })],
+      ['password reset', (s) => api('POST', '/auth/reset-password', { body: { email: s.email, code: signInCodes.get(s.email), newPassword: `${PASSWORD}Q8`, confirmNewPassword: `${PASSWORD}Q8` } })],
+      ['account deletion', (s) => api('POST', '/user/delete-account', { token: s.token, body: { currentPassword: PASSWORD, confirmDelete: true } })],
+    ];
+    const revoked = [];
+    for (const [index, [label, revoke]] of revokers.entries()) {
+      await resetLimits();
+      const who = await signUpAndIn(`revoke${index}_b284`, 'ng_ngn', { fullName: 'Rita Revoke', verifyPhone: false });
+      await pinSignIn(who.userId, USER_AGENT);
+      if (label === 'password reset') await api('POST', '/auth/forgot-password', { body: { email: who.email } });
+      const [first, second] = await prisma.userSession.findMany({ where: { userId: who.userId, status: 'ACTIVE' }, orderBy: { id: 'asc' } });
+      // Through another status and back: `status` is indexed, so the row gets new, last index entries (no HOT update).
+      for (const status of ['EXPIRED', 'ACTIVE']) await prisma.userSession.update({ where: { id: first.id }, data: { status } });
+      const session = (id) => `SELECT id FROM user_sessions WHERE id = '${id}'::uuid`;
+      const probe = await probeWhileWaiting(session(first.id), () => revoke(who), session(second.id));
+      revoked.push([label, probe.waited, probe.probe, probe.response.status, probe.response.body?.message]);
+    }
+    check('B206: both device sign-outs, password change and reset, and account deletion lock the customer\'s sessions in ascending id: while the lowest is held by someone else, the other is still free; all then succeed',
+      revoked.length === 5 && revoked.every(([, waited, probe, status]) => waited && probe === 'free' && status === 200), revoked);
+  });
+
+  await section('B28.4 B208: verifying a phone gives the tier of the customer\'s own level', async () => {
+    const tierOf = async (level) => prisma.kycTierRule.findUniqueOrThrow({ where: { fiatCurrencyConfigId_level: { fiatCurrencyConfigId: 'ng_ngn', level } }, select: { id: true } });
+    const [tier1, tier2] = [await tierOf(1), await tierOf(2)];
+    const ted = await signUpAndIn('tier_b284', 'ng_ngn', { fullName: 'Ted Tier', verifyPhone: false });
+    const profileOf = () => prisma.userProfile.findUnique({ where: { userId: ted.userId }, select: { kycLevel: true, kycTierId: true } });
+    let digits = 2348093000100n;
+    const verifyFrom = async (data) => {
+      await prisma.userProfile.update({ where: { userId: ted.userId }, data });
+      await resetLimits();
+      digits += 1n;
+      await otpFor(ted, String(digits));
+      const response = await verifyOtp(ted, String(digits));
+      return { status: response.status, message: response.body?.message, ...(await profileOf()) };
+    };
+    /** Takes the ng_ngn rule for `level` out of the way (its foreign keys kept) while run() executes. */
+    const withoutRule = async (id, level, run) => {
+      await prisma.kycTierRule.update({ where: { id }, data: { level: level + 90 } });
+      try { return await run(); } finally { await prisma.kycTierRule.update({ where: { id }, data: { level } }); }
+    };
+    const start = await profileOf();
+    const from0 = await verifyFrom({ kycLevel: 0, kycTierId: null });
+    const from1 = await verifyFrom({ kycLevel: 1, kycTierId: null });
+    check('B208: a customer at level 0 or level 1 gets level 1 and the level 1 tier',
+      start.kycLevel === 0 && [from0, from1].every((r) => r.status === 201 && r.kycLevel === 1 && r.kycTierId === tier1.id), { start, from0, from1 });
+    const kept = await verifyFrom({ kycLevel: 2, kycTierId: tier2.id });
+    const keptNoRule = await withoutRule(tier1.id, 1, () => verifyFrom({ kycLevel: 2, kycTierId: tier2.id }));
+    check('B208: a level 2 customer with a tier keeps it, also when the country has no level 1 rule (nothing is looked up)',
+      [kept, keptNoRule].every((r) => r.status === 201 && r.kycLevel === 2 && r.kycTierId === tier2.id), { kept, keptNoRule });
+    const filled = await verifyFrom({ kycLevel: 2, kycTierId: null });
+    check('B208: a level 2 customer with no tier gets the level 2 tier, never the level 1 tier',
+      filled.status === 201 && filled.kycLevel === 2 && filled.kycTierId === tier2.id, { filled, tier1: tier1.id, tier2: tier2.id });
+    const logStart = capturedLogs.length;
+    const missing = await withoutRule(tier2.id, 2, () => verifyFrom({ kycLevel: 2, kycTierId: null }));
+    const tierLog = capturedLogs.slice(logStart).filter((line) => /No KYC tier rule/.test(line));
+    check('B208: with no level 2 rule in the country the phone is still verified (201), the tier stays null, and one log line says so without the phone, email or name',
+      missing.status === 201 && missing.kycLevel === 2 && missing.kycTierId === null && tierLog.length === 1 && tierLog[0].includes(`level 2`) && tierLog[0].includes(ted.userId)
+      && ![String(digits), ted.email, 'Ted'].some((needle) => tierLog[0].includes(needle)), { missing, tierLog });
+    const no1 = await withoutRule(tier1.id, 1, () => verifyFrom({ kycLevel: 1, kycTierId: null }));
+    check('B208: at level 1 a missing level 1 rule is still the 404 "KYC tier not found"', no1.status === 404 && no1.message === 'KYC tier not found' && no1.kycTierId === null, no1);
+  });
+
+  await section('B28.4 B209: the audit log gets a fixed text and a reason code for a failed verification, never Dojah\'s words', async () => {
+    await resetLimits();
+    const DOJAH_TEXT = 'BVN 22299988877 belongs to TUNDE BAKARE, born 1990-01-01';
+    for (const [label, top, reason] of [
+      ['failed', { verification_status: 'Failed', status: false }, 'verification_failed'],
+      ['abandoned', { verification_status: 'Abandoned', status: false }, 'verification_abandoned'],
+      ['rejected', { verification_status: 'Completed', status: false }, 'verification_rejected'],
+    ]) {
+      const u = await signUpAndIn(`dj${label}_b284`, 'ng_ngn');
+      dojahEntity = kycRecord(u, { top: { ...top, message: DOJAH_TEXT } });
+      const res = await kycWebhook(u);
+      const audits = await prisma.userAuditLog.findMany({ where: { userId: u.userId, action: 'KYC_FAILED' } });
+      const profile = await kycProfile(u);
+      const note = await prisma.notification.findFirst({ where: { userId: u.userId, title: 'Identity Verification Failed' } });
+      check(`B209: a verification Dojah answers as ${label}: the audit row reads "Identity verification was not successful" with reason ${reason} and none of Dojah's text; what the customer sees is unchanged`,
+        res.status === 200 && audits.length === 1 && audits[0].description === 'Identity verification was not successful' && audits[0].meta?.reason === reason
+        && !/22299988877|TUNDE|1990/.test(JSON.stringify([audits[0].description, audits[0].meta])) && profile.kycStatus === 'FAILED' && profile.idVerificationMsg === DOJAH_TEXT && profile.reviewMessage === DOJAH_TEXT && note?.body === DOJAH_TEXT,
+        { res: res.status, audits: audits.map((a) => [a.description, a.meta]), shown: [profile.idVerificationMsg, note?.body] });
+    }
+  });
+
+  await section('B28.4 B202: push-token saves lock every row they write in one order', async () => {
+    await resetLimits();
+    const xan = await signUpAndIn('xan_b284', 'ng_ngn', { fullName: 'Xan Token' });
+    const yin = await signUpAndIn('yin_b284', 'ng_ngn', { fullName: 'Yin Token' });
+    const put = (s, token) => api('PUT', '/profile/push-notification-token', { token: s.token, body: { token } });
+    const held = async (s) => ({ device: (await devicesOf(s.userId))[0].pushToken, profile: (await prisma.userProfile.findUnique({ where: { userId: s.userId } })).pushNotificationToken });
+    const [T1, T2, T3] = ['e2e-b284-token-1', 'e2e-b284-token-2', 'e2e-b284-token-3'];
+    // Each saves the token the other holds; every clear is held for a second, so without the ordered locks each would hold
+    // the row the other writes next.
+    // Only one table holds the tokens each time, so the locks on the other cannot hide a missing one here.
+    const swap = async (table, column) => {
+      await put(xan, T2);
+      await put(yin, T1);
+      if (table === 'user_profiles') await prisma.userDevice.updateMany({ where: { userId: { in: [xan.userId, yin.userId] } }, data: { pushToken: null } });
+      else await prisma.userProfile.updateMany({ where: { userId: { in: [xan.userId, yin.userId] } }, data: { pushNotificationToken: null } });
+      const overlap = await withHeldWrites(`AFTER UPDATE ON ${table}`, `OLD.${column} IN ('${T1}', '${T2}') AND NEW.${column} IS NULL`, 1, () => Promise.all([put(xan, T1), put(yin, T2)]));
+      return { ...overlap, x: await held(xan), y: await held(yin) };
+    };
+    for (const [label, table, column] of [['profiles', 'user_profiles', 'push_notification_token'], ['devices', 'user_devices', 'push_token']]) {
+      const swapped = await swap(table, column);
+      check(`B202: two customers who each register the token on the other's ${label} at once (overlap observed) take turns: both 200, never a deadlock 500, and the tokens are swapped`,
+        swapped.waiters >= 1 && swapped.result.every((r) => r.status === 200) && swapped.x.device === T1 && swapped.x.profile === T1 && swapped.y.device === T2 && swapped.y.profile === T2,
+        { waiters: swapped.waiters, results: swapped.result.map((r) => [r.status, r.body?.message]), x: swapped.x, y: swapped.y });
+    }
+    const same = await withHeldWrites('AFTER UPDATE ON user_devices', `NEW.push_token = '${T3}'`, 1, () => Promise.all([put(xan, T3), put(yin, T3)]));
+    const [sx, sy] = [await held(xan), await held(yin)];
+    check('B202: two customers registering one new token at once (overlap observed): both 200, and exactly one of them holds it, on the device and the profile alike',
+      same.waiters >= 1 && same.result.every((r) => r.status === 200) && [sx, sy].filter((h) => h.device === T3).length === 1 && [sx, sy].filter((h) => h.profile === T3).length === 1 && [sx, sy].every((h) => h.device === h.profile || h.device !== T3),
+      { waiters: same.waiters, results: same.result.map((r) => r.status), x: sx, y: sy });
+
+    // Each set in ascending id: Yin registers Xan's token, so both profiles and both devices are written. The lowest id is
+    // rewritten last, so it also comes last in a table scan; it is held by someone else, and the other must still be free.
+    const ordered = [];
+    for (const table of ['user_profiles', 'user_devices']) {
+      await put(xan, T1);
+      await put(yin, T2);
+      const ids = (await prisma.$queryRawUnsafe(`SELECT id::text AS id FROM ${table} WHERE user_id IN ('${xan.userId}', '${yin.userId}') ORDER BY ${table}.id`)).map((r) => r.id);
+      // Through another value of an indexed column and back, so the row also gets new, last index entries (no HOT update).
+      if (table === 'user_devices') {
+        const { pushToken } = await prisma.userDevice.findUnique({ where: { id: ids[0] } });
+        for (const value of [null, pushToken]) await prisma.userDevice.update({ where: { id: ids[0] }, data: { pushToken: value } });
+      } else {
+        await prisma.$executeRawUnsafe(`UPDATE ${table} SET user_id = user_id WHERE id = '${ids[0]}'::uuid`);
+      }
+      const rowOf = (id) => `SELECT id FROM ${table} WHERE id = '${id}'::uuid`;
+      const probe = await probeWhileWaiting(rowOf(ids[0]), () => put(yin, T1), rowOf(ids[1]));
+      ordered.push([table, ids.length, probe.waited, probe.probe, probe.response.status]);
+    }
+    check('B202: a save locks the profiles, and the devices, it will write in ascending id: while the lowest is held by someone else, the other is still free; the save then succeeds',
+      ordered.every(([, n, waited, probe, status]) => n === 2 && waited && probe === 'free' && status === 200), ordered);
+
+    // Profiles before devices (steps 2, 6): phone verification holds the profile and waits for the user row, sign-in holds the
+    // user row and waits for the device; a save holding the device while it waits for the profile would close the circle.
+    await put(xan, T1);
+    const [device] = await devicesOf(xan.userId);
+    const profileRow = `SELECT id FROM user_profiles WHERE user_id = '${xan.userId}'::uuid`;
+    const deviceRow = `SELECT id FROM user_devices WHERE id = '${device.id}'::uuid`;
+    const saving = await probeWhileWaiting(profileRow, () => put(xan, T1), deviceRow);
+    const clearing = await probeWhileWaiting(profileRow, () => app.get(PushService).clearTokens([T1]), deviceRow);
+    const after = await held(xan);
+    check('B202: a token save and the clearing of a dead token take the profile before the device: while the profile is held by someone else the device is still free; both then succeed',
+      saving.waited && saving.probe === 'free' && saving.response.status === 200 && clearing.waited && clearing.probe === 'free' && clearing.response === 1 && after.device === null && after.profile === null,
+      { saving: [saving.waited, saving.probe, saving.response.status], clearing: [clearing.waited, clearing.probe, clearing.response], after });
+  });
+
+  await section('B28.4: a repeated mobile money request is logged by the app logger, without personal data', async () => {
+    await resetLimits();
+    const moe = await signUpAndIn('moe_b284', 'ng_ngn', { fullName: 'Moe Money' });
+    await prisma.userProfile.update({ where: { userId: moe.userId }, data: { hasMobileMoneyAccount: true } });
+    const logStart = capturedLogs.length;
+    let raw = 0;
+    const again = await withPatched(console, 'error', () => { raw += 1; }, () => api('POST', '/profile/mobile-money/account', { token: moe.token }));
+    const lines = capturedLogs.slice(logStart).filter((line) => /Mobile money account requested/.test(line));
+    check('B28.4: POST /profile/mobile-money/account for a customer who has one: the same 201 "Mobile money account already exists", one app log line naming only the user id, nothing on console.error',
+      again.status === 201 && again.body.message === 'Mobile money account already exists' && raw === 0 && lines.length === 1 && lines[0].includes(moe.userId) && ![moe.phone, moe.email, 'Moe'].some((n) => lines[0].includes(n)),
+      { again, raw, lines });
   });
 
   await section('Database errors never reach the client', async () => {

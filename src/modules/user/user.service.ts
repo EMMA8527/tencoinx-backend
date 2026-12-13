@@ -39,7 +39,10 @@ import {
 } from '../../utils/username-hold.util';
 import { logUserActivity, USER_ACTIVITY } from '../../utils/user-activity.util';
 import {
+  assertAccountNotDeleted,
+  lockActiveSessions,
   lockProfileRow,
+  lockUserDevices,
   rethrowTransientConflictAs503,
 } from '../../utils/row-locks.util';
 
@@ -254,7 +257,10 @@ export class UserService {
       throw new NotFoundException('Device not found on this account');
     }
 
+    // Lock order steps 5, 6 (utils/row-locks.util.ts): the sessions, then the device; the audit row only needs a share of
+    // the user row, which a sign-in waiting for this device does not block (B206).
     await this.prisma.$transaction(async (tx) => {
+      await lockActiveSessions(tx, userId, device.id);
       await tx.userSession.updateMany({
         where: {
           userId,
@@ -290,7 +296,9 @@ export class UserService {
     const { user, sessionId } = req;
     const userId = user.id;
 
+    // Lock order steps 5, 6, as in logoutDevice.
     await this.prisma.$transaction(async (tx) => {
+      await lockActiveSessions(tx, userId);
       await tx.userSession.updateMany({
         where: {
           userId,
@@ -299,6 +307,7 @@ export class UserService {
         data: { status: SessionStatus.REVOKED },
       });
 
+      await lockUserDevices(tx, userId);
       await tx.userDevice.updateMany({
         where: { userId },
         data: { isCurrent: false },
@@ -364,6 +373,7 @@ export class UserService {
         );
       }
 
+      await lockActiveSessions(tx, userId);
       await tx.userSession.updateMany({
         where: {
           userId,
@@ -574,6 +584,7 @@ export class UserService {
           data: { deletedAt: now, phoneVerified: false },
         });
 
+        await lockActiveSessions(tx, userId);
         await tx.userSession.updateMany({
           where: {
             userId,
@@ -633,6 +644,8 @@ export class UserService {
               select: NAME_EDIT_PROFILE_SELECT,
             });
         if (!profile) throw new NotFoundException('User profile not found');
+        // B207: a deletion that committed while this waited for the profile row.
+        await assertAccountNotDeleted(tx, userId);
         const now = new Date();
         const decision = decideNameEdit(
           profile,
@@ -730,6 +743,7 @@ export class UserService {
   ): Promise<{ message: string; user: UserAuthEntity }> {
     try {
       const user = await this.prisma.$transaction(async (tx) => {
+        // FOR UPDATE, not NO KEY: `username` is in a unique index, so the UPDATE below takes this lock anyway (B201).
         await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId}::uuid FOR UPDATE`;
         const current = await tx.user.findUniqueOrThrow({
           where: { id: userId },
