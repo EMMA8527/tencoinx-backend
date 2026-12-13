@@ -2,7 +2,7 @@ import {
   ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
-import type { Prisma } from '@prisma/client';
+import type { AccountStatus, Prisma } from '@prisma/client';
 import { isTransientTransactionConflict } from './prisma-error.util';
 
 /**
@@ -17,10 +17,11 @@ import { isTransientTransactionConflict } from './prisma-error.util';
  *     (lockPushTokenRows: the push-token save and the clearing of dead tokens).
  *  3. The `phone:<sha256>` advisory lock (phone verification only, profile.service.ts lockPhoneNumber).
  *  4. `users` rows, in ascending id, in ONE statement when there are several (phone verification locks itself and every
- *     unverified holder of the number together). Writers take FOR NO KEY UPDATE, the lock an UPDATE of ordinary columns
- *     takes, so the FOR KEY SHARE that every foreign-key insert (audit rows, KYC history, sessions) takes on its user row
- *     never waits for it. The one exception is the username change, FOR UPDATE on its own row: `username` is in a
- *     unique index, so its UPDATE takes that lock whatever was asked for first. It takes nothing in 2, 3, 5, 6 or 8.
+ *     unverified holder of the number together; every sign-in locks its own row, lockAccountState, B218). Writers take
+ *     FOR NO KEY UPDATE, the lock an UPDATE of ordinary columns takes, so the FOR KEY SHARE that every foreign-key insert
+ *     (audit rows, KYC history, sessions) takes on its user row never waits for it. The one exception is the username
+ *     change, FOR UPDATE on its own row: `username` is in a unique index, so its UPDATE takes that lock whatever was
+ *     asked for first. It takes nothing in 2, 3, 5, 6 or 8.
  *  5. `user_sessions` rows, in ascending id (lockActiveSessions: both device sign-outs, password reset and change,
  *     account deletion).
  *  6. `user_devices` rows, in ascending id: all of the customer's (lockUserDevices: sign-in, after the user row; sign-out
@@ -68,6 +69,28 @@ export async function assertAccountNotDeleted(
     select: { deletedAt: true },
   });
   if (!user || user.deletedAt !== null) throw new UnauthorizedException();
+}
+
+/** What decides whether an account may sign in, as committed when the lock was granted. */
+export type AccountState = {
+  deletedAt: Date | null;
+  accountStatus: AccountStatus;
+};
+
+/**
+ * Step 4: the customer's user row, FOR NO KEY UPDATE, and its state read by the same statement; null without a row. After
+ * a wait, Postgres returns the row as the other transaction committed it, so the state is current and cannot change
+ * before this transaction ends. O(1), the primary key.
+ */
+export async function lockAccountState(
+  tx: Prisma.TransactionClient,
+  userId: string,
+): Promise<AccountState | null> {
+  const [locked] = await tx.$queryRaw<AccountState[]>`
+    SELECT deleted_at AS "deletedAt", account_status AS "accountStatus"
+    FROM users WHERE id = ${userId}::uuid
+    FOR NO KEY UPDATE`;
+  return locked ?? null;
 }
 
 /**

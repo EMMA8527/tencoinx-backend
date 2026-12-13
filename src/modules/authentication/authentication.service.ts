@@ -11,6 +11,7 @@ import { randomInt } from 'node:crypto';
 import { API_MESSAGES } from '../../common/constants/api-messages';
 import {
   AccountStatus,
+  type Prisma,
   SessionAuthMethod,
   SessionStatus,
   User,
@@ -59,6 +60,7 @@ import {
 } from '../../utils/username-hold.util';
 import { uniqueViolationFields } from '../../utils/prisma-error.util';
 import {
+  lockAccountState,
   lockActiveSessions,
   lockUserDevices,
 } from '../../utils/row-locks.util';
@@ -401,7 +403,7 @@ export class AuthenticationService {
 
     // if test user skip otp
     if (user.isTestUser) {
-      return this.completeSignin(
+      return this.openSession(
         user,
         context,
         'USER_SIGNIN',
@@ -418,7 +420,7 @@ export class AuthenticationService {
     // Password + email code is the proof that unlocks PIN sign-in (B20).
     await this.pinAttempts.clearSignInLock(user.id);
 
-    return this.completeSignin(
+    return this.openSession(
       user,
       context,
       'USER_SIGNIN',
@@ -483,7 +485,7 @@ export class AuthenticationService {
       throw new UnauthorizedException(API_MESSAGES.INVALID_CREDENTIALS);
     }
 
-    return this.completeSignin(
+    return this.openSession(
       user,
       context,
       'USER_SIGNIN_PIN',
@@ -614,111 +616,105 @@ export class AuthenticationService {
     return { message: API_MESSAGES.PASSWORD_UPDATED };
   }
 
-  private async completeSignin(
-    user: User,
-    context: ClientContext,
-    action: string,
-    authMethod: SessionAuthMethod = SessionAuthMethod.OTP,
-  ): Promise<AuthResult> {
-    if (user.deletedAt) {
-      throw new UnauthorizedException(API_MESSAGES.ACCOUNT_DELETED);
-    }
-
-    if (user.accountStatus !== AccountStatus.ACTIVE) {
-      throw new UnauthorizedException(API_MESSAGES.UNABLE_TO_SIGN_IN);
-    }
-
-    await this.prisma.user.update({
-      where: { id: user.id },
-      data: { lastActiveAt: new Date() },
-    });
-
-    await this.prisma.userAuditLog.create({
-      data: {
-        userId: user.id,
-        action,
-        description: 'Signed in',
-        ipAddress: context.ipAddress,
-      },
-    });
-
-    return this.openSession(user, { ...context, authMethod });
-  }
-
+  /**
+   * The end of every sign-in: the session, its device, `lastActiveAt` and the "Signed in" audit row, together or not at
+   * all. Refuses (401) an account that is deleted or not active.
+   *
+   * B218: that is decided on the user row as it stands under its lock, not on the caller's `user`, read before the PIN or
+   * code check. Account deletion writes the user row first and revokes the active sessions after (deleteAccount), so:
+   * - deletion got the row first: this waits for its commit, sees `deletedAt` and refuses, and nothing is written;
+   * - this got the row first: deletion waits for this commit, and the sessions it then looks up (a new statement, so a
+   *   new snapshot under READ COMMITTED) include the one opened here, which it revokes.
+   * Lock order steps 4, 6 (utils/row-locks.util.ts). Deletion's profile lock (step 2) is never needed here.
+   */
   private async openSession(
     user: User,
-    options: ClientContext & {
-      authMethod?: SessionAuthMethod;
-    } = {},
+    context: ClientContext,
+    action: 'USER_SIGNIN' | 'USER_SIGNIN_PIN',
+    authMethod: SessionAuthMethod,
   ): Promise<AuthResult> {
     const accessToken = createSessionToken();
-    const authMethod = options.authMethod;
     const now = new Date();
     const expiresAt = signInSessionExpiry(now);
 
     await this.prisma.$transaction(async (tx) => {
-      let deviceRecordId: string | undefined;
-
-      if (options.deviceId) {
-        // B30: sign-ins for one user take turns on the user row, so the device count below cannot be read by two of them
-        // before either writes. Otherwise two first sign-ins would both see 0 and both become the first device.
-        // B206: FOR NO KEY UPDATE conflicts with itself, so they still take turns, but not with the FOR KEY SHARE of a
-        // foreign-key insert: a device sign-out holds the devices this waits for while its audit row needs the user row.
-        // Lock order steps 4, 6 (utils/row-locks.util.ts).
-        await tx.$queryRaw`SELECT 1 FROM users WHERE id = ${user.id}::uuid FOR NO KEY UPDATE`;
-        const deviceCount = await lockUserDevices(tx, user.id);
-        // The first device is exempt from the new-device withdrawal hold (NewDeviceGuard).
-        const isFirstDevice = deviceCount === 0;
-
-        if (!isFirstDevice) {
-          await tx.userDevice.updateMany({
-            where: {
-              userId: user.id,
-            },
-            data: { isCurrent: false },
-          });
-        }
-
-        const device = await tx.userDevice.upsert({
-          where: {
-            userId_deviceId: { userId: user.id, deviceId: options.deviceId },
-          },
-          create: {
-            deviceId: options.deviceId,
-            deviceName: options.deviceName,
-            platform: options.platform!,
-            userId: user.id,
-            lastSeenAt: now,
-            isCurrent: true,
-            isFirstDevice,
-          },
-          update: {
-            deviceName: options.deviceName,
-            platform: options.platform!,
-            lastSeenAt: now,
-            isCurrent: true,
-          },
-        });
-
-        deviceRecordId = device.id;
+      // B206: FOR NO KEY UPDATE, so a device sign-out that holds the devices recordDevice waits for can still write its
+      // audit row (a foreign-key share of the user row).
+      const account = await lockAccountState(tx, user.id);
+      if (account !== null && account.deletedAt !== null) {
+        throw new UnauthorizedException(API_MESSAGES.ACCOUNT_DELETED);
       }
+      if (account?.accountStatus !== AccountStatus.ACTIVE) {
+        throw new UnauthorizedException(API_MESSAGES.UNABLE_TO_SIGN_IN);
+      }
+
+      await tx.user.update({
+        where: { id: user.id },
+        data: { lastActiveAt: now },
+      });
+
+      const deviceRecordId = context.deviceId
+        ? await this.recordDevice(tx, user.id, context.deviceId, context, now)
+        : undefined;
 
       await tx.userSession.create({
         data: {
           userId: user.id,
           deviceId: deviceRecordId,
           sessionTokenHash: hashSessionToken(accessToken),
-          ipAddress: options.ipAddress,
-          userAgent: options.userAgent,
-          platform: options.platform!,
+          ipAddress: context.ipAddress,
+          userAgent: context.userAgent,
+          platform: context.platform,
           authMethod,
           expiresAt,
           lastActiveAt: now,
         },
       });
+
+      await tx.userAuditLog.create({
+        data: {
+          userId: user.id,
+          action,
+          description: 'Signed in',
+          ipAddress: context.ipAddress,
+        },
+      });
     });
 
     return AuthResultEntity.create(accessToken, expiresAt, user);
+  }
+
+  /**
+   * Marks the device signed in from as the customer's current one, adding it if new; returns its row id. Call with the
+   * user row locked (B30): sign-ins of one customer then take turns, so two first sign-ins cannot both count 0 devices
+   * and both become the first device. O(k log k) for k devices.
+   */
+  private async recordDevice(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    deviceId: string,
+    { deviceName, platform }: ClientContext,
+    now: Date,
+  ): Promise<string> {
+    const deviceCount = await lockUserDevices(tx, userId);
+    // The first device is exempt from the new-device withdrawal hold (NewDeviceGuard).
+    const isFirstDevice = deviceCount === 0;
+
+    if (!isFirstDevice) {
+      await tx.userDevice.updateMany({
+        where: { userId },
+        data: { isCurrent: false },
+      });
+    }
+
+    const seen = { deviceName, platform, lastSeenAt: now, isCurrent: true };
+    const device = await tx.userDevice.upsert({
+      where: { userId_deviceId: { userId, deviceId } },
+      create: { ...seen, deviceId, userId, isFirstDevice },
+      update: seen,
+      select: { id: true },
+    });
+    return device.id;
   }
 
   private async createUniqueUid(): Promise<string> {

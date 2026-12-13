@@ -22,11 +22,11 @@ export class AuthGuard implements CanActivate {
   constructor(
     private readonly prisma: PrismaService,
     private readonly platformSettingsService: PlatformSettingsService,
-  ) { }
+  ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const request = context.switchToHttp().getRequest<AuthRequest>();
-    const token = this.extractToken(request?.headers['authorization']!);
+    const token = this.extractToken(request.headers['authorization']);
 
     if (!token) {
       throw new UnauthorizedException();
@@ -35,7 +35,8 @@ export class AuthGuard implements CanActivate {
     const platformSettings = await this.platformSettingsService.getStatus();
     if (platformSettings.maintenanceMode) {
       throw new ServiceUnavailableException(
-        platformSettings.maintenanceMessage || API_MESSAGES.PLATFORM_MAINTENANCE,
+        platformSettings.maintenanceMessage ||
+          API_MESSAGES.PLATFORM_MAINTENANCE,
       );
     }
     request.platformSettings = platformSettings;
@@ -56,7 +57,12 @@ export class AuthGuard implements CanActivate {
       },
     });
 
-    if (!session || session.user.accountStatus !== 'ACTIVE') {
+    // B218: deletion revokes the sessions, but a deleted account is refused here too, whatever its sessions say.
+    if (
+      !session ||
+      session.user.deletedAt !== null ||
+      session.user.accountStatus !== 'ACTIVE'
+    ) {
       throw new UnauthorizedException();
     }
 

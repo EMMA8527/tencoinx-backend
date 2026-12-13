@@ -7722,6 +7722,129 @@ async function main() {
       revoked.length === 5 && revoked.every(([, waited, probe, status]) => waited && probe === 'free' && status === 200), revoked);
   });
 
+  await section('B28.5 B218: no sign-in outlives an account deletion or suspension, and a deleted account is refused everywhere', async () => {
+    const { AuthenticationService } = dist('modules/authentication/authentication.service');
+    const { API_MESSAGES } = dist('common/constants/api-messages');
+    const signins = app.get(AuthenticationService);
+    const settled = (promise) => promise.then((body) => ({ status: 200, body }), (error) => ({ status: error?.getStatus?.() ?? 500, body: { message: error?.message } }));
+    /** Every way to sign in. Over HTTP there is always a device id ('""' without a user agent), so the last calls the service. */
+    const ways = [
+      ['PIN', async (who) => () => pinSignIn(who.userId, ua('late'))],
+      ['email code', async (who) => {
+        const asked = await api('POST', '/auth/signin', { body: { email: who.email, password: PASSWORD } });
+        if (asked.status !== 200) throw new Error(`no sign-in code: ${util.inspect(asked.body)}`);
+        return () => api('POST', '/auth/signin/verify', { userAgent: ua('late'), body: { userId: who.userId, code: signInCodes.get(who.email) } });
+      }],
+      ['PIN without a device id', async (who) => () => settled(signins.signinWithPin({ userId: who.userId, pin: PIN }, {}))],
+    ];
+    const remove = (who) => api('POST', '/user/delete-account', { token: who.token, body: { currentPassword: PASSWORD, confirmDelete: true } });
+    const traceOf = async (userId) => ({
+      sessions: (await prisma.userSession.findMany({ where: { userId }, orderBy: { id: 'asc' }, select: { status: true } })).map((s) => s.status),
+      signedIn: await prisma.userAuditLog.count({ where: { userId, description: 'Signed in' } }),
+      devices: await prisma.userDevice.count({ where: { userId } }),
+    });
+    const lastActiveOf = async (userId) => (await prisma.user.findUniqueOrThrow({ where: { id: userId }, select: { lastActiveAt: true } })).lastActiveAt.getTime();
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+    // Deletion first: it has written the user row and not committed when the sign-in arrives.
+    const deletedFirst = [];
+    for (const [index, [label, prepare]] of ways.entries()) {
+      await resetLimits();
+      const who = await signUpAndIn(`delfirst${index}_b285`, 'ng_ngn', { fullName: 'Dan Leaving', verifyPhone: false });
+      const signInNow = await prepare(who);
+      const before = await traceOf(who.userId);
+      const overlap = await withHeldUserUpdates(`NEW.deleted_at IS NOT NULL AND OLD.deleted_at IS NULL AND NEW.id = '${who.userId}'`, 1.5, async () => {
+        const removal = remove(who);
+        await untilSleeping();
+        return Promise.all([removal, signInNow()]);
+      });
+      const [removal, late] = overlap.result;
+      deletedFirst.push({ label, waiters: overlap.waiters, removal: removal.status, late: [late.status, late.body?.message], before, after: await traceOf(who.userId) });
+    }
+    check('B218: a sign-in (PIN, email code, without a device id) that lands while the account\'s deletion is mid-transaction (overlap observed) waits for it, then gets the 401 of a deleted account; no session, device or "Signed in" row is written',
+      deletedFirst.length === 3 && deletedFirst.every((r) => r.waiters >= 1 && r.removal === 200 && r.late[0] === 401 && r.late[1] === API_MESSAGES.ACCOUNT_DELETED
+        && r.before.signedIn === 1 && same(r.before.sessions, ['ACTIVE']) && same(r.after, { ...r.before, sessions: ['REVOKED'] })), deletedFirst);
+
+    // Sign-in first: it is about to write its session, and holds the user row, when the deletion arrives.
+    const signedInFirst = [];
+    for (const [index, [label, prepare]] of ways.entries()) {
+      await resetLimits();
+      const who = await signUpAndIn(`infirst${index}_b285`, 'ng_ngn', { fullName: 'Ina Early', verifyPhone: false });
+      const signInNow = await prepare(who);
+      const overlap = await withHeldWrites('BEFORE INSERT ON user_sessions', `NEW.user_id = '${who.userId}'`, 1.5, async () => {
+        const early = signInNow();
+        await untilSleeping();
+        return Promise.all([early, remove(who)]);
+      });
+      const [early, removal] = overlap.result;
+      const use = await api('GET', '/pay/transactions', { token: early.body?.accessToken });
+      const row = await prisma.user.findUniqueOrThrow({ where: { id: who.userId }, select: { deletedAt: true } });
+      signedInFirst.push({ label, waiters: overlap.waiters, early: early.status, hasToken: Boolean(early.body?.accessToken), removal: removal.status, use: use.status, deleted: row.deletedAt !== null, after: await traceOf(who.userId) });
+    }
+    check('B218: an account deletion that lands while a sign-in (PIN, email code, without a device id) is mid-transaction (overlap observed) waits for it, then revokes the session it opened: both 200, the new token gets a 401, no session is left active',
+      signedInFirst.length === 3 && signedInFirst.every((r) => r.waiters >= 1 && r.early === 200 && r.hasToken && r.removal === 200 && r.use === 401 && r.deleted
+        && same(r.after.sessions, ['REVOKED', 'REVOKED']) && r.after.signedIn === 2), signedInFirst);
+
+    // Suspension (the admin writes account_status) first, the same way.
+    const suspendedFirst = [];
+    for (const [index, [label, prepare]] of ways.entries()) {
+      await resetLimits();
+      const who = await signUpAndIn(`susfirst${index}_b285`, 'ng_ngn', { fullName: 'Sue Suspended', verifyPhone: false });
+      const signInNow = await prepare(who);
+      const before = await traceOf(who.userId);
+      const overlap = await withHeldUserUpdates(`NEW.account_status = 'SUSPENDED' AND NEW.id = '${who.userId}'`, 1.5, async () => {
+        const suspend = prisma.user.update({ where: { id: who.userId }, data: { accountStatus: 'SUSPENDED' }, select: { id: true } }).then(() => true);
+        await untilSleeping();
+        return Promise.all([suspend, signInNow()]);
+      });
+      const late = overlap.result[1];
+      // The same refusal when nothing overlaps (PIN sign-in reaches the same check).
+      await resetLimits();
+      const plain = await pinSignIn(who.userId, ua('late'));
+      suspendedFirst.push({ label, waiters: overlap.waiters, late: [late.status, late.body?.message], plain: [plain.status, plain.body?.message], before, after: await traceOf(who.userId) });
+    }
+    check('B218: a sign-in (PIN, email code, without a device id) that lands while the account is being suspended (overlap observed) gets the 401 a suspended account gets with no overlap; neither leaves a session, device or "Signed in" row',
+      suspendedFirst.length === 3 && suspendedFirst.every((r) => r.waiters >= 1 && [r.late, r.plain].every(([status, message]) => status === 401 && message === API_MESSAGES.UNABLE_TO_SIGN_IN) && same(r.after, r.before)), suspendedFirst);
+
+    // A session left ACTIVE on a deleted account, whatever left it: AuthGuard refuses it on every controller.
+    await resetLimits();
+    const ghost = await signUpAndIn('ghost_b285', 'ng_ngn', { fullName: 'Gho Stone' });
+    const routes = [
+      ['GET', '/user/me'], ['GET', '/user/overview'], ['GET', '/pay/transactions'], ['GET', '/pay/beneficiaries'], ['GET', '/crypto/transactions'],
+      ['GET', '/profile/payout-accounts'], ['GET', '/profile/notifications'], ['GET', '/kyc/countries'],
+    ];
+    const visit = async () => {
+      const answers = [];
+      for (const [method, route] of routes) answers.push(await api(method, route, { token: ghost.token }));
+      return answers;
+    };
+    const alive = await visit();
+    const setDeleted = (deletedAt) => prisma.user.update({ where: { id: ghost.userId }, data: { deletedAt }, select: { id: true } });
+    await setDeleted(new Date());
+    const dead = await visit();
+    const send = await api('POST', '/pay/send', { token: ghost.token, body: { receiverId: randomUUID(), amount: 100, pin: PIN } });
+    const leftActive = await prisma.userSession.count({ where: { userId: ghost.userId, status: 'ACTIVE' } });
+    const noToken = await api('GET', '/user/me', { token: 'not-a-session' });
+    await setDeleted(null);
+    const back = await visit();
+    check('B218: a session still ACTIVE on a deleted account gets AuthGuard\'s usual 401 on every controller, reads and a send alike; the same token works before, and again once the deletion is undone',
+      alive.every((r) => r.status === 200) && back.every((r) => r.status === 200) && leftActive === 1 && noToken.status === 401
+      && [...dead, send].every((r) => r.status === 401 && same(r.body, noToken.body)),
+      { alive: alive.map((r) => r.status), dead: dead.map((r) => [r.status, r.body]), send: [send.status, send.body], back: back.map((r) => r.status), leftActive, noToken });
+
+    // An ordinary sign-in still writes everything, together.
+    await resetLimits();
+    const before = { ...await traceOf(ghost.userId), at: await lastActiveOf(ghost.userId) };
+    const again = await pinSignIn(ghost.userId, ua('second'));
+    const after = { ...await traceOf(ghost.userId), at: await lastActiveOf(ghost.userId) };
+    const audit = await prisma.userAuditLog.findFirst({ where: { userId: ghost.userId, description: 'Signed in' }, orderBy: { id: 'desc' }, select: { action: true, ipAddress: true } });
+    const second = (await devicesOf(ghost.userId)).filter((d) => d.isCurrent);
+    check('B218: an ordinary sign-in on a second device writes one active session, one "Signed in" audit row with the address, the new current device (not a first device) and lastActiveAt',
+      again.status === 200 && same(after.sessions, ['ACTIVE', 'ACTIVE']) && after.signedIn === before.signedIn + 1 && after.devices === before.devices + 1 && after.at > before.at
+      && audit?.action === 'USER_SIGNIN_PIN' && Boolean(audit.ipAddress) && second.length === 1 && second[0].deviceId === JSON.stringify(ua('second')) && second[0].isFirstDevice === false,
+      { status: again.status, before, after, audit, second });
+  });
+
   await section('B28.4 B208: verifying a phone gives the tier of the customer\'s own level', async () => {
     const tierOf = async (level) => prisma.kycTierRule.findUniqueOrThrow({ where: { fiatCurrencyConfigId_level: { fiatCurrencyConfigId: 'ng_ngn', level } }, select: { id: true } });
     const [tier1, tier2] = [await tierOf(1), await tierOf(2)];
