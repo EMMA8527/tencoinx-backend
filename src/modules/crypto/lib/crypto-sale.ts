@@ -22,6 +22,7 @@ import {
   flagTradeForReview,
   type ReviewReason,
 } from '../../reconciliation/review';
+import type { SaleApplyResult, SyncResult } from '../trading/trade-provider';
 
 /**
  * B26 (D-011, option a): a crypto sale. Quidax's off-ramp pays the customer's own bank account; we never touch the fiat
@@ -236,6 +237,16 @@ export {
   verifiedNameFromParts,
 } from '../../../utils/name-match.util';
 
+/** The error when a payout account's name is not the customer's verified name (Quidax would refuse it too). */
+export const SALE_NAME_MISMATCH =
+  'The name on this bank account does not match your verified name. Choose an account in your own name.';
+
+/** Bank account numbers are never stored on a trade or logged in full (AGENTS.md §4): the last 4 digits only. */
+export function maskAccountNumber(accountNumber: string): string {
+  const digits = accountNumber.trim();
+  return digits.length <= 4 ? '****' : `******${digits.slice(-4)}`;
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // The chain rule (B95)
 // ---------------------------------------------------------------------------------------------------------------------
@@ -388,13 +399,6 @@ export type SaleDeps = {
   logger: Logger;
 };
 
-export type SaleApplyResult = {
-  state: CryptoSaleState;
-  status: TransactionStatus;
-  moved: boolean;
-  review: ReviewReason | null;
-};
-
 /**
  * Applies one fetched Quidax order to our sale. O(1) queries: a conditional update, a read, a flag, a sync stamp, all in
  * one transaction. See the module comment for the invariants.
@@ -520,10 +524,6 @@ function orderJson(record: QuidaxOffRampRecord): Prisma.InputJsonObject {
   };
 }
 
-export type SaleSyncResult =
-  | { kind: 'applied'; result: SaleApplyResult }
-  | { kind: 'unclear'; reason: string };
-
 /** Re-fetches the order by OUR stored merchant reference and applies it. Never throws for a provider problem. */
 export async function syncQuidaxSale(
   deps: SaleDeps & {
@@ -531,7 +531,7 @@ export async function syncQuidaxSale(
   },
   trade: CryptoTradeTransaction,
   now = new Date(),
-): Promise<SaleSyncResult> {
+): Promise<SyncResult<SaleApplyResult>> {
   if (!trade.sequenceId)
     return { kind: 'unclear', reason: 'no-merchant-reference' };
   const lookup = await deps.quidax.getOffRampTransaction(trade.sequenceId);

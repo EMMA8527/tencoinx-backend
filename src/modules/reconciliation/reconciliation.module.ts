@@ -1,6 +1,6 @@
 import { Module } from '@nestjs/common';
 import { FlutterWaveModule } from '../../services/flutterwave/flutterwave.module';
-import { QuidaxModule } from '../../services/quidax/quidax.module';
+import { TradingModule } from '../crypto/trading/trading.module';
 import { WithdrawalReconcilerService } from './withdrawal-reconciler.service';
 
 /**
@@ -8,7 +8,7 @@ import { WithdrawalReconcilerService } from './withdrawal-reconciler.service';
  * and REDIS_CLIENT come from global modules.
  */
 @Module({
-  imports: [FlutterWaveModule, QuidaxModule],
+  imports: [FlutterWaveModule, TradingModule],
   providers: [WithdrawalReconcilerService],
   exports: [WithdrawalReconcilerService],
 })

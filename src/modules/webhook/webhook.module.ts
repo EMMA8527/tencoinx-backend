@@ -5,7 +5,7 @@ import { WebhookService } from './webhook.service';
 import { WebhookController } from './webhook.controller';
 import { DojahModule } from 'src/services/dojah/dojah.module';
 import { FlutterWaveModule } from '../../services/flutterwave/flutterwave.module';
-import { QuidaxModule } from '../../services/quidax/quidax.module';
+import { TradingModule } from '../crypto/trading/trading.module';
 
 @Module({
   imports: [
@@ -13,7 +13,7 @@ import { QuidaxModule } from '../../services/quidax/quidax.module';
     NotificationModule,
     DojahModule,
     FlutterWaveModule,
-    QuidaxModule,
+    TradingModule,
   ],
   controllers: [WebhookController],
   providers: [WebhookService],

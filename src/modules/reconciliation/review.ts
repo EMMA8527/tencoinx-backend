@@ -47,7 +47,9 @@ export type ReviewReason =
    * Overriding: whatever the sale was flagged with before, this is what a person must see first. The sale requery keeps
    * looking at a sale flagged this way while it is open (withdrawal-reconciler.service.ts).
    */
-  | 'sale-sent-after-failed';
+  | 'sale-sent-after-failed'
+  /** YC1: an open trade's provider is not registered in this build, so nothing can look its order up. */
+  | 'provider-not-registered';
 
 type ReviewDb = Pick<
   Prisma.TransactionClient,

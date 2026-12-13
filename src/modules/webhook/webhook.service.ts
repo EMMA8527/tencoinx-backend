@@ -11,12 +11,10 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { DojahService } from '../../services/dojah/dojah.service';
 import { FlutterWaveService } from '../../services/flutterwave/flutterwave.service';
 import { NotificationService } from '../../services/notification/notification.service';
-import { QuidaxService } from '../../services/quidax/quidax.service';
 import { OpenXSwitchChains } from '../../services/openxswitch/openxswitch-chains';
 import { redactForLog } from '../../utils/text.util';
 import { handleOpenXSwitchWebhook } from '../crypto/lib/openxswitch-webhook';
-import { syncQuidaxBuy } from '../crypto/lib/quidax-buy';
-import { syncQuidaxSale } from '../crypto/lib/crypto-sale';
+import { QuidaxProvider } from '../crypto/trading/quidax.provider';
 import { CryptoBalanceRefreshProducer } from '../../queue/crypto-balance.producer';
 import type { OpenXSwitchLib } from '../crypto/lib/openxswitchlib';
 import { PayTxType } from '../pay/constants/pay.enums';
@@ -54,7 +52,7 @@ export class WebhookService {
     private readonly flutterWaveService: FlutterWaveService,
     @Inject('OpenXSwitchLib') private readonly openXSwitch: OpenXSwitchLib,
     private readonly balanceRefresh: CryptoBalanceRefreshProducer,
-    private readonly quidax: QuidaxService,
+    private readonly quidax: QuidaxProvider,
     private readonly chains: OpenXSwitchChains,
   ) {}
 
@@ -273,15 +271,15 @@ export class WebhookService {
 
   /**
    * Quidax Ramp (B70). The signed body names the order and nothing else is taken from it: the order is re-fetched from
-   * Quidax by the merchant reference WE stored, and applied by syncQuidaxBuy, the requery's own path.
+   * Quidax by the merchant reference WE stored, and applied by QuidaxProvider.syncBuy, the requery's own path.
    *
    * Answers: 200 once handled, already handled (event + public_id seen, per Quidax's guidance), not ours, or flagged for a
    * person; 503 when the re-fetch is unclear, so Quidax retries (5 attempts over about 15 minutes) and the requery keeps
    * looking after that.
    *
    * B26: sell_transaction.* events (processing, successful, failed) take the same path for sales: the order is
-   * re-fetched from GET off_ramp_transaction/{merchant reference} and applied by syncQuidaxSale, the sale requery's own
-   * path. The owner, amount, status and reference all come from that record and from OUR trade row, never the body.
+   * re-fetched from GET off_ramp_transaction/{merchant reference} and applied by QuidaxProvider.syncSale, the sale requery's
+   * own path. The owner, amount, status and reference all come from that record and from OUR trade row, never the body.
    */
   async handleQuidaxWebhook(event: QuidaxWebhook) {
     const side: TransactionType | null = event.event.startsWith(
@@ -325,13 +323,14 @@ export class WebhookService {
       return { message: 'Event ignored: no matching order' };
     }
 
-    // The body may name any order; it only decides which of OUR buys to re-fetch. Ours by merchant reference first.
+    // The body may name any order; it only decides which of OUR buys to re-fetch. Ours by merchant reference first. Only
+    // trades placed with Quidax: what Quidax signs can never touch another provider's trade (YC1).
     const or: Prisma.CryptoTradeTransactionWhereInput[] = [];
     if (event.merchantReference)
       or.push({ sequenceId: event.merchantReference });
     if (event.publicId) or.push({ transactionId: event.publicId });
     const trade = await this.prisma.cryptoTradeTransaction.findFirst({
-      where: { OR: or, type: side, provider: 'QUIDAX' },
+      where: { OR: or, type: side, provider: this.quidax.id },
     });
 
     if (!trade) {
@@ -344,16 +343,10 @@ export class WebhookService {
       return { message: 'Event ignored: no matching order' };
     }
 
-    const deps = {
-      prisma: this.prisma,
-      notifications: this.notifications,
-      logger: this.logger,
-      quidax: this.quidax,
-    };
     const synced =
       side === TransactionType.BUY_CRYPTO
-        ? await syncQuidaxBuy(deps, trade)
-        : await syncQuidaxSale(deps, trade);
+        ? await this.quidax.syncBuy(trade)
+        : await this.quidax.syncSale(trade);
     if (synced.kind === 'unclear') {
       this.logger.warn(
         `[Quidax Webhook] ${event.event} for ${noun} ${trade.reference}: re-fetch unclear (${synced.reason}); asking Quidax to retry`,

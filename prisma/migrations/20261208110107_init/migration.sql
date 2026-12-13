@@ -41,6 +41,12 @@ CREATE TYPE "TransactionStatus" AS ENUM ('PENDING', 'PROCESSING', 'COMPLETED', '
 CREATE TYPE "CryptoSaleState" AS ENUM ('SENDING', 'CRYPTO_SENT', 'QUIDAX_RECEIVED', 'NEEDS_ATTENTION', 'PAID_OUT', 'FAILED', 'REFUNDED');
 
 -- CreateEnum
+CREATE TYPE "TradeProviderId" AS ENUM ('QUIDAX', 'YELLOW_CARD');
+
+-- CreateEnum
+CREATE TYPE "TradeDirection" AS ENUM ('BUY', 'SELL');
+
+-- CreateEnum
 CREATE TYPE "TransactionMethod" AS ENUM ('BANK_TRANSFER', 'MOBILE_MONEY', 'TCX_USER');
 
 -- CreateEnum
@@ -826,7 +832,7 @@ CREATE TABLE "crypto_trade_transactions" (
     "id" UUID NOT NULL,
     "reference" TEXT NOT NULL,
     "sequence_id" TEXT,
-    "provider" TEXT NOT NULL DEFAULT 'QUIDAX',
+    "provider" "TradeProviderId" NOT NULL,
     "transaction_id" TEXT,
     "transaction_group_reference" TEXT,
     "type" "TransactionType" NOT NULL,
@@ -877,6 +883,21 @@ CREATE TABLE "crypto_trade_transactions" (
     "payout_account_id" UUID,
 
     CONSTRAINT "crypto_trade_transactions_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
+CREATE TABLE "trade_routes" (
+    "id" UUID NOT NULL,
+    "country_code" TEXT NOT NULL,
+    "direction" "TradeDirection" NOT NULL,
+    "payment_method" "PaymentMethodType" NOT NULL,
+    "provider" "TradeProviderId" NOT NULL,
+    "enabled" BOOLEAN NOT NULL DEFAULT false,
+    "modified_by" TEXT,
+    "created_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updated_at" TIMESTAMPTZ,
+
+    CONSTRAINT "trade_routes_pkey" PRIMARY KEY ("id")
 );
 
 -- CreateTable
@@ -1190,6 +1211,9 @@ CREATE UNIQUE INDEX "crypto_trade_transactions_crypto_transaction_id_key" ON "cr
 CREATE UNIQUE INDEX "crypto_trade_transactions_sequence_id_key" ON "crypto_trade_transactions"("sequence_id");
 
 -- CreateIndex
+CREATE UNIQUE INDEX "trade_routes_country_code_direction_payment_method_key" ON "trade_routes"("country_code", "direction", "payment_method");
+
+-- CreateIndex
 CREATE UNIQUE INDEX "quidax_ramp_quotes_merchant_reference_key" ON "quidax_ramp_quotes"("merchant_reference");
 
 -- CreateIndex
@@ -1401,3 +1425,14 @@ ALTER TABLE "users" ADD CONSTRAINT "users_phone_verified_check" CHECK (NOT "phon
 ALTER TABLE "platform_settings" ADD CONSTRAINT "platform_settings_agreement_versions_check" CHECK (
   "terms_version" ~ '^[A-Za-z0-9][A-Za-z0-9._:+-]{0,31}$' AND "privacy_version" ~ '^[A-Za-z0-9][A-Za-z0-9._:+-]{0,31}$'
 );
+
+-- Written by hand (YC1): a route's country is stored as the profile's is looked up, two upper-case letters, so the unique
+-- (country_code, direction, payment_method) index cannot be dodged by case or spaces and no route is silently unreachable
+-- (schema.prisma, TradeRoute).
+ALTER TABLE "trade_routes" ADD CONSTRAINT "trade_routes_country_code_check" CHECK ("country_code" ~ '^[A-Z]{2}$');
+
+-- Written by hand (YC1): the routes the app has always had. Inserted here, not by the app: a route someone later deletes or
+-- turns off must stay off, and a first deploy must not refuse every trade until someone adds them.
+INSERT INTO "trade_routes" ("id", "country_code", "direction", "payment_method", "provider", "enabled", "modified_by") VALUES
+  (gen_random_uuid(), 'NG', 'BUY', 'BANK_TRANSFER', 'QUIDAX', true, 'SYSTEM'),
+  (gen_random_uuid(), 'NG', 'SELL', 'BANK_TRANSFER', 'QUIDAX', true, 'SYSTEM');

@@ -20,6 +20,7 @@ if (process.env.DATABASE_URL !== REQUIRED_DATABASE_URL) {
   process.exit(2);
 }
 
+const fs = require('node:fs');
 const path = require('node:path');
 const net = require('node:net');
 const dns = require('node:dns');
@@ -312,6 +313,7 @@ const { WithdrawalReconcilerService, reconcileBackoffMs } = dist('modules/reconc
 const { NotificationListener } = dist('services/notification/notification.listener');
 const { ReconcileConsumer } = dist('queue/reconcile.consumer');
 const Bull = require('bull');
+const { recordQuidaxTrading } = require('./quidax-recording');
 
 let app;
 let prisma;
@@ -634,6 +636,17 @@ async function resetDatabase() {
   const tables = await prisma.$queryRaw`SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename <> '_prisma_migrations'`;
   const list = tables.map(({ tablename }) => `"public"."${tablename}"`).join(', ');
   await prisma.$executeRawUnsafe(`TRUNCATE ${list} CASCADE`);
+  await insertTradeRoutes();
+}
+
+/** YC1: puts back the trade routes a migrated database starts with, by running the init migration's own INSERT. */
+async function insertTradeRoutes() {
+  const migrations = path.join(ROOT, 'prisma/migrations');
+  const sql = fs.readdirSync(migrations, { withFileTypes: true }).filter((entry) => entry.isDirectory())
+    .map(({ name }) => fs.readFileSync(path.join(migrations, name, 'migration.sql'), 'utf8')).join('\n');
+  const [insert] = /^INSERT INTO "trade_routes"[^;]*;/m.exec(sql) ?? [];
+  if (!insert) throw new Error('the migration inserts no trade_routes: no customer could trade');
+  await prisma.$executeRawUnsafe(insert);
 }
 
 async function seed() {
@@ -7983,6 +7996,194 @@ async function main() {
     check('B28.4: POST /profile/mobile-money/account for a customer who has one: the same 201 "Mobile money account already exists", one app log line naming only the user id, nothing on console.error',
       again.status === 201 && again.body.message === 'Mobile money account already exists' && raw === 0 && lines.length === 1 && lines[0].includes(moe.userId) && ![moe.phone, moe.email, 'Moe'].some((n) => lines[0].includes(n)),
       { again, raw, lines });
+  });
+
+  await section('YC1 routes: trade_routes picks the provider of a new trade; an open trade keeps its own', async () => {
+    const { TradeProviders } = dist('modules/crypto/trading/trade-providers.service');
+    const { TradeRoutes } = dist('modules/crypto/trading/trade-routes.service');
+    const registry = app.get(TradeProviders, { strict: false });
+    const reconciler = app.get(WithdrawalReconcilerService, { strict: false });
+    const qdx = app.get(QuidaxService);
+    const NOT_AVAILABLE = /^(Buying|Selling) crypto is not available in your country yet\.$/;
+    const at = (direction, countryCode = 'NG') => ({ countryCode_direction_paymentMethod: { countryCode, direction, paymentMethod: 'BANK_TRANSFER' } });
+    const route = (direction, data) => prisma.tradeRoute.update({ where: at(direction), data });
+    const buy = (who, body = {}, headers = {}) => api('POST', '/crypto/buy', { token: who.token, headers, body: { idempotencyKey: randomUUID(), amount: 5000, token: 'USDT', network: 'tron', pin: PIN, ...body } });
+    const sell = (who, body = {}, headers = {}) => api('POST', '/crypto/sell', { token: who.token, headers, body: { idempotencyKey: randomUUID(), amount: 15, token: 'USDT', network: 'tron', pin: PIN, ...body } });
+    const quote = (who, action, amount, query = '', headers = {}) => api('GET', `/crypto/trade-quote?action=${action}&token=USDT&network=tron&amount=${amount}${query}`, { token: who.token, headers });
+    const everything = (who, query, headers, body) => [() => quote(who, 'buy', 5000, query, headers), () => quote(who, 'sell', 15, query, headers), () => buy(who, body, headers), () => sell(who, body, headers)];
+    const inTurn = async (calls) => { const answers = []; for (const call of calls) { await resetLimits(); answers.push(await call()); } return answers; };
+    const stored = async (who) => [await prisma.cryptoTradeTransaction.count({ where: { userId: who.userId } }), await prisma.quidaxRampQuote.count({ where: { userId: who.userId } }), await prisma.cryptoTransaction.count({ where: { userId: who.userId } })].join();
+    const tradeOf = (answer) => prisma.cryptoTradeTransaction.findUniqueOrThrow({ where: { reference: answer.body.data.reference } });
+    /** Every request to Quidax while `run` runs: each way QuidaxService has out is counted, then answered as before. */
+    const quidaxRequests = async (run) => {
+      let count = 0;
+      const targets = [...['initiateBuy', 'initiateSell', 'confirmBuy', 'resolveBankCode', 'addOffRampBankAccount', 'confirmSell'].map((key) => [qdx, key]), [qdx.client, 'get'], [qdx.client, 'post']];
+      const counted = targets.reduceRight((inner, [object, key]) => () => {
+        const original = object[key];
+        return withPatched(object, key, (...args) => { count++; return original.apply(object, args); }, inner);
+      }, run);
+      const value = await counted();
+      return { value, count };
+    };
+    const refusedQuietly = async (who, calls) => {
+      const before = await stored(who);
+      const { value: answers, count } = await quidaxRequests(() => inTurn(calls));
+      return { ok: answers.every((r) => r.status === 400 && NOT_AVAILABLE.test(r.body.message)) && count === 0 && (await stored(who)) === before, count, answers: answers.map((r) => [r.status, r.body.message]) };
+    };
+    const parkOpen = async () => {
+      await prisma.cryptoTransaction.updateMany({ where: { type: 'WITHDRAW', status: 'pending', needsReview: false }, data: { needsReview: true, reviewReason: 'e2e-parked' } });
+      await prisma.cryptoTradeTransaction.updateMany({ where: { status: { in: ['PENDING', 'PROCESSING'] } }, data: { needsReview: true, reviewReason: 'e2e-parked' } });
+    };
+    const due = (trade, data = {}) => prisma.cryptoTradeTransaction.update({ where: { id: trade.id }, data: { needsReview: false, reviewReason: null, createdAt: new Date(Date.now() - 3_600_000), nextReconcileAt: new Date(Date.now() - 60_000), ...data } });
+
+    const seeded = await prisma.tradeRoute.findMany({ orderBy: { direction: 'asc' } });
+    check('YC1: the migration gives exactly Nigeria\'s two routes: buy and sell by bank transfer, Quidax, enabled', JSON.stringify(seeded.map((r) => [r.countryCode, r.direction, r.paymentMethod, r.provider, r.enabled])) === '[["NG","BUY","BANK_TRANSFER","QUIDAX",true],["NG","SELL","BANK_TRANSFER","QUIDAX",true]]', seeded);
+    const badCountry = await prisma.tradeRoute.create({ data: { countryCode: 'gh', direction: 'BUY', paymentMethod: 'BANK_TRANSFER', provider: 'QUIDAX' } }).then(() => 'stored', String);
+    const twin = await prisma.tradeRoute.create({ data: { countryCode: 'NG', direction: 'BUY', paymentMethod: 'BANK_TRANSFER', provider: 'YELLOW_CARD' } }).then(() => 'stored', (error) => error.code);
+    const noProvider = await prisma.$executeRawUnsafe(`INSERT INTO crypto_trade_transactions (id, reference, user_id, type) VALUES (gen_random_uuid(), 'x', gen_random_uuid(), 'BUY_CRYPTO')`).then(() => 'stored', String);
+    check('YC1: the database refuses a lower-case country, a second route for the same country, direction and method, and a trade with no provider',
+      /trade_routes_country_code_check/.test(badCountry) && twin === 'P2002' && /null value in column "provider"|23502/.test(noProvider), { badCountry, twin, noProvider });
+
+    // A country with no route.
+    const ghana = await signUpAndIn('yc1ghana', 'gh_ghs', { verifiedAs: 'E2E Tester' });
+    await addPayoutAccount(ghana.userId);
+    const noRoute = await refusedQuietly(ghana, everything(ghana));
+    check('YC1: no route for the country: quotes, buys and sales are 400 "not available in your country yet", Quidax is never asked and nothing is stored (no fallback)', noRoute.ok, noRoute);
+    const headers = { 'x-country-code': 'NG', 'cf-ipcountry': 'NG', 'x-provider': 'QUIDAX' };
+    const byHeader = await refusedQuietly(ghana, everything(ghana, '', headers));
+    const before = await stored(ghana);
+    const byField = await quidaxRequests(() => inTurn([...everything(ghana, '&countryCode=NG', {}, { countryCode: 'NG' }), ...everything(ghana, '&country=NG&provider=QUIDAX', {}, { country: 'NG', provider: 'QUIDAX' })]));
+    check('YC1: the request cannot choose the country or the provider: headers change nothing, body and query fields are refused (422), Quidax is never asked',
+      byHeader.ok && byField.count === 0 && byField.value.every((r) => r.status === 422) && (await stored(ghana)) === before, { byHeader, count: byField.count, answers: byField.value.map((r) => [r.status, r.body.message]) });
+    await prisma.tradeRoute.create({ data: { countryCode: 'GH', direction: 'BUY', paymentMethod: 'BANK_TRANSFER', provider: 'QUIDAX' } });
+    const offByDefault = await refusedQuietly(ghana, [() => buy(ghana), () => quote(ghana, 'buy', 5000)]);
+    check('YC1: a new route is off until it is enabled', offByDefault.ok, offByDefault);
+    await prisma.tradeRoute.delete({ where: at('BUY', 'GH') });
+
+    // Nigeria, with a trade open on each side.
+    const ada = await signUpAndIn('yc1ada', 'ng_ngn', { verifiedAs: 'E2E Tester' });
+    await addPayoutAccount(ada.userId);
+    const buyKey = randomUUID();
+    const sellKey = randomUUID();
+    await resetLimits();
+    const bought = await buy(ada, { idempotencyKey: buyKey });
+    const wallet = await prisma.cryptoWallet.findUniqueOrThrow({ where: { userId_chain: { userId: ada.userId, chain: 'tron' } } });
+    await prisma.cryptoWalletAsset.create({ data: { userId: ada.userId, cryptoWalletId: wallet.id, ticker: 'USDT-tron', tokenName: 'Tether', tokenSymbol: 'USDT', chain: 'tron', decimals: 6, balance: '1000', balanceAsOf: new Date() } });
+    const sold = await sell(ada, { idempotencyKey: sellKey });
+    const [openBuy, openSale] = [await tradeOf(bought), await tradeOf(sold)];
+    check('YC1: Nigeria trades with Quidax, and the provider is saved on the trade', bought.status === 201 && sold.status === 201 && openBuy.provider === 'QUIDAX' && openSale.provider === 'QUIDAX', [openBuy.provider, openSale.provider]);
+
+    await route('BUY', { enabled: false });
+    const buyOff = await refusedQuietly(ada, [() => buy(ada), () => quote(ada, 'buy', 5000)]);
+    const sellStillOn = await inTurn([() => quote(ada, 'sell', 15), () => sell(ada)]);
+    check('YC1: turning the buy route off stops buys and buy quotes at once (400, Quidax not asked); sales go on', buyOff.ok && sellStillOn.map((r) => r.status).join() === '200,201', { buyOff, sell: sellStillOn.map((r) => r.status) });
+    await route('SELL', { enabled: false });
+    const sellOff = await refusedQuietly(ada, [() => sell(ada), () => quote(ada, 'sell', 15)]);
+    const replayed = await quidaxRequests(() => inTurn([() => buy(ada, { idempotencyKey: buyKey }), () => sell(ada, { idempotencyKey: sellKey })]));
+    check('YC1: turning the sell route off stops sales and sell quotes', sellOff.ok, sellOff);
+    check('YC1: a retry of a trade already placed is still answered with that trade after its route is off, without asking Quidax',
+      replayed.count === 0 && replayed.value.map((r) => r.status).join() === '201,201' && replayed.value[0].body.data.reference === openBuy.reference && replayed.value[1].body.data.reference === openSale.reference, replayed.value.map((r) => [r.status, r.body.data?.reference]));
+
+    // The routes now name a provider this build does not have.
+    for (const direction of ['BUY', 'SELL']) await route(direction, { enabled: true, provider: 'YELLOW_CARD' });
+    const logged = capturedLogs.length;
+    const unregistered = await refusedQuietly(ada, everything(ada));
+    check('YC1: an enabled route to an unregistered provider is the same 400, an error log, and never Quidax instead',
+      unregistered.ok && capturedLogs.slice(logged).filter((l) => /Trade route NG\/(BUY|SELL)\/BANK_TRANSFER is enabled for YELLOW_CARD, which is not registered/.test(l)).length === 4, unregistered);
+
+    // The trades opened before the change stay with Quidax: the webhook and the requery both still move them.
+    const record = (trade, status, side) => ({ public_id: trade.transactionId, reference: trade.reference, merchant_reference: trade.sequenceId, from_currency: side === 'buy' ? 'ngn' : 'usdt', to_currency: side === 'buy' ? 'usdt' : 'ngn', from_amount: trade.settlementInfo.from_amount, to_amount: trade.settlementInfo.to_amount, status, mode: side, error_message: null });
+    quidax.orders.set(openBuy.sequenceId, record(openBuy, 'processing', 'buy'));
+    const moved = await quidaxWebhook({ event: 'buy_transaction.processing', data: { public_id: openBuy.transactionId, merchant_reference: openBuy.sequenceId, status: 'processing' } });
+    const afterWebhook = await prisma.cryptoTradeTransaction.findUniqueOrThrow({ where: { id: openBuy.id } });
+    quidax.orders.set(openBuy.sequenceId, record(openBuy, 'completed', 'buy'));
+    await parkOpen();
+    await due(openBuy);
+    const looked = quidax.getCalls.length;
+    const settledRun = await reconciler.runOnce();
+    const afterRun = await prisma.cryptoTradeTransaction.findUniqueOrThrow({ where: { id: openBuy.id } });
+    check('YC1: a trade open when its route changes stays with Quidax: its webhook and the requery fetch it there and settle it',
+      moved.status === 200 && afterWebhook.status === 'PROCESSING' && settledRun.buy.completed === 1 && quidax.getCalls.length === looked + 1 && afterRun.status === 'COMPLETED' && afterRun.provider === 'QUIDAX', { moved: moved.body, status: afterWebhook.status, run: settledRun, after: [afterRun.status, afterRun.provider] });
+
+    // The same routes with a second provider registered: everything goes to it, by the neutral interface alone.
+    const asked = [];
+    const other = {
+      id: 'YELLOW_CARD', name: 'Other',
+      resolveNetwork: (chain) => chain.toUpperCase(),
+      quoteBuy: async (input) => { asked.push('quoteBuy'); return { kind: 'indicative', fiatAmount: input.fiatAmount, cryptoAmount: new Prisma.Decimal('3') }; },
+      quoteSell: async (input) => { asked.push('quoteSell'); return { kind: 'indicative', fiatAmount: new Prisma.Decimal('20000'), cryptoAmount: input.cryptoAmount }; },
+      placeBuy: async (input) => {
+        asked.push('placeBuy');
+        return { reference: `OTH-${input.orderReference}`, orderReference: input.orderReference, providerTransactionId: randomUUID(), fiatAmount: input.fiatAmount, cryptoAmount: new Prisma.Decimal('3'), cryptoCurrency: 'USDT', providerFee: new Prisma.Decimal(0), payment: { kind: 'BANK_TRANSFER', accountName: 'Other', accountNumber: '1', bankName: 'Other Bank', amountExpected: '5000.00', reference: 'R' }, records: { settlementInfo: {}, fiatResponse: {}, tradeResponse: {} } };
+      },
+      placeSell: async (input) => { asked.push('placeSell'); return { reference: `OTH-${input.orderReference}`, orderReference: input.orderReference, providerTransactionId: randomUUID(), fiatAmount: new Prisma.Decimal('20000'), depositAddress: 'TOtherSettlementAddress', records: { bankInfo: {}, settlementInfo: {}, cryptoResponse: {}, tradeResponse: {} } }; },
+      syncBuy: async (trade) => { asked.push(`syncBuy ${trade.id}`); return { kind: 'unclear', reason: 'test' }; },
+      syncSale: async (trade) => { asked.push(`syncSale ${trade.id}`); return { kind: 'unclear', reason: 'test' }; },
+    };
+    let others;
+    const withOther = await quidaxRequests(() => withPatched(registry, 'byId', new Map([...registry.byId, ['YELLOW_CARD', other]]), async () => {
+      const answers = await inTurn(everything(ada));
+      others = [await tradeOf(answers[2]), await tradeOf(answers[3])];
+      for (const trade of others) await due(trade);
+      const run = await reconciler.runOnce();
+      return { answers, run };
+    }));
+    check('YC1: with the route\'s provider registered, quotes and trades go to it, it is saved on the trade, and the requery asks it, not Quidax',
+      withOther.count === 0 && withOther.value.answers.map((r) => r.status).join() === '200,200,201,201' && withOther.value.answers[0].body.data.merchantReference === null && others.every((t) => t.provider === 'YELLOW_CARD')
+      && asked.join() === `quoteBuy,quoteSell,placeBuy,placeSell,syncBuy ${others[0].id},syncSale ${others[1].id}`, { count: withOther.count, asked, answers: withOther.value.answers.map((r) => [r.status, r.body.message]), providers: others.map((t) => t.provider) });
+
+    // Quidax's signature speaks for Quidax's trades only.
+    const foreign = await quidaxRequests(() => quidaxWebhook({ event: 'buy_transaction.successful', data: { public_id: others[0].transactionId, merchant_reference: others[0].sequenceId, status: 'completed' } }));
+    const untouched = await prisma.cryptoTradeTransaction.findUniqueOrThrow({ where: { id: others[0].id } });
+    check('YC1: a Quidax webhook naming another provider\'s trade is not ours to act on: no fetch, the trade unchanged', foreign.value.status === 200 && /no matching order/.test(foreign.value.body.message) && foreign.count === 0 && untouched.status === 'PENDING', foreign.value.body);
+
+    // That provider is gone again (a rolled-back release) while its trades are open.
+    await parkOpen();
+    const [goneBuy, goneSale] = others;
+    const reopened = await tradeOf(sellStillOn[1]);
+    await due(goneBuy);
+    await due(goneSale);
+    await due(reopened, { provider: 'YELLOW_CARD', needsReview: true, reviewReason: 'sale-sent-after-failed', reconcileAttempts: 0 });
+    const from = capturedLogs.length;
+    const gone = await quidaxRequests(() => reconciler.runOnce());
+    const rows = await Promise.all([goneBuy, goneSale, reopened].map(({ id }) => prisma.cryptoTradeTransaction.findUniqueOrThrow({ where: { id } })));
+    const errors = capturedLogs.slice(from).filter((l) => /was placed with YELLOW_CARD, which is not registered in this build/.test(l));
+    check('YC1: an open trade whose provider is not registered is never skipped: an error log each, and the buy and the sale go to a person; Quidax is not asked about them',
+      gone.count === 0 && gone.value.buy['left-needs-review'] === 1 && gone.value.sale['left-needs-review'] === 1 && errors.length === 3 && rows.slice(0, 2).every((t) => t.needsReview && t.reviewReason === 'provider-not-registered' && t.status === 'PENDING'),
+      { count: gone.count, run: gone.value, errors, rows: rows.map((t) => [t.needsReview, t.reviewReason, t.status]) });
+    check('YC1: a reopened sale keeps its graver reason and stays in the scan, backing off', rows[2].reviewReason === 'sale-sent-after-failed' && rows[2].reconcileAttempts === 1 && rows[2].nextReconcileAt > new Date() && gone.value.sale.error === 1, { run: gone.value, row: [rows[2].reviewReason, rows[2].reconcileAttempts, rows[2].nextReconcileAt] });
+
+    for (const direction of ['BUY', 'SELL']) await route(direction, { enabled: true, provider: 'QUIDAX' });
+    const spelled = await app.get(TradeRoutes, { strict: false }).providerForNewTrade({ countryCode: ' ng ', direction: 'BUY', paymentMethod: 'BANK_TRANSFER' });
+    const back = await inTurn([() => buy(ada)]);
+    check('YC1: with the routes back, Nigeria buys from Quidax again; a profile country in another spelling finds the same route', back[0].status === 201 && (await tradeOf(back[0])).provider === 'QUIDAX' && spelled.id === 'QUIDAX', back[0].body);
+  });
+
+  await section('YC1 recording: the Quidax requests, answers and stored rows are those of ad8616f', async () => {
+    const recording = await recordQuidaxTrading({
+      prisma, api, PIN, quidaxService: app.get(QuidaxService), reconciler: app.get(WithdrawalReconcilerService, { strict: false }),
+      signUpAndIn, addPayoutAccount, resetLimits, quidaxWebhook, notifyEvents,
+    });
+    if (process.env.E2E_RECORD_QUIDAX) {
+      fs.writeFileSync(process.env.E2E_RECORD_QUIDAX, `${JSON.stringify(recording, null, 2)}\n`);
+      print(`      recorded ${recording.steps.length} steps to ${process.env.E2E_RECORD_QUIDAX}`);
+      return;
+    }
+    const baseline = require('./fixtures/quidax-recording.ad8616f.json');
+    const names = [...new Set([...baseline.steps, ...recording.steps].map((s) => s.name))];
+    const changed = (part) => names.flatMap((name) => {
+      const [was, is] = [baseline, recording].map((r) => r.steps.find((s) => s.name === name)?.[part]);
+      return util.isDeepStrictEqual(was, is) ? [] : [{ name, was, is }];
+    });
+    const requests = baseline.steps.flatMap((s) => s.requests).length;
+    check(`YC1: the same ${requests} Quidax requests (method, path, body, headers, timeout) in the same order as ad8616f: quotes, buys, sales, webhooks, requery, timeouts, refusals`,
+      requests > 40 && changed('requests').length === 0 && util.isDeepStrictEqual(baseline.steps.map((s) => s.name), recording.steps.map((s) => s.name)), changed('requests').slice(0, 2));
+    check(`YC1: the same API answers (status, fields, messages) for all ${baseline.steps.length} steps as ad8616f`, changed('answer').length === 0, changed('answer').slice(0, 2));
+    check('YC1: the same notifications as ad8616f', changed('notified').length === 0, changed('notified').slice(0, 2));
+    const rows = (part) => baseline.stored[part].flatMap((was, i) => (util.isDeepStrictEqual(was, recording.stored[part][i]) ? [] : [{ was, is: recording.stored[part][i] }]));
+    check('YC1: the stored trades and quotes are the same, column by column, as ad8616f',
+      baseline.stored.trades.length > 0 && baseline.stored.trades.length === recording.stored.trades.length && baseline.stored.quotes.length === recording.stored.quotes.length
+      && rows('trades').length === 0 && rows('quotes').length === 0, [...rows('trades'), ...rows('quotes')].slice(0, 1));
   });
 
   await section('Database errors never reach the client', async () => {

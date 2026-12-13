@@ -16,6 +16,7 @@ import {
   flagTradeForReview,
   type ReviewReason,
 } from '../../reconciliation/review';
+import type { BuyApplyResult, SyncResult } from '../trading/trade-provider';
 
 /**
  * B70: moves Quidax buys out of PENDING, from Quidax's own record of the order (GET on_ramp_transaction/{merchant
@@ -161,15 +162,6 @@ export type QuidaxBuyDeps = {
   logger: Logger;
 };
 
-export type BuyApplyResult = {
-  /** The trade's status after this call. */
-  status: TransactionStatus;
-  /** True when this call moved it. */
-  moved: boolean;
-  /** Set when the trade is (now or already) waiting on a person because of this record. */
-  review: ReviewReason | null;
-};
-
 /**
  * Applies one fetched Quidax order to our buy. O(1) queries: a conditional update, a flag, a read back. See the module
  * comment for the invariants.
@@ -279,16 +271,12 @@ function payoutJson(record: QuidaxOnRampRecord): Prisma.InputJsonObject {
   };
 }
 
-export type BuySyncResult =
-  | { kind: 'applied'; result: BuyApplyResult }
-  | { kind: 'unclear'; reason: string };
-
 /** Re-fetches the order by OUR stored merchant reference and applies it. Never throws for a provider problem. */
 export async function syncQuidaxBuy(
   deps: QuidaxBuyDeps & { quidax: Pick<QuidaxService, 'getOnRampTransaction'> },
   trade: CryptoTradeTransaction,
   now = new Date(),
-): Promise<BuySyncResult> {
+): Promise<SyncResult<BuyApplyResult>> {
   if (!trade.sequenceId)
     return { kind: 'unclear', reason: 'no-merchant-reference' };
   const lookup = await deps.quidax.getOnRampTransaction(trade.sequenceId);

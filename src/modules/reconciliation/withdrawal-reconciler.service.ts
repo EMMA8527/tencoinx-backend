@@ -23,7 +23,6 @@ import type {
   FlutterWaveVerifiedTransfer,
 } from '../../services/flutterwave/flutterwave.types';
 import { NotificationService } from '../../services/notification/notification.service';
-import { QuidaxService } from '../../services/quidax/quidax.service';
 import { bestEffort } from '../../utils/best-effort.util';
 import { redactForLog } from '../../utils/text.util';
 import {
@@ -41,13 +40,13 @@ import {
   type KnownApiTransaction,
 } from '../crypto/lib/openxswitch-verified';
 import type { OpenXSwitchLib } from '../crypto/lib/openxswitchlib';
-import { isFinalTradeStatus, syncQuidaxBuy } from '../crypto/lib/quidax-buy';
+import { isFinalTradeStatus } from '../crypto/lib/quidax-buy';
+import { TradeProviders } from '../crypto/trading/trade-providers.service';
 import {
   applySaleSendOutcome,
   isFinalSaleState,
   notifySaleSendOutcome,
   SALE_SENT_AFTER_FAILED,
-  syncQuidaxSale,
 } from '../crypto/lib/crypto-sale';
 import {
   closePendingCharge,
@@ -212,13 +211,14 @@ export function reconcileBackoffMs(
  *
  *
  * The same run also settles three things that are not withdrawals, with the same scan, backoff and review machinery:
- *  - Quidax buys (B70) still PENDING or PROCESSING are re-fetched from Quidax and moved by syncQuidaxBuy, the webhook's
- *    own path. A buy still open after RECONCILE_MAX_ATTEMPTS looks goes to a person (it keeps counting toward limits).
- *  - Quidax sales (B26, D-011) still PENDING or PROCESSING are re-fetched (GET off_ramp_transaction) and moved by
- *    syncQuidaxSale, the sell webhook's own path; the state only moves forward (crypto-sale.ts). A sale Quidax has not
+ *  - Crypto buys (B70) still PENDING or PROCESSING are re-fetched from the provider saved on them and moved by its
+ *    syncBuy, the webhook's own path (YC1). An open trade whose provider this build does not have goes to a person; the
+ *    scans have no provider filter, so none is ever skipped. A buy still open after RECONCILE_MAX_ATTEMPTS looks goes to a person (it keeps counting toward limits).
+ *  - Crypto sales (B26, D-011) still PENDING or PROCESSING are re-fetched the same way and moved by its syncSale, the
+ *    sell webhook's own path; the state only moves forward (crypto-sale.ts). A sale not
  *    finished after RECONCILE_MAX_ATTEMPTS looks goes to a person, never dropped. The sale's crypto send is an ordinary
  *    WITHDRAW row, settled above with the other withdrawals; failing it fails the sale in the same transaction. A sale
- *    never touches the fiat ledger: Quidax pays the customer's bank account directly.
+ *    never touches the fiat ledger: the provider pays the customer's bank account directly.
  *  - Flutterwave charges recorded as not final (B73/B78, pending_charges) are verified again; a successful one is credited
  *    through creditVerifiedCharge, the webhook's own claim-once path; a final failure closes the record; one still open
  *    after RECONCILE_MAX_ATTEMPTS looks goes to a person.
@@ -237,7 +237,7 @@ export class WithdrawalReconcilerService {
     private readonly notifications: NotificationService,
     @Inject('OpenXSwitchLib') private readonly openXSwitch: OpenXSwitchLib,
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
-    private readonly quidax: QuidaxService,
+    private readonly tradeProviders: TradeProviders,
     private readonly chains: OpenXSwitchChains,
   ) {}
 
@@ -322,7 +322,6 @@ export class WithdrawalReconcilerService {
               this.prisma.cryptoTradeTransaction.findMany({
                 where: {
                   type: TransactionType.BUY_CRYPTO,
-                  provider: 'QUIDAX',
                   status: {
                     in: [
                       TransactionStatus.PENDING,
@@ -337,7 +336,7 @@ export class WithdrawalReconcilerService {
             (row) => this.reconcileBuyRow(row, now),
           )
         : NOT_RUN;
-    // B26: sales not final and not with a person are re-fetched from Quidax (syncQuidaxSale, the webhook's own path).
+    // B26: sales not final and not with a person are re-fetched from their provider (syncSale, the webhook's own path).
     // Their status is derived from the sale state: PENDING while the crypto is on its way, PROCESSING once Quidax has it.
     const sale =
       buy.stopped === null && crypto.stopped === null
@@ -350,7 +349,6 @@ export class WithdrawalReconcilerService {
               this.prisma.cryptoTradeTransaction.findMany({
                 where: {
                   type: TransactionType.SELL_CRYPTO,
-                  provider: 'QUIDAX',
                   status: {
                     in: [
                       TransactionStatus.PENDING,
@@ -1139,24 +1137,17 @@ export class WithdrawalReconcilerService {
   }
 
   // -------------------------------------------------------------------------------------------------------------------
-  // Quidax buys (B70)
+  // Crypto buys (B70)
   // -------------------------------------------------------------------------------------------------------------------
 
-  /** Re-fetches the order and applies it through syncQuidaxBuy, the webhook's own path. */
+  /** Re-fetches the order from the buy's own provider and applies it through syncBuy, the webhook's own path. */
   private async reconcileBuyRow(
     row: CryptoTradeTransaction,
     now: Date,
   ): Promise<Verdict> {
-    const synced = await syncQuidaxBuy(
-      {
-        prisma: this.prisma,
-        notifications: this.notifications,
-        logger: this.logger,
-        quidax: this.quidax,
-      },
-      row,
-      now,
-    );
+    const provider = this.tradeProviders.find(row.provider);
+    if (!provider) return this.providerNotRegistered(row);
+    const synced = await provider.syncBuy(row, now);
     if (synced.kind === 'unclear') {
       return {
         kind: 'retry',
@@ -1178,27 +1169,20 @@ export class WithdrawalReconcilerService {
   }
 
   // -------------------------------------------------------------------------------------------------------------------
-  // Quidax sales (B26)
+  // Crypto sales (B26)
   // -------------------------------------------------------------------------------------------------------------------
 
   /**
-   * Re-fetches the sell order and applies it through syncQuidaxSale, the webhook's own path. A sale Quidax has not
+   * Re-fetches the sell order and applies it through syncSale, the webhook's own path. A sale not
    * finished after RECONCILE_MAX_ATTEMPTS looks goes to a person (never silently dropped): the crypto has left.
    */
   private async reconcileSaleRow(
     row: CryptoTradeTransaction,
     now: Date,
   ): Promise<Verdict> {
-    const synced = await syncQuidaxSale(
-      {
-        prisma: this.prisma,
-        notifications: this.notifications,
-        logger: this.logger,
-        quidax: this.quidax,
-      },
-      row,
-      now,
-    );
+    const provider = this.tradeProviders.find(row.provider);
+    if (!provider) return this.providerNotRegistered(row);
+    const synced = await provider.syncSale(row, now);
     if (synced.kind === 'unclear') {
       return {
         kind: 'retry',
@@ -1218,6 +1202,28 @@ export class WithdrawalReconcilerService {
       };
     }
     return { kind: 'retry', action: 'left-open', detail: `state=${state}` };
+  }
+
+  /**
+   * YC1: an open trade placed with a provider this build cannot ask (a rolled-back release, say). Nobody will settle it
+   * automatically, so a person gets it. A reopened sale (F1) is already with a person for a graver reason: it keeps that
+   * reason and stays in the scan, logged as an error on every look.
+   */
+  private providerNotRegistered(row: CryptoTradeTransaction): Verdict {
+    this.logger.error(
+      `Open trade ${row.reference} (${row.type}) was placed with ${row.provider}, which is not registered in this build`,
+    );
+    return row.reviewReason === SALE_SENT_AFTER_FAILED
+      ? {
+          kind: 'retry',
+          action: 'error',
+          detail: `reason=provider-not-registered provider=${row.provider}`,
+        }
+      : {
+          kind: 'review',
+          reason: 'provider-not-registered',
+          detail: `provider=${row.provider}`,
+        };
   }
 
   // -------------------------------------------------------------------------------------------------------------------

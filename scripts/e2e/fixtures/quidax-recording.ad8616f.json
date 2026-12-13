@@ -1,0 +1,2627 @@
+{
+  "steps": [
+    {
+      "name": "buy quote places an order",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/on_ramp_transactions/initiate",
+          "body": {
+            "from_currency": "ngn",
+            "to_currency": "usdt",
+            "from_amount": "5000",
+            "merchant_reference": "<tcx-buy 1>",
+            "customer": {
+              "email": "yc1recorder@e2e.tencoinx.test",
+              "first_name": "E2E",
+              "last_name": "Tester"
+            },
+            "wallet_address": {
+              "address": "<address 1>",
+              "network": "trc20"
+            }
+          },
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        }
+      ],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "data": {
+            "action": "buy",
+            "token": "USDT",
+            "network": "tron",
+            "fiatCurrency": "NGN",
+            "exchangeRate": null,
+            "rateId": "QDX-<uuid 1>",
+            "tokenUsdPrice": null,
+            "tokenPriceInLocal": null,
+            "fiatAmount": 5000,
+            "cryptoAmount": 3.125,
+            "total": 5000,
+            "netReceived": 3.125,
+            "merchantReference": "<tcx-buy 1>",
+            "fiatAmountExact": "5000",
+            "cryptoAmountExact": "3.125"
+          }
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "the same buy quote again is reused",
+      "requests": [],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "data": {
+            "action": "buy",
+            "token": "USDT",
+            "network": "tron",
+            "fiatCurrency": "NGN",
+            "exchangeRate": null,
+            "rateId": "QDX-<uuid 1>",
+            "tokenUsdPrice": null,
+            "tokenPriceInLocal": null,
+            "fiatAmount": 5000,
+            "cryptoAmount": 3.125,
+            "total": 5000,
+            "netReceived": 3.125,
+            "merchantReference": "<tcx-buy 1>",
+            "fiatAmountExact": "5000",
+            "cryptoAmountExact": "3.125"
+          }
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "buy on the stored quote",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/on_ramp_transactions/<tcx-buy 1>/confirm",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        }
+      ],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "message": "Buy crypto initiated successfully",
+          "data": {
+            "reference": "QDX-<uuid 1>",
+            "type": "BUY_CRYPTO",
+            "status": "PENDING",
+            "fiatAmount": "5000.00",
+            "fiatCurrency": "NGN",
+            "fee": "50",
+            "cryptoAmount": "3.125",
+            "cryptoCurrency": "USDT",
+            "cryptoNetwork": "TRON",
+            "rate": null,
+            "createdAt": "<time>",
+            "bankInfo": {
+              "name": "Test Bank",
+              "reference": "PAY-1",
+              "accountName": "Quidax Collections",
+              "accountNumber": "9900112233",
+              "amountExpected": "5050.00"
+            },
+            "settlementAddress": null,
+            "settlementInfo": {
+              "status": "pending",
+              "public_id": "<uuid 2>",
+              "reference": "QDX-<uuid 1>",
+              "to_amount": "3.125",
+              "from_amount": "5000",
+              "to_currency": "usdt",
+              "from_currency": "ngn",
+              "blockchain_fee": "0.25",
+              "merchant_reference": "<tcx-buy 1>"
+            },
+            "saleState": null,
+            "amountExpected": "5050.00",
+            "paymentReference": "PAY-1"
+          }
+        }
+      },
+      "notified": [
+        "crypto.buy.initiated"
+      ]
+    },
+    {
+      "name": "the same buy key again replays",
+      "requests": [],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "message": "Buy crypto initiated successfully",
+          "data": {
+            "reference": "QDX-<uuid 1>",
+            "type": "BUY_CRYPTO",
+            "status": "PENDING",
+            "fiatAmount": "5000.00",
+            "fiatCurrency": "NGN",
+            "fee": "50",
+            "cryptoAmount": "3.125",
+            "cryptoCurrency": "USDT",
+            "cryptoNetwork": "TRON",
+            "rate": null,
+            "createdAt": "<time>",
+            "bankInfo": {
+              "name": "Test Bank",
+              "reference": "PAY-1",
+              "accountName": "Quidax Collections",
+              "accountNumber": "9900112233",
+              "amountExpected": "5050.00"
+            },
+            "settlementAddress": null,
+            "settlementInfo": {
+              "status": "pending",
+              "public_id": "<uuid 2>",
+              "reference": "QDX-<uuid 1>",
+              "to_amount": "3.125",
+              "from_amount": "5000",
+              "to_currency": "usdt",
+              "from_currency": "ngn",
+              "blockchain_fee": "0.25",
+              "merchant_reference": "<tcx-buy 1>"
+            },
+            "saleState": null
+          }
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "buy with no quote",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/on_ramp_transactions/initiate",
+          "body": {
+            "from_currency": "ngn",
+            "to_currency": "usdt",
+            "from_amount": "6000.5",
+            "merchant_reference": "<tcx-buy 2>",
+            "customer": {
+              "email": "yc1recorder@e2e.tencoinx.test",
+              "first_name": "E2E",
+              "last_name": "Tester"
+            },
+            "wallet_address": {
+              "address": "<address 1>",
+              "network": "trc20"
+            }
+          },
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/on_ramp_transactions/<tcx-buy 2>/confirm",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        }
+      ],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "message": "Buy crypto initiated successfully",
+          "data": {
+            "reference": "QDX-<uuid 3>",
+            "type": "BUY_CRYPTO",
+            "status": "PENDING",
+            "fiatAmount": "6000.50",
+            "fiatCurrency": "NGN",
+            "fee": "50",
+            "cryptoAmount": "3.750313",
+            "cryptoCurrency": "USDT",
+            "cryptoNetwork": "TRON",
+            "rate": null,
+            "createdAt": "<time>",
+            "bankInfo": {
+              "name": "Test Bank",
+              "reference": "PAY-1",
+              "accountName": "Quidax Collections",
+              "accountNumber": "9900112233",
+              "amountExpected": "5050.00"
+            },
+            "settlementAddress": null,
+            "settlementInfo": {
+              "status": "pending",
+              "network": "trc20",
+              "public_id": "<uuid 4>",
+              "reference": "QDX-<uuid 3>",
+              "to_amount": "3.750313",
+              "created_at": "<time>",
+              "updated_at": "<time>",
+              "from_amount": "6000.50",
+              "to_currency": "usdt",
+              "from_currency": "ngn",
+              "blockchain_fee": "0.250",
+              "merchant_reference": "<tcx-buy 2>"
+            },
+            "saleState": null,
+            "amountExpected": "5050.00",
+            "paymentReference": "PAY-1"
+          }
+        }
+      },
+      "notified": [
+        "crypto.buy.initiated"
+      ]
+    },
+    {
+      "name": "buy naming the own wallet address",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/on_ramp_transactions/initiate",
+          "body": {
+            "from_currency": "ngn",
+            "to_currency": "usdt",
+            "from_amount": "5100",
+            "merchant_reference": "<tcx-buy 3>",
+            "customer": {
+              "email": "yc1recorder@e2e.tencoinx.test",
+              "first_name": "E2E",
+              "last_name": "Tester"
+            },
+            "wallet_address": {
+              "address": "<address 1>",
+              "network": "trc20"
+            }
+          },
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/on_ramp_transactions/<tcx-buy 3>/confirm",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        }
+      ],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "message": "Buy crypto initiated successfully",
+          "data": {
+            "reference": "QDX-<uuid 5>",
+            "type": "BUY_CRYPTO",
+            "status": "PENDING",
+            "fiatAmount": "5100.00",
+            "fiatCurrency": "NGN",
+            "fee": "50",
+            "cryptoAmount": "3.1875",
+            "cryptoCurrency": "USDT",
+            "cryptoNetwork": "TRON",
+            "rate": null,
+            "createdAt": "<time>",
+            "bankInfo": {
+              "name": "Test Bank",
+              "reference": "PAY-1",
+              "accountName": "Quidax Collections",
+              "accountNumber": "9900112233",
+              "amountExpected": "5050.00"
+            },
+            "settlementAddress": null,
+            "settlementInfo": {
+              "status": "pending",
+              "network": "trc20",
+              "public_id": "<uuid 6>",
+              "reference": "QDX-<uuid 5>",
+              "to_amount": "3.187500",
+              "created_at": "<time>",
+              "updated_at": "<time>",
+              "from_amount": "5100.00",
+              "to_currency": "usdt",
+              "from_currency": "ngn",
+              "blockchain_fee": "0.250",
+              "merchant_reference": "<tcx-buy 3>"
+            },
+            "saleState": null,
+            "amountExpected": "5050.00",
+            "paymentReference": "PAY-1"
+          }
+        }
+      },
+      "notified": [
+        "crypto.buy.initiated"
+      ]
+    },
+    {
+      "name": "buy to another address",
+      "requests": [],
+      "answer": {
+        "status": 400,
+        "body": {
+          "statusCode": 400,
+          "timestamp": "<time>",
+          "path": "/api/crypto/buy",
+          "message": "Crypto you buy is delivered to your own TenCoinX wallet on this network only. To send crypto to another address, buy it first, then withdraw it."
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "buy below the minimum",
+      "requests": [],
+      "answer": {
+        "status": 400,
+        "body": {
+          "statusCode": 400,
+          "timestamp": "<time>",
+          "path": "/api/crypto/buy",
+          "message": "Amount must be between 2,500 NGN and 5,000,000 NGN."
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "buy quote in another currency",
+      "requests": [],
+      "answer": {
+        "status": 400,
+        "body": {
+          "statusCode": 400,
+          "timestamp": "<time>",
+          "path": "/api/crypto/trade-quote",
+          "message": "Trades are priced in your wallet currency (NGN)"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "buy quote priced in crypto",
+      "requests": [],
+      "answer": {
+        "status": 400,
+        "body": {
+          "statusCode": 400,
+          "timestamp": "<time>",
+          "path": "/api/crypto/trade-quote",
+          "message": "Quidax buy quotes require a fiat amount and sell quotes require a crypto amount"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "buy quote without a network",
+      "requests": [],
+      "answer": {
+        "status": 400,
+        "body": {
+          "statusCode": 400,
+          "timestamp": "<time>",
+          "path": "/api/crypto/trade-quote",
+          "message": "Network is required for a Quidax quote"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "buy by an unverified customer",
+      "requests": [],
+      "answer": {
+        "status": 400,
+        "body": {
+          "statusCode": 400,
+          "timestamp": "<time>",
+          "path": "/api/crypto/buy",
+          "message": "Verify your identity before buying crypto"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "buy quote by an unverified customer",
+      "requests": [],
+      "answer": {
+        "status": 400,
+        "body": {
+          "statusCode": 400,
+          "timestamp": "<time>",
+          "path": "/api/crypto/trade-quote",
+          "message": "Verify your identity before buying crypto"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "buy on a network Quidax does not trade",
+      "requests": [],
+      "answer": {
+        "status": 400,
+        "body": {
+          "statusCode": 400,
+          "timestamp": "<time>",
+          "path": "/api/crypto/buy",
+          "message": "The lisk network is not supported by Quidax"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "buy: initiate times out",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/on_ramp_transactions/initiate",
+          "body": {
+            "from_currency": "ngn",
+            "to_currency": "usdt",
+            "from_amount": "5200",
+            "merchant_reference": "<tcx-buy 4>",
+            "customer": {
+              "email": "yc1recorder@e2e.tencoinx.test",
+              "first_name": "E2E",
+              "last_name": "Tester"
+            },
+            "wallet_address": {
+              "address": "<address 1>",
+              "network": "trc20"
+            }
+          },
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        }
+      ],
+      "answer": {
+        "status": 502,
+        "body": {
+          "statusCode": 502,
+          "timestamp": "<time>",
+          "path": "/api/crypto/buy",
+          "message": "Our trading partner could not process this request. Please try again shortly."
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "buy: initiate is refused",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/on_ramp_transactions/initiate",
+          "body": {
+            "from_currency": "ngn",
+            "to_currency": "usdt",
+            "from_amount": "5200",
+            "merchant_reference": "<tcx-buy 5>",
+            "customer": {
+              "email": "yc1recorder@e2e.tencoinx.test",
+              "first_name": "E2E",
+              "last_name": "Tester"
+            },
+            "wallet_address": {
+              "address": "<address 1>",
+              "network": "trc20"
+            }
+          },
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        }
+      ],
+      "answer": {
+        "status": 502,
+        "body": {
+          "statusCode": 502,
+          "timestamp": "<time>",
+          "path": "/api/crypto/buy",
+          "message": "Our trading partner could not process this request. Please try again shortly."
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "buy: confirm times out",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/on_ramp_transactions/initiate",
+          "body": {
+            "from_currency": "ngn",
+            "to_currency": "usdt",
+            "from_amount": "5300",
+            "merchant_reference": "<tcx-buy 6>",
+            "customer": {
+              "email": "yc1recorder@e2e.tencoinx.test",
+              "first_name": "E2E",
+              "last_name": "Tester"
+            },
+            "wallet_address": {
+              "address": "<address 1>",
+              "network": "trc20"
+            }
+          },
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/on_ramp_transactions/<tcx-buy 6>/confirm",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        }
+      ],
+      "answer": {
+        "status": 502,
+        "body": {
+          "statusCode": 502,
+          "timestamp": "<time>",
+          "path": "/api/crypto/buy",
+          "message": "Our trading partner could not process this request. Please try again shortly."
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "buy quote: initiate times out",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/on_ramp_transactions/initiate",
+          "body": {
+            "from_currency": "ngn",
+            "to_currency": "usdt",
+            "from_amount": "5400",
+            "merchant_reference": "<tcx-buy 7>",
+            "customer": {
+              "email": "yc1recorder@e2e.tencoinx.test",
+              "first_name": "E2E",
+              "last_name": "Tester"
+            },
+            "wallet_address": {
+              "address": "<address 1>",
+              "network": "trc20"
+            }
+          },
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        }
+      ],
+      "answer": {
+        "status": 502,
+        "body": {
+          "statusCode": 502,
+          "timestamp": "<time>",
+          "path": "/api/crypto/trade-quote",
+          "message": "Our trading partner could not process this request. Please try again shortly."
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "sell quote places no order",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/merchants/purchase_quotes/sell?token=usdt&currency=ngn&token_amount=15&token_network=trc20",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        }
+      ],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "data": {
+            "action": "sell",
+            "token": "USDT",
+            "network": "tron",
+            "fiatCurrency": "NGN",
+            "exchangeRate": null,
+            "rateId": null,
+            "tokenUsdPrice": null,
+            "tokenPriceInLocal": null,
+            "fiatAmount": 23200.75,
+            "cryptoAmount": 15,
+            "total": 23200.75,
+            "netReceived": 23200.75,
+            "merchantReference": null,
+            "fiatAmountExact": "23200.75",
+            "cryptoAmountExact": "15",
+            "indicative": true,
+            "priceTolerancePercent": "1.5",
+            "minFiatAmount": "22852.73"
+          }
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "sell quote times out",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/merchants/purchase_quotes/sell?token=usdt&currency=ngn&token_amount=15&token_network=trc20",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        }
+      ],
+      "answer": {
+        "status": 502,
+        "body": {
+          "statusCode": 502,
+          "timestamp": "<time>",
+          "path": "/api/crypto/trade-quote",
+          "message": "Our trading partner could not process this request. Please try again shortly."
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "sell",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/merchants/custodial/banks?country=NG",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/off_ramp_transactions/initiate",
+          "body": {
+            "from_currency": "usdt",
+            "to_currency": "ngn",
+            "from_amount": "15",
+            "network": "trc20",
+            "customer": {
+              "email": "yc1recorder@e2e.tencoinx.test",
+              "first_name": "E2E",
+              "last_name": "Tester"
+            },
+            "merchant_reference": "<tcx-sell 1>"
+          },
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/off_ramp_transactions/<tcx-sell 1>/bank_account",
+          "body": {
+            "currency_code": "ngn",
+            "bank_code": "058",
+            "account_number": "0123456789"
+          },
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/off_ramp_transactions/<tcx-sell 1>/confirm",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        }
+      ],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "message": "Sell crypto initiated successfully",
+          "data": {
+            "reference": "QDX-<uuid 7>",
+            "type": "SELL_CRYPTO",
+            "status": "PENDING",
+            "fiatAmount": "23250.50",
+            "fiatCurrency": "NGN",
+            "fee": "0",
+            "cryptoAmount": "15",
+            "cryptoCurrency": "USDT",
+            "cryptoNetwork": "TRON",
+            "rate": null,
+            "createdAt": "<time>",
+            "bankInfo": {
+              "status": "active",
+              "metadata": {
+                "bank_code": "058",
+                "account_name": "E2E Tester",
+                "account_number": "******6789"
+              },
+              "bank_name": "Test Bank",
+              "public_id": "<uuid 8>"
+            },
+            "settlementAddress": "TQuidaxSettlementAddr",
+            "settlementInfo": {
+              "tag": null,
+              "status": "pending",
+              "address": "TQuidaxSettlementAddr",
+              "network": "trc20",
+              "currency": "usdt",
+              "public_id": "<uuid 9>",
+              "reference": "QDX-<uuid 7>",
+              "to_amount": "23250.50",
+              "created_at": "<time>",
+              "updated_at": "<time>",
+              "from_amount": "15.00",
+              "to_currency": "ngn",
+              "addressStatus": "assigned",
+              "from_currency": "usdt",
+              "blockchain_fee": "0.250",
+              "merchant_reference": "<tcx-sell 1>"
+            },
+            "saleState": "SENDING",
+            "settlementNetwork": "trc20",
+            "destinationTag": null,
+            "sendAmount": "16",
+            "networkFee": "1",
+            "needsReview": false
+          }
+        }
+      },
+      "notified": [
+        "crypto.sell.initiated"
+      ]
+    },
+    {
+      "name": "the same sell key again replays",
+      "requests": [],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "message": "Sell crypto initiated successfully",
+          "data": {
+            "reference": "QDX-<uuid 7>",
+            "type": "SELL_CRYPTO",
+            "status": "PENDING",
+            "fiatAmount": "23250.50",
+            "fiatCurrency": "NGN",
+            "fee": "0",
+            "cryptoAmount": "15",
+            "cryptoCurrency": "USDT",
+            "cryptoNetwork": "TRON",
+            "rate": null,
+            "createdAt": "<time>",
+            "bankInfo": {
+              "status": "active",
+              "metadata": {
+                "bank_code": "058",
+                "account_name": "E2E Tester",
+                "account_number": "******6789"
+              },
+              "bank_name": "Test Bank",
+              "public_id": "<uuid 8>"
+            },
+            "settlementAddress": "TQuidaxSettlementAddr",
+            "settlementInfo": {
+              "tag": null,
+              "status": "pending",
+              "address": "TQuidaxSettlementAddr",
+              "network": "trc20",
+              "currency": "usdt",
+              "public_id": "<uuid 9>",
+              "reference": "QDX-<uuid 7>",
+              "to_amount": "23250.50",
+              "created_at": "<time>",
+              "updated_at": "<time>",
+              "from_amount": "15.00",
+              "to_currency": "ngn",
+              "addressStatus": "assigned",
+              "from_currency": "usdt",
+              "blockchain_fee": "0.250",
+              "merchant_reference": "<tcx-sell 1>"
+            },
+            "saleState": "SENDING",
+            "settlementNetwork": "trc20",
+            "destinationTag": null,
+            "sendAmount": "16",
+            "networkFee": "1",
+            "needsReview": false
+          }
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "sell without a price floor",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/merchants/custodial/banks?country=NG",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/off_ramp_transactions/initiate",
+          "body": {
+            "from_currency": "usdt",
+            "to_currency": "ngn",
+            "from_amount": "20",
+            "network": "trc20",
+            "customer": {
+              "email": "yc1recorder@e2e.tencoinx.test",
+              "first_name": "E2E",
+              "last_name": "Tester"
+            },
+            "merchant_reference": "<tcx-sell 2>"
+          },
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/off_ramp_transactions/<tcx-sell 2>/bank_account",
+          "body": {
+            "currency_code": "ngn",
+            "bank_code": "058",
+            "account_number": "0123456789"
+          },
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/off_ramp_transactions/<tcx-sell 2>/confirm",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        }
+      ],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "message": "Sell crypto initiated successfully",
+          "data": {
+            "reference": "QDX-<uuid 10>",
+            "type": "SELL_CRYPTO",
+            "status": "PENDING",
+            "fiatAmount": "31000.50",
+            "fiatCurrency": "NGN",
+            "fee": "0",
+            "cryptoAmount": "20",
+            "cryptoCurrency": "USDT",
+            "cryptoNetwork": "TRON",
+            "rate": null,
+            "createdAt": "<time>",
+            "bankInfo": {
+              "status": "active",
+              "metadata": {
+                "bank_code": "058",
+                "account_name": "E2E Tester",
+                "account_number": "******6789"
+              },
+              "bank_name": "Test Bank",
+              "public_id": "<uuid 11>"
+            },
+            "settlementAddress": "TQuidaxSettlementAddr",
+            "settlementInfo": {
+              "tag": null,
+              "status": "pending",
+              "address": "TQuidaxSettlementAddr",
+              "network": "trc20",
+              "currency": "usdt",
+              "public_id": "<uuid 12>",
+              "reference": "QDX-<uuid 10>",
+              "to_amount": "31000.50",
+              "created_at": "<time>",
+              "updated_at": "<time>",
+              "from_amount": "20.00",
+              "to_currency": "ngn",
+              "addressStatus": "assigned",
+              "from_currency": "usdt",
+              "blockchain_fee": "0.250",
+              "merchant_reference": "<tcx-sell 2>"
+            },
+            "saleState": "SENDING",
+            "settlementNetwork": "trc20",
+            "destinationTag": null,
+            "sendAmount": "21",
+            "networkFee": "1",
+            "needsReview": false
+          }
+        }
+      },
+      "notified": [
+        "crypto.sell.initiated"
+      ]
+    },
+    {
+      "name": "sell below the price floor",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/merchants/custodial/banks?country=NG",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/off_ramp_transactions/initiate",
+          "body": {
+            "from_currency": "usdt",
+            "to_currency": "ngn",
+            "from_amount": "15",
+            "network": "trc20",
+            "customer": {
+              "email": "yc1recorder@e2e.tencoinx.test",
+              "first_name": "E2E",
+              "last_name": "Tester"
+            },
+            "merchant_reference": "<tcx-sell 3>"
+          },
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/off_ramp_transactions/<tcx-sell 3>/bank_account",
+          "body": {
+            "currency_code": "ngn",
+            "bank_code": "058",
+            "account_number": "0123456789"
+          },
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/off_ramp_transactions/<tcx-sell 3>/confirm",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        }
+      ],
+      "answer": {
+        "status": 409,
+        "body": {
+          "statusCode": 409,
+          "timestamp": "<time>",
+          "path": "/api/crypto/sell",
+          "message": "The price moved: this sale would now pay 23250.50 NGN, below your minimum of 99999999.00 NGN. Get a new quote and try again."
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "sell: the bank list times out",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/merchants/custodial/banks?country=NG",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        }
+      ],
+      "answer": {
+        "status": 502,
+        "body": {
+          "statusCode": 502,
+          "timestamp": "<time>",
+          "path": "/api/crypto/sell",
+          "message": "Our trading partner could not process this request. Please try again shortly."
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "sell: initiate times out",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/merchants/custodial/banks?country=NG",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/off_ramp_transactions/initiate",
+          "body": {
+            "from_currency": "usdt",
+            "to_currency": "ngn",
+            "from_amount": "15",
+            "network": "trc20",
+            "customer": {
+              "email": "yc1recorder@e2e.tencoinx.test",
+              "first_name": "E2E",
+              "last_name": "Tester"
+            },
+            "merchant_reference": "<tcx-sell 4>"
+          },
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        }
+      ],
+      "answer": {
+        "status": 502,
+        "body": {
+          "statusCode": 502,
+          "timestamp": "<time>",
+          "path": "/api/crypto/sell",
+          "message": "Our trading partner could not process this request. Please try again shortly."
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "sell: initiate is refused",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/merchants/custodial/banks?country=NG",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/off_ramp_transactions/initiate",
+          "body": {
+            "from_currency": "usdt",
+            "to_currency": "ngn",
+            "from_amount": "15",
+            "network": "trc20",
+            "customer": {
+              "email": "yc1recorder@e2e.tencoinx.test",
+              "first_name": "E2E",
+              "last_name": "Tester"
+            },
+            "merchant_reference": "<tcx-sell 5>"
+          },
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        }
+      ],
+      "answer": {
+        "status": 502,
+        "body": {
+          "statusCode": 502,
+          "timestamp": "<time>",
+          "path": "/api/crypto/sell",
+          "message": "Our trading partner could not process this request. Please try again shortly."
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "sell: Quidax refuses the account name",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/merchants/custodial/banks?country=NG",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/off_ramp_transactions/initiate",
+          "body": {
+            "from_currency": "usdt",
+            "to_currency": "ngn",
+            "from_amount": "15",
+            "network": "trc20",
+            "customer": {
+              "email": "yc1recorder@e2e.tencoinx.test",
+              "first_name": "E2E",
+              "last_name": "Tester"
+            },
+            "merchant_reference": "<tcx-sell 6>"
+          },
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/off_ramp_transactions/<tcx-sell 6>/bank_account",
+          "body": {
+            "currency_code": "ngn",
+            "bank_code": "058",
+            "account_number": "0123456789"
+          },
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        }
+      ],
+      "answer": {
+        "status": 400,
+        "body": {
+          "statusCode": 400,
+          "timestamp": "<time>",
+          "path": "/api/crypto/sell",
+          "message": "The name on this bank account does not match your verified name. Choose an account in your own name."
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "sell: Quidax resolves another name",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/merchants/custodial/banks?country=NG",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/off_ramp_transactions/initiate",
+          "body": {
+            "from_currency": "usdt",
+            "to_currency": "ngn",
+            "from_amount": "15",
+            "network": "trc20",
+            "customer": {
+              "email": "yc1recorder@e2e.tencoinx.test",
+              "first_name": "E2E",
+              "last_name": "Tester"
+            },
+            "merchant_reference": "<tcx-sell 7>"
+          },
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/off_ramp_transactions/<tcx-sell 7>/bank_account",
+          "body": {
+            "currency_code": "ngn",
+            "bank_code": "058",
+            "account_number": "0123456789"
+          },
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        }
+      ],
+      "answer": {
+        "status": 400,
+        "body": {
+          "statusCode": 400,
+          "timestamp": "<time>",
+          "path": "/api/crypto/sell",
+          "message": "The name on this bank account does not match your verified name. Choose an account in your own name."
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "sell: confirm times out",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/merchants/custodial/banks?country=NG",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/off_ramp_transactions/initiate",
+          "body": {
+            "from_currency": "usdt",
+            "to_currency": "ngn",
+            "from_amount": "15",
+            "network": "trc20",
+            "customer": {
+              "email": "yc1recorder@e2e.tencoinx.test",
+              "first_name": "E2E",
+              "last_name": "Tester"
+            },
+            "merchant_reference": "<tcx-sell 8>"
+          },
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/off_ramp_transactions/<tcx-sell 8>/bank_account",
+          "body": {
+            "currency_code": "ngn",
+            "bank_code": "058",
+            "account_number": "0123456789"
+          },
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/merchants/custodial/off_ramp_transactions/<tcx-sell 8>/confirm",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": null
+        }
+      ],
+      "answer": {
+        "status": 502,
+        "body": {
+          "statusCode": 502,
+          "timestamp": "<time>",
+          "path": "/api/crypto/sell",
+          "message": "Our trading partner could not process this request. Please try again shortly."
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "buy webhook",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/merchants/on_ramp_transaction/<tcx-buy 1>",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": 7000
+        }
+      ],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "message": "Webhook processed successfully",
+          "status": "PROCESSING"
+        }
+      },
+      "notified": [
+        "crypto.buy.processing"
+      ]
+    },
+    {
+      "name": "the same buy webhook again",
+      "requests": [],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "message": "Webhook already processed"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "buy webhook: the fetch times out",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/merchants/on_ramp_transaction/<tcx-buy 1>",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": 7000
+        }
+      ],
+      "answer": {
+        "status": 503,
+        "body": {
+          "statusCode": 503,
+          "timestamp": "<time>",
+          "path": "/api/webhooks/quidax",
+          "message": "Could not confirm this order with Quidax yet; please retry"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "buy webhook: completed",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/merchants/on_ramp_transaction/<tcx-buy 1>",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": 7000
+        }
+      ],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "message": "Webhook processed successfully",
+          "status": "COMPLETED"
+        }
+      },
+      "notified": [
+        "crypto.buy.completed"
+      ]
+    },
+    {
+      "name": "sell webhook",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/merchants/off_ramp_transaction/<tcx-sell 1>",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": 7000
+        }
+      ],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "message": "Webhook processed successfully",
+          "status": "PROCESSING"
+        }
+      },
+      "notified": [
+        "crypto.sell.processing"
+      ]
+    },
+    {
+      "name": "a sell webhook for nobody",
+      "requests": [],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "message": "Event ignored: no matching order"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "a webhook we do not act on",
+      "requests": [],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "message": "Event ignored",
+          "event": "wallet.updated"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "requery: unclear answers",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/merchants/on_ramp_transaction/<tcx-buy 2>",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": 7000
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/merchants/off_ramp_transaction/<tcx-sell 1>",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": 7000
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/merchants/off_ramp_transaction/<tcx-sell 2>",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": 7000
+        }
+      ],
+      "answer": {
+        "ran": true,
+        "fiat": {},
+        "crypto": {},
+        "buy": {
+          "left-unclear": 1
+        },
+        "sale": {
+          "left-unclear": 1,
+          "left-open": 1
+        },
+        "charge": {},
+        "stopped": null
+      },
+      "notified": []
+    },
+    {
+      "name": "requery: settled",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/merchants/on_ramp_transaction/<tcx-buy 2>",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": 7000
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/merchants/off_ramp_transaction/<tcx-sell 1>",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": 7000
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/merchants/off_ramp_transaction/<tcx-sell 2>",
+          "body": null,
+          "headers": [
+            "accept",
+            "content-type",
+            "x-private-key"
+          ],
+          "timeout": 7000
+        }
+      ],
+      "answer": {
+        "ran": true,
+        "fiat": {},
+        "crypto": {},
+        "buy": {
+          "cancelled": 1
+        },
+        "sale": {
+          "completed": 1,
+          "left-needs-review": 1
+        },
+        "charge": {},
+        "stopped": null
+      },
+      "notified": [
+        "crypto.buy.cancelled",
+        "crypto.sell.completed"
+      ]
+    },
+    {
+      "name": "trade history",
+      "requests": [],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "data": {
+            "items": [
+              {
+                "id": "<uuid 13>",
+                "refId": "QDX-<uuid 5>",
+                "reference": "QDX-<uuid 5>",
+                "type": "buy",
+                "txType": "incoming",
+                "icon": "buy",
+                "title": "Bought USDT",
+                "sub": "3.1875 USDT @ NGN null",
+                "status": "pending",
+                "statusLabel": "PENDING",
+                "amount": "3.1875",
+                "amountLocal": "5100.00",
+                "totalAmount": "5100.00",
+                "fee": "50",
+                "direction": "credit",
+                "currency": "USDT",
+                "symbol": "USDT",
+                "tokenSymbol": "USDT",
+                "tokenName": "USDT",
+                "blockchain": "TRON",
+                "network": "TRON",
+                "fromAddress": "<address 1>",
+                "toAddress": "<address 1>",
+                "formattedAmount": "+3.1875 USDT",
+                "createdAt": "<time>",
+                "rate": null,
+                "cryptoUsdPrice": null,
+                "fiatCurrency": "NGN",
+                "fiatAmount": "5100.00",
+                "cryptoAmount": "3.1875",
+                "cryptoCurrency": "USDT",
+                "saleState": null
+              },
+              {
+                "id": "<uuid 14>",
+                "refId": "QDX-<uuid 1>",
+                "reference": "QDX-<uuid 1>",
+                "type": "buy",
+                "txType": "incoming",
+                "icon": "buy",
+                "title": "Bought USDT",
+                "sub": "3.125 USDT @ NGN null",
+                "status": "completed",
+                "statusLabel": "COMPLETED",
+                "amount": "3.125",
+                "amountLocal": "5000.00",
+                "totalAmount": "5000.00",
+                "fee": "50",
+                "direction": "credit",
+                "currency": "USDT",
+                "symbol": "USDT",
+                "tokenSymbol": "USDT",
+                "tokenName": "USDT",
+                "blockchain": "TRON",
+                "network": "TRON",
+                "fromAddress": "<address 1>",
+                "toAddress": "<address 1>",
+                "formattedAmount": "+3.125 USDT",
+                "createdAt": "<time>",
+                "rate": null,
+                "cryptoUsdPrice": null,
+                "fiatCurrency": "NGN",
+                "fiatAmount": "5000.00",
+                "cryptoAmount": "3.125",
+                "cryptoCurrency": "USDT",
+                "saleState": null
+              },
+              {
+                "id": "<uuid 15>",
+                "refId": "QDX-<uuid 10>",
+                "reference": "QDX-<uuid 10>",
+                "type": "sell",
+                "txType": "outgoing",
+                "icon": "sell",
+                "title": "Sold USDT",
+                "sub": "20 USDT @ NGN null",
+                "status": "processing",
+                "statusLabel": "PROCESSING",
+                "amount": "20",
+                "amountLocal": "31000.50",
+                "totalAmount": "31000.50",
+                "fee": "0",
+                "direction": "debit",
+                "currency": "USDT",
+                "symbol": "USDT",
+                "tokenSymbol": "USDT",
+                "tokenName": "USDT",
+                "blockchain": "TRON",
+                "network": "TRON",
+                "fromAddress": "TQuidaxSettlementAddr",
+                "toAddress": "TQuidaxSettlementAddr",
+                "formattedAmount": "-20 USDT",
+                "createdAt": "<time>",
+                "rate": null,
+                "cryptoUsdPrice": "1",
+                "fiatCurrency": "NGN",
+                "fiatAmount": "31000.50",
+                "cryptoAmount": "20",
+                "cryptoCurrency": "USDT",
+                "saleState": "NEEDS_ATTENTION"
+              },
+              {
+                "id": "<uuid 16>",
+                "refId": "QDX-<uuid 7>",
+                "reference": "QDX-<uuid 7>",
+                "type": "sell",
+                "txType": "outgoing",
+                "icon": "sell",
+                "title": "Sold USDT",
+                "sub": "15 USDT @ NGN null",
+                "status": "completed",
+                "statusLabel": "COMPLETED",
+                "amount": "15",
+                "amountLocal": "23250.50",
+                "totalAmount": "23250.50",
+                "fee": "0",
+                "direction": "debit",
+                "currency": "USDT",
+                "symbol": "USDT",
+                "tokenSymbol": "USDT",
+                "tokenName": "USDT",
+                "blockchain": "TRON",
+                "network": "TRON",
+                "fromAddress": "TQuidaxSettlementAddr",
+                "toAddress": "TQuidaxSettlementAddr",
+                "formattedAmount": "-15 USDT",
+                "createdAt": "<time>",
+                "rate": null,
+                "cryptoUsdPrice": "1",
+                "fiatCurrency": "NGN",
+                "fiatAmount": "23250.50",
+                "cryptoAmount": "15",
+                "cryptoCurrency": "USDT",
+                "saleState": "PAID_OUT"
+              },
+              {
+                "id": "<uuid 17>",
+                "refId": "QDX-<uuid 3>",
+                "reference": "QDX-<uuid 3>",
+                "type": "buy",
+                "txType": "incoming",
+                "icon": "buy",
+                "title": "Bought USDT",
+                "sub": "3.750313 USDT @ NGN null",
+                "status": "cancelled",
+                "statusLabel": "CANCELLED",
+                "amount": "3.750313",
+                "amountLocal": "6000.50",
+                "totalAmount": "6000.50",
+                "fee": "50",
+                "direction": "credit",
+                "currency": "USDT",
+                "symbol": "USDT",
+                "tokenSymbol": "USDT",
+                "tokenName": "USDT",
+                "blockchain": "TRON",
+                "network": "TRON",
+                "fromAddress": "<address 1>",
+                "toAddress": "<address 1>",
+                "formattedAmount": "+3.750313 USDT",
+                "createdAt": "<time>",
+                "rate": null,
+                "cryptoUsdPrice": null,
+                "fiatCurrency": "NGN",
+                "fiatAmount": "6000.50",
+                "cryptoAmount": "3.750313",
+                "cryptoCurrency": "USDT",
+                "saleState": null
+              }
+            ],
+            "total": 5,
+            "page": 1,
+            "limit": 50,
+            "totalPages": 1,
+            "analytics": {
+              "totalSent": 10100,
+              "totalReceived": 54251,
+              "netFlow": 44151,
+              "txCount": 4,
+              "currency": "NGN",
+              "byCurrency": {
+                "NGN": {
+                  "sent": "10100",
+                  "received": "54251",
+                  "net": "44151",
+                  "count": 4
+                }
+              }
+            }
+          }
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "sale status",
+      "requests": [],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "data": {
+            "reference": "QDX-<uuid 7>",
+            "type": "SELL_CRYPTO",
+            "status": "COMPLETED",
+            "fiatAmount": "23250.50",
+            "fiatCurrency": "NGN",
+            "fee": "0",
+            "cryptoAmount": "15",
+            "cryptoCurrency": "USDT",
+            "cryptoNetwork": "TRON",
+            "rate": null,
+            "createdAt": "<time>",
+            "bankInfo": {
+              "status": "active",
+              "metadata": {
+                "bank_code": "058",
+                "account_name": "E2E Tester",
+                "account_number": "******6789"
+              },
+              "bank_name": "Test Bank",
+              "public_id": "<uuid 8>"
+            },
+            "settlementAddress": "TQuidaxSettlementAddr",
+            "settlementInfo": {
+              "tag": null,
+              "status": "pending",
+              "address": "TQuidaxSettlementAddr",
+              "network": "trc20",
+              "currency": "usdt",
+              "public_id": "<uuid 9>",
+              "reference": "QDX-<uuid 7>",
+              "to_amount": "23250.50",
+              "created_at": "<time>",
+              "updated_at": "<time>",
+              "from_amount": "15.00",
+              "to_currency": "ngn",
+              "addressStatus": "assigned",
+              "from_currency": "usdt",
+              "blockchain_fee": "0.250",
+              "merchant_reference": "<tcx-sell 1>"
+            },
+            "saleState": "PAID_OUT",
+            "settlementNetwork": "trc20",
+            "destinationTag": null,
+            "sendAmount": "16",
+            "networkFee": "1",
+            "needsReview": false
+          }
+        }
+      },
+      "notified": []
+    }
+  ],
+  "stored": {
+    "trades": [
+      {
+        "id": "<uuid 14>",
+        "reference": "QDX-<uuid 1>",
+        "sequenceId": "<tcx-buy 1>",
+        "provider": "QUIDAX",
+        "transactionId": "<uuid 2>",
+        "transactionGroupReference": "<tcx-buy 8>",
+        "type": "BUY_CRYPTO",
+        "status": "COMPLETED",
+        "fiatAmount": "5000",
+        "fiatCurrency": "NGN",
+        "fee": "50",
+        "totalFeeUSD": "0",
+        "networkFee": "0",
+        "networkFeeUSD": "0",
+        "platformFee": "0",
+        "platformFeeUSD": "0",
+        "cryptoAmount": "3.125",
+        "cryptoCurrency": "USDT",
+        "cryptoNetwork": "TRON",
+        "channelId": null,
+        "networkId": null,
+        "walletAddress": "<address 1>",
+        "settlementAddress": null,
+        "rate": null,
+        "rateTicker": null,
+        "cryptoUsdPrice": null,
+        "paymentMethod": "BANK_TRANSFER",
+        "bankInfo": {
+          "name": "Test Bank",
+          "reference": "PAY-1",
+          "accountName": "Quidax Collections",
+          "accountNumber": "9900112233",
+          "amountExpected": "5050.00"
+        },
+        "settlementInfo": {
+          "status": "pending",
+          "public_id": "<uuid 2>",
+          "reference": "QDX-<uuid 1>",
+          "to_amount": "3.125",
+          "from_amount": "5000",
+          "to_currency": "usdt",
+          "from_currency": "ngn",
+          "blockchain_fee": "0.25",
+          "merchant_reference": "<tcx-buy 1>"
+        },
+        "fiatRequest": null,
+        "fiatResponse": {
+          "vat": "3.75",
+          "amount": "5000.00",
+          "bank_name": "Test Bank",
+          "public_id": "<uuid 2>",
+          "reference": "PAY-1",
+          "created_at": "<time>",
+          "updated_at": "<time>",
+          "account_name": "Quidax Collections",
+          "processor_fee": "50.0",
+          "account_number": "9900112233",
+          "amount_expected": "5050.00"
+        },
+        "cryptoRequest": null,
+        "cryptoResponse": {
+          "status": "completed",
+          "fiatDeposit": {
+            "amount": "5050",
+            "status": "completed"
+          },
+          "cryptoPayout": {
+            "amount": "3.125",
+            "status": "completed",
+            "transactionHash": "0xpaid"
+          }
+        },
+        "tradeResponse": {
+          "confirm": {
+            "vat": "3.75",
+            "amount": "5000.00",
+            "bank_name": "Test Bank",
+            "public_id": "<uuid 2>",
+            "reference": "PAY-1",
+            "created_at": "<time>",
+            "updated_at": "<time>",
+            "account_name": "Quidax Collections",
+            "processor_fee": "50.0",
+            "account_number": "9900112233",
+            "amount_expected": "5050.00"
+          },
+          "initiate": {
+            "data": {
+              "status": "pending",
+              "public_id": "<uuid 2>",
+              "reference": "QDX-<uuid 1>",
+              "to_amount": "3.125",
+              "from_amount": "5000",
+              "to_currency": "usdt",
+              "from_currency": "ngn",
+              "blockchain_fee": "0.25",
+              "merchant_reference": "<tcx-buy 1>"
+            },
+            "status": "ok",
+            "message": "Transaction quote retrieved"
+          }
+        },
+        "metaData": null,
+        "completed": true,
+        "completedAt": "<time>",
+        "providerStatus": "completed",
+        "providerSyncedAt": "<time>",
+        "providerFinalStatus": null,
+        "saleReopenedAt": null,
+        "reconcileAttempts": 0,
+        "nextReconcileAt": "<time>",
+        "needsReview": false,
+        "reviewReason": null,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 18>",
+        "saleState": null,
+        "cryptoSendAmount": null,
+        "cryptoTransactionId": null,
+        "payoutAccountId": null
+      },
+      {
+        "id": "<uuid 17>",
+        "reference": "QDX-<uuid 3>",
+        "sequenceId": "<tcx-buy 2>",
+        "provider": "QUIDAX",
+        "transactionId": "<uuid 4>",
+        "transactionGroupReference": "<tcx-buy 2>",
+        "type": "BUY_CRYPTO",
+        "status": "CANCELLED",
+        "fiatAmount": "6000.5",
+        "fiatCurrency": "NGN",
+        "fee": "50",
+        "totalFeeUSD": "0",
+        "networkFee": "0",
+        "networkFeeUSD": "0",
+        "platformFee": "0",
+        "platformFeeUSD": "0",
+        "cryptoAmount": "3.750313",
+        "cryptoCurrency": "USDT",
+        "cryptoNetwork": "TRON",
+        "channelId": null,
+        "networkId": null,
+        "walletAddress": "<address 1>",
+        "settlementAddress": null,
+        "rate": null,
+        "rateTicker": null,
+        "cryptoUsdPrice": null,
+        "paymentMethod": "BANK_TRANSFER",
+        "bankInfo": {
+          "name": "Test Bank",
+          "reference": "PAY-1",
+          "accountName": "Quidax Collections",
+          "accountNumber": "9900112233",
+          "amountExpected": "5050.00"
+        },
+        "settlementInfo": {
+          "status": "pending",
+          "network": "trc20",
+          "public_id": "<uuid 4>",
+          "reference": "QDX-<uuid 3>",
+          "to_amount": "3.750313",
+          "created_at": "<time>",
+          "updated_at": "<time>",
+          "from_amount": "6000.50",
+          "to_currency": "usdt",
+          "from_currency": "ngn",
+          "blockchain_fee": "0.250",
+          "merchant_reference": "<tcx-buy 2>"
+        },
+        "fiatRequest": null,
+        "fiatResponse": {
+          "vat": "3.75",
+          "amount": "6000.50",
+          "bank_name": "Test Bank",
+          "public_id": "<uuid 4>",
+          "reference": "PAY-1",
+          "created_at": "<time>",
+          "updated_at": "<time>",
+          "account_name": "Quidax Collections",
+          "processor_fee": "50.0",
+          "account_number": "9900112233",
+          "amount_expected": "5050.00"
+        },
+        "cryptoRequest": null,
+        "cryptoResponse": {
+          "status": "account_expired"
+        },
+        "tradeResponse": {
+          "confirm": {
+            "vat": "3.75",
+            "amount": "6000.50",
+            "bank_name": "Test Bank",
+            "public_id": "<uuid 4>",
+            "reference": "PAY-1",
+            "created_at": "<time>",
+            "updated_at": "<time>",
+            "account_name": "Quidax Collections",
+            "processor_fee": "50.0",
+            "account_number": "9900112233",
+            "amount_expected": "5050.00"
+          },
+          "initiate": {
+            "data": {
+              "status": "pending",
+              "network": "trc20",
+              "public_id": "<uuid 4>",
+              "reference": "QDX-<uuid 3>",
+              "to_amount": "3.750313",
+              "created_at": "<time>",
+              "updated_at": "<time>",
+              "from_amount": "6000.50",
+              "to_currency": "usdt",
+              "from_currency": "ngn",
+              "blockchain_fee": "0.250",
+              "merchant_reference": "<tcx-buy 2>"
+            },
+            "status": "ok",
+            "message": "ok"
+          }
+        },
+        "metaData": null,
+        "completed": false,
+        "completedAt": null,
+        "providerStatus": "account_expired",
+        "providerSyncedAt": "<time>",
+        "providerFinalStatus": null,
+        "saleReopenedAt": null,
+        "reconcileAttempts": 1,
+        "nextReconcileAt": "<time>",
+        "needsReview": false,
+        "reviewReason": null,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 18>",
+        "saleState": null,
+        "cryptoSendAmount": null,
+        "cryptoTransactionId": null,
+        "payoutAccountId": null
+      },
+      {
+        "id": "<uuid 13>",
+        "reference": "QDX-<uuid 5>",
+        "sequenceId": "<tcx-buy 3>",
+        "provider": "QUIDAX",
+        "transactionId": "<uuid 6>",
+        "transactionGroupReference": "<tcx-buy 3>",
+        "type": "BUY_CRYPTO",
+        "status": "PENDING",
+        "fiatAmount": "5100",
+        "fiatCurrency": "NGN",
+        "fee": "50",
+        "totalFeeUSD": "0",
+        "networkFee": "0",
+        "networkFeeUSD": "0",
+        "platformFee": "0",
+        "platformFeeUSD": "0",
+        "cryptoAmount": "3.1875",
+        "cryptoCurrency": "USDT",
+        "cryptoNetwork": "TRON",
+        "channelId": null,
+        "networkId": null,
+        "walletAddress": "<address 1>",
+        "settlementAddress": null,
+        "rate": null,
+        "rateTicker": null,
+        "cryptoUsdPrice": null,
+        "paymentMethod": "BANK_TRANSFER",
+        "bankInfo": {
+          "name": "Test Bank",
+          "reference": "PAY-1",
+          "accountName": "Quidax Collections",
+          "accountNumber": "9900112233",
+          "amountExpected": "5050.00"
+        },
+        "settlementInfo": {
+          "status": "pending",
+          "network": "trc20",
+          "public_id": "<uuid 6>",
+          "reference": "QDX-<uuid 5>",
+          "to_amount": "3.187500",
+          "created_at": "<time>",
+          "updated_at": "<time>",
+          "from_amount": "5100.00",
+          "to_currency": "usdt",
+          "from_currency": "ngn",
+          "blockchain_fee": "0.250",
+          "merchant_reference": "<tcx-buy 3>"
+        },
+        "fiatRequest": null,
+        "fiatResponse": {
+          "vat": "3.75",
+          "amount": "5100.00",
+          "bank_name": "Test Bank",
+          "public_id": "<uuid 6>",
+          "reference": "PAY-1",
+          "created_at": "<time>",
+          "updated_at": "<time>",
+          "account_name": "Quidax Collections",
+          "processor_fee": "50.0",
+          "account_number": "9900112233",
+          "amount_expected": "5050.00"
+        },
+        "cryptoRequest": null,
+        "cryptoResponse": null,
+        "tradeResponse": {
+          "confirm": {
+            "vat": "3.75",
+            "amount": "5100.00",
+            "bank_name": "Test Bank",
+            "public_id": "<uuid 6>",
+            "reference": "PAY-1",
+            "created_at": "<time>",
+            "updated_at": "<time>",
+            "account_name": "Quidax Collections",
+            "processor_fee": "50.0",
+            "account_number": "9900112233",
+            "amount_expected": "5050.00"
+          },
+          "initiate": {
+            "data": {
+              "status": "pending",
+              "network": "trc20",
+              "public_id": "<uuid 6>",
+              "reference": "QDX-<uuid 5>",
+              "to_amount": "3.187500",
+              "created_at": "<time>",
+              "updated_at": "<time>",
+              "from_amount": "5100.00",
+              "to_currency": "usdt",
+              "from_currency": "ngn",
+              "blockchain_fee": "0.250",
+              "merchant_reference": "<tcx-buy 3>"
+            },
+            "status": "ok",
+            "message": "ok"
+          }
+        },
+        "metaData": null,
+        "completed": false,
+        "completedAt": null,
+        "providerStatus": null,
+        "providerSyncedAt": null,
+        "providerFinalStatus": null,
+        "saleReopenedAt": null,
+        "reconcileAttempts": 0,
+        "nextReconcileAt": "<time>",
+        "needsReview": false,
+        "reviewReason": null,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 18>",
+        "saleState": null,
+        "cryptoSendAmount": null,
+        "cryptoTransactionId": null,
+        "payoutAccountId": null
+      },
+      {
+        "id": "<uuid 16>",
+        "reference": "QDX-<uuid 7>",
+        "sequenceId": "<tcx-sell 1>",
+        "provider": "QUIDAX",
+        "transactionId": "<uuid 9>",
+        "transactionGroupReference": "<tcx-sell 9>",
+        "type": "SELL_CRYPTO",
+        "status": "COMPLETED",
+        "fiatAmount": "23250.5",
+        "fiatCurrency": "NGN",
+        "fee": "0",
+        "totalFeeUSD": "0",
+        "networkFee": "1",
+        "networkFeeUSD": "1",
+        "platformFee": "0",
+        "platformFeeUSD": "0",
+        "cryptoAmount": "15",
+        "cryptoCurrency": "USDT",
+        "cryptoNetwork": "TRON",
+        "channelId": null,
+        "networkId": null,
+        "walletAddress": "<address 1>",
+        "settlementAddress": "TQuidaxSettlementAddr",
+        "rate": null,
+        "rateTicker": null,
+        "cryptoUsdPrice": "1",
+        "paymentMethod": "BANK_TRANSFER",
+        "bankInfo": {
+          "status": "active",
+          "metadata": {
+            "bank_code": "058",
+            "account_name": "E2E Tester",
+            "account_number": "******6789"
+          },
+          "bank_name": "Test Bank",
+          "public_id": "<uuid 8>"
+        },
+        "settlementInfo": {
+          "tag": null,
+          "status": "pending",
+          "address": "TQuidaxSettlementAddr",
+          "network": "trc20",
+          "currency": "usdt",
+          "public_id": "<uuid 9>",
+          "reference": "QDX-<uuid 7>",
+          "to_amount": "23250.50",
+          "created_at": "<time>",
+          "updated_at": "<time>",
+          "from_amount": "15.00",
+          "to_currency": "ngn",
+          "addressStatus": "assigned",
+          "from_currency": "usdt",
+          "blockchain_fee": "0.250",
+          "merchant_reference": "<tcx-sell 1>"
+        },
+        "fiatRequest": null,
+        "fiatResponse": null,
+        "cryptoRequest": null,
+        "cryptoResponse": {
+          "status": "completed",
+          "fiatPayout": {
+            "amount": "23250.50",
+            "status": "completed",
+            "currency": "ngn"
+          },
+          "cryptoDeposit": {
+            "txid": "0xsold",
+            "amount": "15",
+            "status": "completed"
+          }
+        },
+        "tradeResponse": {
+          "confirm": {
+            "id": "<uuid 19>",
+            "tag": null,
+            "status": "assigned",
+            "address": "TQuidaxSettlementAddr",
+            "network": "trc20",
+            "currency": "usdt"
+          },
+          "initiate": {
+            "status": "pending",
+            "network": "trc20",
+            "public_id": "<uuid 9>",
+            "reference": "QDX-<uuid 7>",
+            "to_amount": "23250.50",
+            "created_at": "<time>",
+            "updated_at": "<time>",
+            "from_amount": "15.00",
+            "to_currency": "ngn",
+            "from_currency": "usdt",
+            "blockchain_fee": "0.250",
+            "merchant_reference": "<tcx-sell 1>"
+          },
+          "bankAccount": {
+            "status": "active",
+            "metadata": {
+              "bank_code": "058",
+              "account_name": "E2E Tester",
+              "account_number": "******6789"
+            },
+            "bank_name": "Test Bank",
+            "public_id": "<uuid 8>"
+          }
+        },
+        "metaData": null,
+        "completed": true,
+        "completedAt": "<time>",
+        "providerStatus": "completed",
+        "providerSyncedAt": "<time>",
+        "providerFinalStatus": "completed",
+        "saleReopenedAt": null,
+        "reconcileAttempts": 1,
+        "nextReconcileAt": "<time>",
+        "needsReview": false,
+        "reviewReason": null,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 18>",
+        "saleState": "PAID_OUT",
+        "cryptoSendAmount": "16",
+        "cryptoTransactionId": "<uuid 20>",
+        "payoutAccountId": "<uuid 21>"
+      },
+      {
+        "id": "<uuid 15>",
+        "reference": "QDX-<uuid 10>",
+        "sequenceId": "<tcx-sell 2>",
+        "provider": "QUIDAX",
+        "transactionId": "<uuid 12>",
+        "transactionGroupReference": "<tcx-sell 10>",
+        "type": "SELL_CRYPTO",
+        "status": "PROCESSING",
+        "fiatAmount": "31000.5",
+        "fiatCurrency": "NGN",
+        "fee": "0",
+        "totalFeeUSD": "0",
+        "networkFee": "1",
+        "networkFeeUSD": "1",
+        "platformFee": "0",
+        "platformFeeUSD": "0",
+        "cryptoAmount": "20",
+        "cryptoCurrency": "USDT",
+        "cryptoNetwork": "TRON",
+        "channelId": null,
+        "networkId": null,
+        "walletAddress": "<address 1>",
+        "settlementAddress": "TQuidaxSettlementAddr",
+        "rate": null,
+        "rateTicker": null,
+        "cryptoUsdPrice": "1",
+        "paymentMethod": "BANK_TRANSFER",
+        "bankInfo": {
+          "status": "active",
+          "metadata": {
+            "bank_code": "058",
+            "account_name": "E2E Tester",
+            "account_number": "******6789"
+          },
+          "bank_name": "Test Bank",
+          "public_id": "<uuid 11>"
+        },
+        "settlementInfo": {
+          "tag": null,
+          "status": "pending",
+          "address": "TQuidaxSettlementAddr",
+          "network": "trc20",
+          "currency": "usdt",
+          "public_id": "<uuid 12>",
+          "reference": "QDX-<uuid 10>",
+          "to_amount": "31000.50",
+          "created_at": "<time>",
+          "updated_at": "<time>",
+          "from_amount": "20.00",
+          "to_currency": "ngn",
+          "addressStatus": "assigned",
+          "from_currency": "usdt",
+          "blockchain_fee": "0.250",
+          "merchant_reference": "<tcx-sell 2>"
+        },
+        "fiatRequest": null,
+        "fiatResponse": null,
+        "cryptoRequest": null,
+        "cryptoResponse": {
+          "status": "needs_attention",
+          "errorMessage": "The received crypto amount does not match the expected amount."
+        },
+        "tradeResponse": {
+          "confirm": {
+            "id": "<uuid 22>",
+            "tag": null,
+            "status": "assigned",
+            "address": "TQuidaxSettlementAddr",
+            "network": "trc20",
+            "currency": "usdt"
+          },
+          "initiate": {
+            "status": "pending",
+            "network": "trc20",
+            "public_id": "<uuid 12>",
+            "reference": "QDX-<uuid 10>",
+            "to_amount": "31000.50",
+            "created_at": "<time>",
+            "updated_at": "<time>",
+            "from_amount": "20.00",
+            "to_currency": "ngn",
+            "from_currency": "usdt",
+            "blockchain_fee": "0.250",
+            "merchant_reference": "<tcx-sell 2>"
+          },
+          "bankAccount": {
+            "status": "active",
+            "metadata": {
+              "bank_code": "058",
+              "account_name": "E2E Tester",
+              "account_number": "******6789"
+            },
+            "bank_name": "Test Bank",
+            "public_id": "<uuid 11>"
+          }
+        },
+        "metaData": null,
+        "completed": false,
+        "completedAt": null,
+        "providerStatus": "needs_attention",
+        "providerSyncedAt": "<time>",
+        "providerFinalStatus": null,
+        "saleReopenedAt": null,
+        "reconcileAttempts": 1,
+        "nextReconcileAt": "<time>",
+        "needsReview": true,
+        "reviewReason": "provider-needs-attention",
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 18>",
+        "saleState": "NEEDS_ATTENTION",
+        "cryptoSendAmount": "21",
+        "cryptoTransactionId": "<uuid 23>",
+        "payoutAccountId": "<uuid 21>"
+      }
+    ],
+    "quotes": [
+      {
+        "id": "<uuid 24>",
+        "action": "BUY_CRYPTO",
+        "token": "USDT",
+        "network": "tron",
+        "currency": "NGN",
+        "amount": "5000",
+        "walletAddress": "<address 1>",
+        "merchantReference": "<tcx-buy 1>",
+        "providerTransactionId": "<uuid 2>",
+        "providerReference": "QDX-<uuid 1>",
+        "fromCurrency": "ngn",
+        "toCurrency": "usdt",
+        "fromAmount": "5000",
+        "toAmount": "3.125",
+        "status": "pending",
+        "blockchainFee": "0.25",
+        "usedAt": "<time>",
+        "createdAt": "<time>",
+        "userId": "<uuid 18>"
+      },
+      {
+        "id": "<uuid 25>",
+        "action": "BUY_CRYPTO",
+        "token": "USDT",
+        "network": "tron",
+        "currency": "NGN",
+        "amount": "6000.5",
+        "walletAddress": "<address 1>",
+        "merchantReference": "<tcx-buy 2>",
+        "providerTransactionId": "<uuid 4>",
+        "providerReference": "QDX-<uuid 3>",
+        "fromCurrency": "ngn",
+        "toCurrency": "usdt",
+        "fromAmount": "6000.5",
+        "toAmount": "3.750313",
+        "status": "pending",
+        "blockchainFee": "0.25",
+        "usedAt": "<time>",
+        "createdAt": "<time>",
+        "userId": "<uuid 18>"
+      },
+      {
+        "id": "<uuid 26>",
+        "action": "BUY_CRYPTO",
+        "token": "USDT",
+        "network": "tron",
+        "currency": "NGN",
+        "amount": "5100",
+        "walletAddress": "<address 1>",
+        "merchantReference": "<tcx-buy 3>",
+        "providerTransactionId": "<uuid 6>",
+        "providerReference": "QDX-<uuid 5>",
+        "fromCurrency": "ngn",
+        "toCurrency": "usdt",
+        "fromAmount": "5100",
+        "toAmount": "3.1875",
+        "status": "pending",
+        "blockchainFee": "0.25",
+        "usedAt": "<time>",
+        "createdAt": "<time>",
+        "userId": "<uuid 18>"
+      },
+      {
+        "id": "<uuid 27>",
+        "action": "BUY_CRYPTO",
+        "token": "USDT",
+        "network": "tron",
+        "currency": "NGN",
+        "amount": "5300",
+        "walletAddress": "<address 1>",
+        "merchantReference": "<tcx-buy 6>",
+        "providerTransactionId": "<uuid 28>",
+        "providerReference": "QDX-<uuid 29>",
+        "fromCurrency": "ngn",
+        "toCurrency": "usdt",
+        "fromAmount": "5300",
+        "toAmount": "3.3125",
+        "status": "pending",
+        "blockchainFee": "0.25",
+        "usedAt": "<time>",
+        "createdAt": "<time>",
+        "userId": "<uuid 18>"
+      }
+    ]
+  }
+}
