@@ -14,9 +14,10 @@
  */
 'use strict';
 
-const REQUIRED_DATABASE_URL = 'postgresql://tcx@127.0.0.1:55432/tencoinx';
-if (process.env.DATABASE_URL !== REQUIRED_DATABASE_URL) {
-  console.error(`Refusing to run: DATABASE_URL must be exactly ${REQUIRED_DATABASE_URL}`);
+/** The throwaway databases, one per worktree that runs this at the same time as another. */
+const ALLOWED_DATABASE_URLS = ['tencoinx', 'tencoinx_admin'].map((name) => `postgresql://tcx@127.0.0.1:55432/${name}`);
+if (!ALLOWED_DATABASE_URLS.includes(process.env.DATABASE_URL)) {
+  console.error(`Refusing to run: DATABASE_URL must be exactly ${ALLOWED_DATABASE_URLS.join(' or ')}`);
   process.exit(2);
 }
 
@@ -111,6 +112,7 @@ const SECRETS = {
   yellowcardSecretKey: 'yc-secret-key-e2e-3f3f',
   identityEncryptionKey: randomBytes(32).toString('base64'),
   identityHashKey: randomBytes(32).toString('base64'),
+  adminServerKey: randomBytes(32).toString('base64'),
 };
 const PASSWORD = 'Sup3rSecretPw9x';
 const PIN = '7391';
@@ -275,6 +277,10 @@ Object.assign(process.env, {
   IDENTITY_HASH_KEY: SECRETS.identityHashKey,
   // One trusted proxy hop: requests without X-Forwarded-For still key on the socket address; the B49/B61 checks send one.
   TRUST_PROXY: '1',
+  // D-034: the admin API is on only with a key.
+  ADMIN_SERVER_KEY: SECRETS.adminServerKey,
+  ADMIN_APP_URL: 'https://admin.e2e.test',
+  ADMIN_ALLOWED_IPS: '',
   MAIL_FROM: 'TenCoinX <no-reply@e2e.tencoinx.test>',
 });
 for (const name of ['FIREBASE_PROJECT_ID', 'FIREBASE_CLIENT_EMAIL', 'FIREBASE_PRIVATE_KEY', 'FIREBASE_IOS_BUNDLE_ID']) delete process.env[name];
@@ -325,6 +331,7 @@ const { yellowCardCatalogChecks } = require('./yellowcard-catalog-checks');
 const { yellowCardReplayChecks } = require('./yellowcard-replay-checks');
 const { yellowCardCustomerChecks } = require('./yellowcard-customer-checks');
 const { quidaxGhanaChecks } = require('./quidax-ghana-checks');
+const { adminLogicChecks, adminChecks } = require('./admin-checks');
 const { identityChecks, holdChecks, pushChecks, pushReachChecks, pinAlertChecks } = require('./identity-hold-push-checks');
 const { unlockChecks, replacedSessionChecks } = require('./unlock-checks');
 
@@ -661,7 +668,12 @@ function dojahWebhook(payload, headers) {
 async function resetDatabase() {
   const tables = await prisma.$queryRaw`SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename <> '_prisma_migrations'`;
   const list = tables.map(({ tablename }) => `"public"."${tablename}"`).join(', ');
-  await prisma.$executeRawUnsafe(`TRUNCATE ${list} CASCADE`);
+  // The admin audit log refuses TRUNCATE (D-034). Only its owner can lift that, here for this one statement.
+  await prisma.$transaction([
+    prisma.$executeRawUnsafe('ALTER TABLE admin_audit_logs DISABLE TRIGGER admin_audit_logs_no_truncate'),
+    prisma.$executeRawUnsafe(`TRUNCATE ${list} CASCADE`),
+    prisma.$executeRawUnsafe('ALTER TABLE admin_audit_logs ENABLE TRIGGER admin_audit_logs_no_truncate'),
+  ]);
   await insertTradeRoutes();
 }
 
@@ -8245,6 +8257,9 @@ async function main() {
   const d031 = { ...d030, redis, deleteRedisKeys, REDIS_PREFIX: E2E_REDIS_PREFIX };
   await section('D-031 unlock: the app opens with the PIN on its own session', () => unlockChecks(d031));
   await section('D-031 replaced: a PIN sign-in ends the session it replaces', () => replacedSessionChecks(d031));
+
+  await section('D-034 admin logic: codes, secrets, permissions, cursors, masks, configuration', () => adminLogicChecks({ check, dist, prisma, app }));
+  await section('D-034 admin API: the gate, signing in, roles, staff, audit, customers, transactions, freezing', () => adminChecks({ ...d030, SECRETS, MailService, waitFor, blockedAttempts, baseUrl, originalFetch, deleteRedisKeys }));
 
   await section('Database errors never reach the client', async () => {
     const original = prisma.beneficiary.findMany;

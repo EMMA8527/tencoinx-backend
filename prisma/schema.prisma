@@ -265,6 +265,9 @@ model User {
   @@index([createdAt])
   @@index([deletedAt])
   @@index([phone])
+  // The admin's customer search: text anywhere in the name or username (pg_trgm).
+  @@index([fullName(ops: raw("gin_trgm_ops"))], type: Gin, map: "users_full_name_trgm_idx")
+  @@index([username(ops: raw("gin_trgm_ops"))], type: Gin, map: "users_username_trgm_idx")
   @@map("users")
 }
 
@@ -1284,9 +1287,12 @@ model AdminRole {
   id          String   @id @default(uuid(7)) @db.Uuid
   name        String   @unique
   description String?
-  // "<resource>:<action>" — resources: customers, team, settings, developer;
-  // actions: view, manage, invite (team only), or "*". A bare "*" grants everything.
+  // "<resource>:<action>" from the catalog in modules/admin/access/permissions.ts. A bare "*" grants everything, and only
+  // the Super Admin system role holds it.
   permissions String[]
+  // Set on the roles the server defines itself (modules/admin/roles/system-roles.ts), which nobody can edit. Null on the
+  // roles admins make.
+  systemKey   String?  @unique @map("system_key")
 
   createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz
   updatedAt DateTime? @updatedAt @map("updated_at") @db.Timestamptz
@@ -1309,6 +1315,15 @@ model AdminUser {
   disabledAt     DateTime?   @map("disabled_at") @db.Timestamptz
   disabledReason String?     @map("disabled_reason")
 
+  // D-034. An admin without a password has not accepted the invitation, and cannot sign in whatever the status says.
+  passwordHash      String?   @map("password_hash")
+  passwordChangedAt DateTime? @map("password_changed_at") @db.Timestamptz
+  // The authenticator secret, encrypted (modules/admin/auth/totp-seal.ts). Null until it has been confirmed with a code.
+  totpSecretEnc     String?   @map("totp_secret_enc")
+  totpConfirmedAt   DateTime? @map("totp_confirmed_at") @db.Timestamptz
+  // The 30-second step of the last code taken. Only a later step is taken after it, so no code works twice.
+  totpLastStep      Int?      @map("totp_last_step")
+
   createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz
   updatedAt DateTime? @updatedAt @map("updated_at") @db.Timestamptz
 
@@ -1317,6 +1332,10 @@ model AdminUser {
 
   auditLogs                AdminAuditLog[]
   approvedFiatTransactions FiatTransaction[]
+  sessions                 AdminSession[]
+  linkTokens               AdminLinkToken[]
+  loginChallenges          AdminLoginChallenge[]
+  recoveryCodes            AdminRecoveryCode[]
 
   @@index([roleId])
   @@index([invitedById])
@@ -1327,7 +1346,8 @@ model AdminUser {
 model AdminAuditLog {
   id          String     @id @default(uuid(7)) @db.Uuid
   adminId     String?    @map("admin_id") @db.Uuid
-  admin       AdminUser? @relation(fields: [adminId], references: [id], onDelete: SetNull)
+  // Restrict: the rows cannot be changed (trigger), so not even to forget their admin. Admins are disabled, never deleted.
+  admin       AdminUser? @relation(fields: [adminId], references: [id], onDelete: Restrict)
   adminName   String?    @map("admin_name")
   adminEmail  String?    @map("admin_email")
   action      String
@@ -1344,8 +1364,94 @@ model AdminAuditLog {
 
   @@index([adminId, createdAt])
   @@index([action, createdAt])
+  @@index([resource, resourceId, createdAt])
   @@index([createdAt])
   @@map("admin_audit_logs")
+}
+
+/// D-034. A signed-in admin. Only the token's hash is stored. Ended rows are kept and never become active again: a new
+/// sign-in makes a new row.
+model AdminSession {
+  id            String    @id @default(uuid(7)) @db.Uuid
+  adminId       String    @map("admin_id") @db.Uuid
+  admin         AdminUser @relation(fields: [adminId], references: [id], onDelete: Restrict)
+  tokenHash     String    @unique @map("token_hash")
+  ipAddress     String?   @map("ip_address")
+  userAgent     String?   @map("user_agent")
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  lastActiveAt  DateTime  @map("last_active_at") @db.Timestamptz
+  expiresAt     DateTime  @map("expires_at") @db.Timestamptz
+  // When an authenticator code was last given in this session.
+  steppedUpAt   DateTime? @map("stepped_up_at") @db.Timestamptz
+  // Wrong step-up codes in a row. At the limit the session ends.
+  failedStepUps Int       @default(0) @map("failed_step_ups")
+  revokedAt     DateTime? @map("revoked_at") @db.Timestamptz
+  revokedReason String?   @map("revoked_reason")
+
+  @@index([adminId, createdAt])
+  @@map("admin_sessions")
+}
+
+enum AdminLinkPurpose {
+  INVITATION
+  PASSWORD_RESET
+}
+
+/// The secret part of an invitation or password-reset link: hashed, works once, expires.
+model AdminLinkToken {
+  id        String           @id @default(uuid(7)) @db.Uuid
+  adminId   String           @map("admin_id") @db.Uuid
+  admin     AdminUser        @relation(fields: [adminId], references: [id], onDelete: Restrict)
+  purpose   AdminLinkPurpose
+  tokenHash String           @unique @map("token_hash")
+  createdAt DateTime         @default(now()) @map("created_at") @db.Timestamptz
+  expiresAt DateTime         @map("expires_at") @db.Timestamptz
+  // Used, or made void by a newer one or a change to the account.
+  usedAt    DateTime?        @map("used_at") @db.Timestamptz
+
+  @@index([adminId, purpose])
+  @@map("admin_link_tokens")
+}
+
+/// The password was right; the code is still to come. Works once, for this admin only.
+model AdminLoginChallenge {
+  id             String    @id @default(uuid(7)) @db.Uuid
+  adminId        String    @map("admin_id") @db.Uuid
+  admin          AdminUser @relation(fields: [adminId], references: [id], onDelete: Restrict)
+  tokenHash      String    @unique @map("token_hash")
+  // First sign-in: the authenticator secret offered, encrypted. It becomes the admin's when its first code is right.
+  setupSecretEnc String?   @map("setup_secret_enc")
+  attempts       Int       @default(0)
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  expiresAt      DateTime  @map("expires_at") @db.Timestamptz
+  usedAt         DateTime? @map("used_at") @db.Timestamptz
+
+  @@index([adminId])
+  @@map("admin_login_challenges")
+}
+
+/// Hashes only. A new set removes the old one.
+model AdminRecoveryCode {
+  id        String    @id @default(uuid(7)) @db.Uuid
+  adminId   String    @map("admin_id") @db.Uuid
+  admin     AdminUser @relation(fields: [adminId], references: [id], onDelete: Restrict)
+  codeHash  String    @map("code_hash")
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  usedAt    DateTime? @map("used_at") @db.Timestamptz
+
+  @@unique([adminId, codeHash])
+  @@map("admin_recovery_codes")
+}
+
+/// Attempts counted per key in a fixed window (modules/admin/auth/admin-limits.service.ts). In Postgres, not Redis: the
+/// throttles there let requests through when Redis is down. Keys hold hashes, never an email or address in clear.
+model AdminAttemptWindow {
+  key      String   @id
+  attempts Int
+  endsAt   DateTime @map("ends_at") @db.Timestamptz
+
+  @@index([endsAt])
+  @@map("admin_attempt_windows")
 }
 
 model TradeableAsset {

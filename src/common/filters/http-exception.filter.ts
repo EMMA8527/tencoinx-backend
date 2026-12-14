@@ -9,7 +9,7 @@ import {
 import { Prisma } from '@prisma/client';
 import { SentryExceptionCaptured } from '@sentry/nestjs';
 import { Request, Response } from 'express';
-import { redactForLog } from '../../utils/text.util';
+import { redactForLog, withoutLinkSecret } from '../../utils/text.util';
 
 const INTERNAL_ERROR_MESSAGE = 'Something went wrong. Please try again.';
 
@@ -33,12 +33,12 @@ export class HttpExceptionFilter implements ExceptionFilter {
         status: HttpStatus.INTERNAL_SERVER_ERROR,
         error: describeUnexpectedError(exception),
         method: request.method,
-        path: request.path,
+        path: withoutLinkSecret(request.path),
       });
       return response.status(HttpStatus.INTERNAL_SERVER_ERROR).json({
         statusCode: HttpStatus.INTERNAL_SERVER_ERROR,
         timestamp: new Date().toISOString(),
-        path: request.path,
+        path: withoutLinkSecret(request.path),
         message: INTERNAL_ERROR_MESSAGE,
       });
     }
@@ -55,10 +55,11 @@ export class HttpExceptionFilter implements ExceptionFilter {
           ? `${oneLineForLog(exception.message)}\n${stackFramesForLog(exception.stack)}`
           : oneLineForLog(exception.message),
       method: request.method,
-      path: request.path,
+      path: withoutLinkSecret(request.path),
     });
 
     const errorResponse: unknown = exception.getResponse();
+    const code = errorCode(errorResponse);
     let errorMessage: string | string[] = 'An error occurred';
 
     // Detect and handle ValidationPipe errors
@@ -84,6 +85,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
       return response.status(status).json({
         statusCode: status,
         message: errorMessage,
+        ...code,
       });
     }
 
@@ -91,10 +93,21 @@ export class HttpExceptionFilter implements ExceptionFilter {
       statusCode: status,
       timestamp: new Date().toISOString(),
       // The path only: the query string can carry search terms and other personal data.
-      path: request.path,
+      path: withoutLinkSecret(request.path),
       message: errorMessage,
+      ...code,
     });
   }
+}
+
+/** A machine-readable `code` an exception carries beside its message. */
+function errorCode(response: unknown): { code?: string } {
+  return typeof response === 'object' &&
+    response !== null &&
+    'code' in response &&
+    typeof response.code === 'string'
+    ? { code: response.code }
+    : {};
 }
 
 /** Enough to find the cause, without the message text of database errors, which can quote the values written. */

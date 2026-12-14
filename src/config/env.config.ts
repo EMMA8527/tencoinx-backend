@@ -179,3 +179,75 @@ export function identityKeysFromEnv(): IdentityKeys {
     hash: process.env.IDENTITY_HASH_KEY,
   });
 }
+
+const ADMIN_SERVER_KEY_MIN_BYTES = 32;
+
+/** How many random bytes a key written in hex or base64 holds; 0 for any other text. */
+function keyBytes(text: string): number {
+  if (/^[0-9a-f]+$/i.test(text) && text.length % 2 === 0) {
+    return text.length / 2;
+  }
+  return /^[A-Za-z0-9+/_-]+={0,2}$/.test(text)
+    ? Buffer.from(text, 'base64').length
+    : 0;
+}
+
+/**
+ * D-034. The admin API (`/api/admin`). It answers only calls that carry ADMIN_SERVER_KEY, which the admin's own server holds
+ * (common/admin/admin-gate.ts). Without a key nothing under it can be reached; a production server refuses to start that
+ * way, unless ADMIN_API_ENABLED=0 says it is meant. A key that is too short is refused everywhere. Never quotes the value.
+ */
+export function adminApiConfig(): {
+  serverKey: string | null;
+  allowedAddresses: readonly string[];
+} {
+  const production =
+    process.env.NODE_ENV === 'production' ||
+    process.env.APP_ENV === 'production';
+  const enabled = flagFromEnv('ADMIN_API_ENABLED', true);
+  const key = process.env.ADMIN_SERVER_KEY?.trim() || null;
+  if (enabled && key === null && production) {
+    throw new Error(
+      'ADMIN_SERVER_KEY is not set. Set it (openssl rand -base64 32), or ADMIN_API_ENABLED=0 on a server without the admin API.',
+    );
+  }
+  if (
+    enabled &&
+    key !== null &&
+    (keyBytes(key) < ADMIN_SERVER_KEY_MIN_BYTES || new Set(key).size < 8)
+  ) {
+    throw new Error(
+      `ADMIN_SERVER_KEY must be at least ${ADMIN_SERVER_KEY_MIN_BYTES} random bytes in base64 or hex (openssl rand -base64 32)`,
+    );
+  }
+  return {
+    serverKey: enabled ? key : null,
+    allowedAddresses: (process.env.ADMIN_ALLOWED_IPS ?? '')
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter(Boolean),
+  };
+}
+
+/**
+ * Where the admin's own pages are, for the links in invitations and password resets: an origin, no path. Null when not set.
+ * https, except on this machine: the link carries a secret.
+ */
+export function adminAppOrigin(): string | null {
+  const text = process.env.ADMIN_APP_URL?.trim();
+  if (!text) return null;
+  let url: URL;
+  try {
+    url = new URL(text);
+  } catch {
+    throw new Error('ADMIN_APP_URL is not a web address');
+  }
+  const local = url.hostname === 'localhost' || url.hostname === '127.0.0.1';
+  if (url.protocol !== 'https:' && !(local && url.protocol === 'http:')) {
+    throw new Error('ADMIN_APP_URL must start with https://');
+  }
+  if (url.pathname !== '/' || url.search || url.hash || url.username) {
+    throw new Error('ADMIN_APP_URL must be an origin: no path, query or login');
+  }
+  return url.origin;
+}

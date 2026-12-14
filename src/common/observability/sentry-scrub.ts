@@ -6,7 +6,11 @@ import type {
   NodeOptions,
   RequestEventData,
 } from '@sentry/nestjs';
-import { boundForMasking, maskPersonalText } from '../../utils/text.util';
+import {
+  boundForMasking,
+  maskPersonalText,
+  withoutLinkSecret,
+} from '../../utils/text.util';
 
 /**
  * B134: what an error report may carry. Pure functions, so they can be tested without a Sentry client.
@@ -217,7 +221,7 @@ function keyRule(key: string, scope: KeyScope): KeyRule {
 
 /** A URL without its query string or fragment (they can carry search terms and other personal data). */
 function withoutQuery(url: string): string {
-  return url.replace(/[?#][\s\S]*$/, '');
+  return withoutLinkSecret(url.replace(/[?#][\s\S]*$/, ''));
 }
 
 /** A JSON pair inside text: `"key": "value"` or `"key": 123`. Linear: the key is at most 64 characters. */
@@ -235,7 +239,7 @@ const KEY_VALUE_PAIR = /\b([A-Za-z][\w.-]{0,63})=([^&\s"'<>;,]*)/g;
  */
 export function scrubText(text: string): string {
   return maskPersonalText(
-    boundForMasking(text, MAX_STRING_LENGTH)
+    withoutLinkSecret(boundForMasking(text, MAX_STRING_LENGTH))
       .replace(/(Failing row contains \()[\s\S]*$/, `$1${REDACTED})`)
       .replace(/(Key \(.*?\)=\()[\s\S]*$/, `$1${REDACTED})`)
       .replace(JSON_PAIR, (pair, key: string, colon: string) =>

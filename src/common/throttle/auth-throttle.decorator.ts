@@ -3,6 +3,7 @@ import { Throttle, type ThrottlerGetTrackerFunction } from '@nestjs/throttler';
 import { createHash } from 'crypto';
 import { normalizeIp } from '@nestjs/throttler/dist/ip';
 import { throttleConfig } from '../../config/env.config';
+import { adminClientOf } from '../admin/admin-client';
 import { e164Digits, normalizePhoneNumber } from '../../utils/phone.util';
 
 /** Marks a route for the per-identity ('identity') throttler. */
@@ -35,8 +36,13 @@ function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex').slice(0, 32);
 }
 
-/** req.ip, which honours the TRUST_PROXY setting (app.setup.ts); never a raw X-Forwarded-For a client can forge. */
+/**
+ * req.ip, which honours the TRUST_PROXY setting (app.setup.ts); never a raw X-Forwarded-For a client can forge. For the
+ * admin API, the address the admin's server vouched for: req.ip is that server's own, one bucket for every admin.
+ */
 export function clientIp(req: RequestLike): string {
+  const admin = adminClientOf(req);
+  if (admin) return admin.ipAddress ? normalizeIp(admin.ipAddress) : 'unknown';
   return req.ip ? normalizeIp(req.ip) : 'unknown';
 }
 
