@@ -1,8 +1,10 @@
 import {
+  ForbiddenException,
   ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
 import type { AccountStatus, Prisma } from '@prisma/client';
+import { API_MESSAGES } from '../common/constants/api-messages';
 import { isTransientTransactionConflict } from './prisma-error.util';
 
 /**
@@ -100,7 +102,7 @@ export async function lockAccountState(
 }
 
 /**
- * D-034: for a transaction that takes money out of an account, after its wallet locks (step 8, where `users` is read FOR
+ * D-034: for a transaction on an account's money, after its wallet locks (step 8, where `users` is read FOR
  * SHARE): refuses, with AuthGuard's own 401, an account that was frozen, suspended or deleted since the request passed
  * AuthGuard. A freeze waits for this lock: it either came first, and nothing leaves, or comes after the money was recorded.
  * O(1), the primary key.
@@ -114,6 +116,29 @@ export async function assertAccountActive(
     WHERE id = ${userId}::uuid AND deleted_at IS NULL AND account_status = 'ACTIVE'
     FOR SHARE`;
   if (active.length === 0) throw new UnauthorizedException();
+}
+
+/**
+ * B287: assertAccountActive for a transaction that takes money out of an account (a withdrawal, a crypto send, a sale):
+ * a locked account (`funds_locked`) is refused too, with a 403. Setting the lock waits for this one, as a freeze does.
+ */
+export async function assertFundsMovable(
+  tx: Prisma.TransactionClient,
+  userId: string,
+): Promise<void> {
+  const [account] = await tx.$queryRaw<{ fundsLocked: boolean }[]>`
+    SELECT funds_locked AS "fundsLocked" FROM users
+    WHERE id = ${userId}::uuid AND deleted_at IS NULL AND account_status = 'ACTIVE'
+    FOR SHARE`;
+  if (!account) throw new UnauthorizedException();
+  assertFundsNotLocked(account);
+}
+
+/** B287: an early refusal, before any lookup or provider call. assertFundsMovable decides, under the lock. */
+export function assertFundsNotLocked(account: { fundsLocked: boolean }): void {
+  if (account.fundsLocked) {
+    throw new ForbiddenException(API_MESSAGES.FUNDS_LOCKED);
+  }
 }
 
 /**

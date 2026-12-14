@@ -31,6 +31,7 @@ export const API_MESSAGES = {
     'Your account has been created successfully. Sign in to continue.',
   PHONE_OTP_SENT: 'Verification code sent to your phone number.',
   PHONE_VERIFIED: 'Phone number verified successfully.',
+  FUNDS_LOCKED: 'Your funds are currently locked',
   PLATFORM_MAINTENANCE:
     'TenCoinx is currently undergoing maintenance. Please try again later.',
   PLATFORM_FEATURE_DISABLED: {

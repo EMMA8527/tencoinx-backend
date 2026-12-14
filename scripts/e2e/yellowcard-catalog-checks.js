@@ -375,7 +375,7 @@ async function yellowCardCatalogChecks(h) {
       && withdrawn === 'sms-delivery-not-confirmed' && noProof === 400 && (await prisma.countryLaunchCheck.count()) === 8, { otherScope, recorded, withdrawn, noProof });
 
     const placed = [];
-    const other = { id: provider, name: 'Other', resolveNetwork: (chain) => chain.toUpperCase(),
+    const other = { id: provider, name: 'Other', resolveNetwork: (chain) => chain.toUpperCase(), assertReady: async () => undefined,
       quoteBuy: async (input) => { placed.push('quote'); return { kind: 'indicative', fiatAmount: input.fiatAmount, cryptoAmount: D(3) }; },
       placeBuy: async (input) => { placed.push('buy'); return { reference: `OTH-${input.orderReference}`, orderReference: input.orderReference, providerTransactionId: randomUUID(), fiatAmount: input.fiatAmount, cryptoAmount: D(3), cryptoCurrency: 'USDT', providerFee: D(0), payment: { kind: 'BANK_TRANSFER', accountName: 'Other', accountNumber: '1', bankName: 'Other', amountExpected: '1', reference: '1' }, records: { settlementInfo: {}, fiatResponse: {}, tradeResponse: {} } }; } };
     const ama = await signUpAndIn('yc3ama', 'ug_ugx', { verifiedAs: 'E2E Tester' });

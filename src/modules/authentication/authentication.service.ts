@@ -28,9 +28,10 @@ import {
   createPasswordHash,
   hashSecret,
   hashSessionToken,
-  verifySecret,
+  verifySecretOrDecoy,
   generateUserUid,
 } from '../../utils/crypto.util';
+import { bestEffort } from '../../utils/best-effort.util';
 import {
   ForgotPasswordDto,
   PinSigninDto,
@@ -396,14 +397,7 @@ export class AuthenticationService {
       throw new BadRequestException(API_MESSAGES.INVALID_VERIFICATION_CODE);
     }
 
-    if (user.deletedAt) {
-      throw new UnauthorizedException(API_MESSAGES.ACCOUNT_DELETED);
-    }
-
-    if (user.accountStatus !== AccountStatus.ACTIVE) {
-      throw new UnauthorizedException(API_MESSAGES.UNABLE_TO_SIGN_IN);
-    }
-
+    // B258: a deleted or restricted account is told so only once the code is right: openSession refuses it.
     // if test user skip otp
     if (user.isTestUser) {
       return this.openSession(
@@ -431,6 +425,10 @@ export class AuthenticationService {
     );
   }
 
+  /**
+   * B258: an unknown email, a deleted account and a wrong password get one answer after the same work. What is wrong with
+   * the account is said only to somebody who knows its password.
+   */
   private async validateSigninCredentials(
     email: string,
     password: string,
@@ -439,17 +437,16 @@ export class AuthenticationService {
       where: { email },
     });
 
-    if (!user?.passwordHash) {
+    const passwordValid = await verifySecretOrDecoy(
+      password,
+      user?.passwordHash,
+    );
+    if (!user || !passwordValid) {
       throw new UnauthorizedException(API_MESSAGES.INVALID_CREDENTIALS);
     }
 
     if (user.deletedAt) {
       throw new UnauthorizedException(API_MESSAGES.ACCOUNT_DELETED);
-    }
-
-    const passwordValid = await verifySecret(password, user.passwordHash);
-    if (!passwordValid) {
-      throw new UnauthorizedException(API_MESSAGES.INVALID_CREDENTIALS);
     }
 
     if (user.accountStatus !== AccountStatus.ACTIVE) {
@@ -503,11 +500,8 @@ export class AuthenticationService {
       throw new UnauthorizedException(API_MESSAGES.INVALID_CREDENTIALS);
     }
 
-    if (user.deletedAt) {
-      throw new UnauthorizedException(API_MESSAGES.ACCOUNT_DELETED);
-    }
-
-    // The PIN sign-in counter and hard lock (B20), separate from the money-PIN check.
+    // The PIN sign-in counter and hard lock (B20), separate from the money-PIN check. B258: a deleted account is told so
+    // by openSession, once the PIN is right.
     const pinValid = await this.pinAttempts.verifyForSignIn(
       {
         id: user.id,
@@ -529,12 +523,26 @@ export class AuthenticationService {
     );
   }
 
-  async forgotPassword(
+  /**
+   * B258: everything about the account happens after the answer, so neither the words nor the time say whether there is
+   * one. A mail that could not be sent is therefore only logged: saying so would say the account exists.
+   */
+  forgotPassword(
     dto: ForgotPasswordDto,
     context: ClientContext,
-  ): Promise<{ message: string }> {
+  ): { message: string } {
+    void bestEffort(this.logger, 'Sending a password reset code', () =>
+      this.sendPasswordResetCode(dto.email, context),
+    );
+    return { message: API_MESSAGES.OTP_EMAIL_ACK };
+  }
+
+  private async sendPasswordResetCode(
+    email: string,
+    context: ClientContext,
+  ): Promise<void> {
     const user = await this.prisma.user.findUnique({
-      where: { email: dto.email },
+      where: { email, deletedAt: null },
       select: {
         id: true,
         email: true,
@@ -545,9 +553,7 @@ export class AuthenticationService {
       },
     });
 
-    if (!user || user.accountStatus !== AccountStatus.ACTIVE) {
-      return { message: API_MESSAGES.OTP_EMAIL_ACK };
-    }
+    if (!user || user.accountStatus !== AccountStatus.ACTIVE) return;
 
     const code = await this.otpService.issuePasswordResetCode(
       user.id,
@@ -565,7 +571,7 @@ export class AuthenticationService {
         `failed to deliver password reset code to user ${user.id}`,
         error instanceof Error ? error.stack : undefined,
       );
-      throw new BadRequestException(API_MESSAGES.DELIVERY_FAILED);
+      return;
     }
 
     await this.prisma.userAuditLog.create({
@@ -576,8 +582,6 @@ export class AuthenticationService {
         ipAddress: context.ipAddress,
       },
     });
-
-    return { message: API_MESSAGES.OTP_EMAIL_ACK };
   }
 
   async resetPassword(
@@ -585,22 +589,20 @@ export class AuthenticationService {
     context: ClientContext,
   ): Promise<{ message: string }> {
     const user = await this.prisma.user.findUnique({
-      where: { email: dto.email },
-      select: {
-        id: true,
-        accountStatus: true,
+      where: {
+        email: dto.email,
+        deletedAt: null,
+        accountStatus: AccountStatus.ACTIVE,
       },
+      select: { id: true },
     });
 
-    if (!user || user.accountStatus !== AccountStatus.ACTIVE) {
-      throw new BadRequestException(API_MESSAGES.INVALID_VERIFICATION_CODE);
-    }
-
+    // B258: without an account the same work is done, for the same answer.
     const otp = await this.otpService.verifyPasswordResetCode(
-      user.id,
+      user?.id ?? null,
       dto.code,
     );
-    if (!otp) {
+    if (!user || !otp) {
       throw new BadRequestException(API_MESSAGES.INVALID_VERIFICATION_CODE);
     }
 

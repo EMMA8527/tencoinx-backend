@@ -113,6 +113,10 @@ async function recordQuidaxTrading(h) {
     h.quidaxService.client.post = fake.post;
     await prisma.cryptoTransaction.updateMany({ where: { type: 'WITHDRAW', status: 'pending', needsReview: false }, data: { needsReview: true, reviewReason: 'e2e-parked' } });
     await prisma.cryptoTradeTransaction.updateMany({ where: { status: { in: ['PENDING', 'PROCESSING'] }, needsReview: false }, data: { needsReview: true, reviewReason: 'e2e-parked' } });
+    // The naira rows other sections left open too: their backoff would otherwise end in the middle of a recorded run, or not.
+    const tomorrow = { nextReconcileAt: new Date(Date.now() + 86_400_000) };
+    await prisma.fiatTransaction.updateMany({ where: { type: 'WITHDRAW', status: 'PROCESSING', needsReview: false }, data: tomorrow });
+    await prisma.pendingCharge.updateMany({ data: tomorrow });
 
     const who = await h.signUpAndIn('yc1recorder', 'ng_ngn', { verifiedAs: 'E2E Tester' });
     const unverified = await h.signUpAndIn('yc1unverified', 'ng_ngn');

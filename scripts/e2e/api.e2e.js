@@ -304,6 +304,15 @@ async function resetLimits() {
   await Promise.all([deleteRedisKeys('withdraw-limit:*'), deleteRedisKeys('pin:*'), deleteRedisKeys('throttle:*')]);
 }
 
+// Counts the password, PIN and code hashes: what makes a sign-in answer slow or fast (B258). Before the app is loaded,
+// because it keeps the function it finds.
+const hashing = { count: 0 };
+{
+  const nodeCrypto = require('node:crypto');
+  const realScrypt = nodeCrypto.scrypt;
+  nodeCrypto.scrypt = (...args) => { hashing.count += 1; return realScrypt(...args); };
+}
+
 const { NestFactory } = require('@nestjs/core');
 const { getQueueToken } = require('@nestjs/bull');
 const { Prisma } = require('@prisma/client');
@@ -336,6 +345,8 @@ const { recordWallets } = require('./wallet-recording');
 const { walletLogicChecks, walletChecks } = require('./wallet-checks');
 const { walletProviderLogicChecks, walletProviderChecks } = require('./wallet-provider-checks');
 const { depositListChecks, depositCheckChecks, walletFaultChecks } = require('./wallet-deposit-checks');
+const { limitLogicChecks, sendLimitChecks, accountPrivacyChecks } = require('./crypto-limit-checks');
+const { nothingDoneChecks } = require('./nothing-done-checks');
 const { yellowCardChecks } = require('./yellowcard-checks');
 const { yellowCardCatalogChecks } = require('./yellowcard-catalog-checks');
 const { yellowCardReplayChecks } = require('./yellowcard-replay-checks');
@@ -866,6 +877,14 @@ async function signIn(email, userAgent = USER_AGENT) {
   if (verify.status !== 200) return { status: verify.status, body: verify.body };
   if (process.env.E2E_DEBUG) print(util.inspect(verify.body));
   return { status: 200, token: verify.body.accessToken, userId: signin.body.userId };
+}
+
+/** Asks for a password reset and waits for the code, which is mailed after the answer (B258). */
+async function forgotPassword(email) {
+  signInCodes.delete(email);
+  const answer = await api('POST', '/auth/forgot-password', { body: { email } });
+  await waitFor(() => signInCodes.has(email));
+  return answer;
 }
 
 async function addPayoutAccount(userId, currency = 'NGN') {
@@ -2674,7 +2693,7 @@ async function main() {
     // B63: one password reset code, four parallel resets.
     const rita = await signUpAndIn('otprace_e2e', 'ng_ngn');
     await resetLimits();
-    const forgot = await api('POST', '/auth/forgot-password', { body: { email: rita.email } });
+    const forgot = await forgotPassword(rita.email);
     const resetCode = signInCodes.get(rita.email);
     const resets = await Promise.all(Array.from({ length: 4 }, (_, i) => api('POST', '/auth/reset-password', { body: { email: rita.email, code: resetCode, newPassword: `${NEW_PASSWORD}${i}`, confirmNewPassword: `${NEW_PASSWORD}${i}` } })));
     const resetOk = resets.filter((r) => r.status === 200);
@@ -2736,7 +2755,8 @@ async function main() {
 
     // B49: audit IPs come from req.ip (TRUST_PROXY hops), not the first X-Forwarded-For entry a client can write.
     const forged = await api('POST', '/auth/forgot-password', { headers: { 'x-forwarded-for': '6.6.6.6, 198.51.100.23' }, body: { email: sam.email } });
-    const audit = await prisma.userAuditLog.findFirst({ where: { userId: sam.userId, action: 'PASSWORD_RESET_REQUESTED' }, orderBy: { createdAt: 'desc' } });
+    // Written after the answer (B258); the requests from 203.0.113.* above were this customer's too.
+    const audit = await waitFor(() => prisma.userAuditLog.findFirst({ where: { userId: sam.userId, action: 'PASSWORD_RESET_REQUESTED', ipAddress: { notIn: ['203.0.113.99'] } }, orderBy: { createdAt: 'desc' } }));
     check('B49: the audit log records the address the trusted proxy saw, not a forged X-Forwarded-For entry', forged.status === 200 && audit?.ipAddress === '198.51.100.23', audit?.ipAddress);
     await resetLimits();
 
@@ -4274,9 +4294,9 @@ async function main() {
     await prisma.cryptoWalletAsset.create({ data: { userId: fn.userId, cryptoWalletId: fnWallet.id, ticker: 'USDT-bsc', tokenName: 'Tether', tokenSymbol: 'USDT', chain: 'bsc', decimals: 6, balance: '12.5', balanceAsOf: new Date() } });
     const fnAssets = await api('GET', '/crypto/withdraw/assets', { token: fn.token });
     const fnUsdt = fnAssets.body?.data?.find((t) => t.symbol === 'USDT');
-    check('F4: withdrawable assets keep each chain\'s "name" (the slug, "bsc") and "balance", and add "chainName" ("BNB Smart Chain") for display',
+    check('F4: withdrawable assets keep each chain\'s "name" (the slug, "bsc") and "balance", and add "chainName" ("BNB Smart Chain") for display and "available" to send',
       fnWalletRes.status === 201 && fnAssets.status === 201 && fnUsdt?.blockchains?.length === 1 && fnUsdt.blockchains[0].name === 'bsc' && fnUsdt.blockchains[0].balance === '12.5' && fnUsdt.blockchains[0].chainName === 'BNB Smart Chain'
-        && Object.keys(fnUsdt.blockchains[0]).sort().join(',') === 'balance,chainName,name',
+        && Object.keys(fnUsdt.blockchains[0]).sort().join(',') === 'available,balance,chainName,name' && fnUsdt.blockchains[0].available === '12.5',
       { status: fnAssets.status, usdt: fnUsdt });
   });
 
@@ -7774,7 +7794,7 @@ async function main() {
       await resetLimits();
       const who = await signUpAndIn(`revoke${index}_b284`, 'ng_ngn', { fullName: 'Rita Revoke', verifyPhone: false });
       await pinSignIn(who.userId, USER_AGENT);
-      if (label === 'password reset') await api('POST', '/auth/forgot-password', { body: { email: who.email } });
+      if (label === 'password reset') await forgotPassword(who.email);
       const [first, second] = await prisma.userSession.findMany({ where: { userId: who.userId, status: 'ACTIVE' }, orderBy: { id: 'asc' } });
       // Through another status and back: `status` is indexed, so the row gets new, last index entries (no HOT update).
       for (const status of ['EXPIRED', 'ACTIVE']) await prisma.userSession.update({ where: { id: first.id }, data: { status } });
@@ -8162,6 +8182,7 @@ async function main() {
     const other = {
       id: 'YELLOW_CARD', name: 'Other',
       resolveNetwork: (chain) => chain.toUpperCase(),
+      assertReady: async () => undefined,
       quoteBuy: async (input) => { asked.push('quoteBuy'); return { kind: 'indicative', fiatAmount: input.fiatAmount, cryptoAmount: new Prisma.Decimal('3') }; },
       quoteSell: async (input) => { asked.push('quoteSell'); return { kind: 'indicative', fiatAmount: new Prisma.Decimal('20000'), cryptoAmount: input.cryptoAmount }; },
       placeBuy: async (input) => {
@@ -8224,6 +8245,11 @@ async function main() {
   await section('W4 deposits: the ones whose webhook never came are found and credited once (B302)', () => depositCheckChecks({ check, prisma, app, dist, oxs, signUpAndIn, openxswitchWebhook, withPatched, capturedLogs, notifyEvents, waitFor, getQueueToken }));
   await section('W4 faults: wallet creation, networks, explorers, fee estimates', () => walletFaultChecks({ check, prisma, api, app, dist, signUpAndIn, withPatched }));
 
+  await section('Limits logic: the age of a price, exact products, references (B325, B250, B301)', () => limitLogicChecks({ check, dist }));
+  await section('Refusals that did nothing say so; a coin without a price says so (B332, B326)', () => nothingDoneChecks({ check, prisma, api, app, dist, PIN, oxs, quidax, withPatched, resetLimits, signUpAndIn, addPayoutAccount, deposit }));
+  await section('Limits: crypto sends in USD, what can be sent, locked funds, withdrawals not ours (B250, B253, B287, B300)', () => sendLimitChecks({ check, prisma, api, app, dist, PIN, oxs, withPatched, resetLimits, signUpAndIn, addPayoutAccount, openxswitchWebhook, notifyEvents, deposit }));
+  await section('Limits privacy: signing in and recovering say nothing about an account (B258)', () => accountPrivacyChecks({ check, prisma, api, app, dist, PIN, PASSWORD, withPatched, resetLimits, signUpAndIn, signInCodes, waitFor, hashing }));
+
   await section('W2 recording: the OpenXSwitch requests, answers and stored rows are those of ca62210', async () => {
     const recording = await recordWallets({
       prisma, api, PIN, lib: app.get(OpenXSwitchClient, { strict: false }), priceFeed: app.get(PRICE_FEED, { strict: false }), chains: app.get(OpenXSwitchChains, { strict: false }), apiKey: SECRETS.openxswitchApiKey,
@@ -8242,16 +8268,33 @@ async function main() {
       'wallet creation times out': { status: 503, message: 'We could not set up your wallet right now. Please try again shortly.' },
       'wallet creation is refused': { status: 503, message: 'We could not set up your wallet right now. Please try again shortly.' },
       'fee estimate times out': { status: 400, message: 'We cannot get the network fee right now. Please try again shortly.' },
+      // B250: the limit is judged before the balance, as for a sale.
+      'withdrawal above the balance': { status: 400, message: 'Amount must be between 1 USD and 50,000 USD.' },
     };
+    // B250: a new withdrawal asks the price first, with the request a sale always made. A replay, or no wallet, asks nothing.
+    const priceRequest = baseline.steps.find((was) => was.name === 'sale').requests[0];
+    for (const was of baseline.steps.filter(({ name }) => /^(withdrawal(?! webhook| with no wallet)|withdraw for )/.test(name))) {
+      was.requests.unshift(was.name === 'withdrawal with no key set' ? { ...priceRequest, key: recording.steps.find(({ name }) => name === was.name)?.requests[0]?.key } : priceRequest);
+    }
+    // B253, B298: `available` beside each balance. Nothing is pending when they are read.
+    for (const { name, answer } of baseline.steps) {
+      const lines = /^portfolio/.test(name) ? answer.body.data.assets : name === 'withdrawable assets' ? answer.body.data.flatMap((token) => token.blockchains) : [];
+      for (const line of lines) line.available = line.balance;
+      // B326: and whether the coin has a price. JST never has one here; USDT is pegged.
+      if (/^portfolio/.test(name)) for (const line of lines) line.hasPrice = line.tokenSymbol === 'USDT';
+    }
     for (const was of baseline.steps) {
       const now = INTENDED[was.name];
       if (now) Object.assign(was.answer, { status: now.status, body: { ...was.answer.body, statusCode: now.status, message: now.message } });
     }
+    // B332: refused before anything was held or sent, and now says so.
+    const nothingDone = ['withdrawal with no key set', 'sale: the fee times out', 'sale: the fee moves'];
+    for (const was of baseline.steps.filter(({ name }) => nothingDone.includes(name))) was.answer.body.code = 'NOTHING_DONE';
     const differing = (part) => baseline.steps.flatMap((was, i) => (util.isDeepStrictEqual(was[part], recording.steps[i]?.[part]) ? [] : [{ name: was.name, was: was[part], is: recording.steps[i]?.[part] }]));
     const requests = baseline.steps.flatMap((s) => s.requests).length;
-    check(`W2: the same ${requests} OpenXSwitch requests (method, path, body, parameters, headers, key, timeout) in the same order as ca62210`,
+    check(`W2: the same ${requests} OpenXSwitch requests (method, path, body, parameters, headers, key, timeout) in the same order as ca62210, and a price before each new withdrawal`,
       requests > 60 && util.isDeepStrictEqual(baseline.steps.map((s) => s.name), recording.steps.map((s) => s.name)) && differing('requests').length === 0, differing('requests').slice(0, 2));
-    check(`W2: the same API answers (status, fields, messages), reconciler and job outcomes for all ${baseline.steps.length} steps as ca62210, but for the ${Object.keys(INTENDED).length} errors W4 reworded`, differing('answer').length === 0, differing('answer').slice(0, 2));
+    check(`W2: the same API answers (status, fields, messages), reconciler and job outcomes for all ${baseline.steps.length} steps as ca62210, but for the ${Object.keys(INTENDED).length} errors reworded since, the added \`available\` and \`hasPrice\`, and the code on ${nothingDone.length} refusals`, differing('answer').length === 0, differing('answer').slice(0, 2));
     check('W2: the same notifications as ca62210', differing('notified').length === 0, differing('notified').slice(0, 2));
     // Every column ca62210 had; a column added since is not one of them.
     const rows = Object.keys(baseline.stored).flatMap((part) => baseline.stored[part].flatMap((was, i) => {
@@ -8313,7 +8356,7 @@ async function main() {
     await quidaxGhanaChecks({ api, check, prisma, dist, Prisma, capturedLogs, signUpAndIn, resetLimits, withPatched, quidaxWebhook, quidaxService: app.get(QuidaxService), reconciler: app.get(WithdrawalReconcilerService, { strict: false }), notifyEvents, notificationQueueIdle, PIN, mobileMoneyBuys: app.get(dist('modules/crypto/trading/mobile-money-buys.service').MobileMoneyBuys, { strict: false }) });
   });
 
-  const d030 = { app, api, check, prisma, dist, capturedLogs, signUpAndIn, signIn, signInCodes, resetLimits, withPatched, addPayoutAccount, deposit, oxs, quidax, openxswitchWebhook, kycNameColsOf, fcm, withHeldWrites, untilSleeping, PIN, PASSWORD, smtp, notifyEvents, notificationQueueIdle, waitFor, getQueueToken };
+  const d030 = { app, api, check, prisma, dist, capturedLogs, signUpAndIn, signIn, signInCodes, forgotPassword, resetLimits, withPatched, addPayoutAccount, deposit, oxs, quidax, openxswitchWebhook, kycNameColsOf, fcm, withHeldWrites, untilSleeping, PIN, PASSWORD, smtp, notifyEvents, notificationQueueIdle, waitFor, getQueueToken };
   await section('D-030 identity: a verified identity before crypto is sent or an address given out (B251)', () => identityChecks(d030));
   await section('D-030 hold: 12 hours after a forgotten PIN is reset', () => holdChecks(d030));
   await section('D-030 push: iPhone tokens are exchanged for FCM ones', () => pushChecks(d030));

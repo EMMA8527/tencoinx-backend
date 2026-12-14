@@ -1,7 +1,14 @@
 /** Where token prices come from. Separate from the wallet companies: wallets can move without the prices moving. */
 export interface PriceFeed {
-  /** Prices of one unit of each token in `baseCurrency` (USD by default), as text. Throws when there are none to give. */
-  getFiatPrices(query?: FiatPriceQuery): Promise<FiatPrices>;
+  /**
+   * Prices of one unit of each token in `baseCurrency` (USD by default), as text. Throws when there are none to give. A
+   * feed that is down may answer with old ones, unless `maxAgeMs` says how old they may be: pass it for any price that
+   * decides something (B325), and leave it out for one that is only shown.
+   */
+  getFiatPrices(
+    query?: FiatPriceQuery,
+    options?: { maxAgeMs?: number },
+  ): Promise<FiatPrices>;
 }
 
 /** Injection token for the PriceFeed in use (wallets.module.ts). */

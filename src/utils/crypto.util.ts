@@ -37,6 +37,21 @@ export async function verifySecret(
   return timingSafeEqual(derived, expected);
 }
 
+/** A hash no secret matches, in the shape hashSecret makes, new in each process. */
+const DECOY_HASH = `${randomBytes(16).toString('hex')}:${randomBytes(64).toString('hex')}`;
+
+/**
+ * verifySecret for a secret that may not exist (no such account, no code sent): false, after the same hashing, so the time
+ * taken does not say which it was (B258).
+ */
+export async function verifySecretOrDecoy(
+  value: string,
+  stored: string | null | undefined,
+): Promise<boolean> {
+  const matches = await verifySecret(value, stored ?? DECOY_HASH);
+  return Boolean(stored) && matches;
+}
+
 export function createSessionToken(): string {
   return randomBytes(32).toString('base64url');
 }
@@ -56,4 +71,3 @@ export function generateUserUid(): string {
 
   return `${UID_PREFIX}${randomPart}`;
 }
-
