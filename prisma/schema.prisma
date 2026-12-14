@@ -128,6 +128,40 @@ enum LaunchCheck {
   LIVE_TRADE
 }
 
+/// What a person confirms before a trade route that needs it may take trades (TradeRouteConfirmation, D-027).
+enum RouteConfirmation {
+  // The provider confirmed in writing that the currency and the API are on for our account.
+  ACCOUNT_ENABLED
+  COST_AGREED
+  LICENCE_CONFIRMED
+}
+
+/// The operators a mobile money buy can be paid with.
+enum MobileMoneyOperator {
+  MTN
+  AIRTEL
+  VODAFONE
+}
+
+/// Where the payment of a mobile money buy stands (modules/crypto/lib/mobile-money-charge.ts).
+enum MobileMoneyChargeState {
+  // Nothing has been asked of the operator.
+  READY
+  // Claimed: the charge is being asked for, or its answer was lost. Never asked for again from here.
+  STARTING
+  AWAITING_APPROVAL
+  NEEDS_OTP
+  // The code was sent, or its answer was lost.
+  CHECKING_OTP
+  // The code was taken; the money has not been reported yet.
+  CONFIRMING
+  PAID
+  // No charge was made by the last attempt. The customer may ask again.
+  REFUSED
+  // Expired with nothing charged; can never be asked for again.
+  CLOSED
+}
+
 enum TransactionMethod {
   BANK_TRANSFER
   MOBILE_MONEY
@@ -1484,6 +1518,8 @@ model CryptoTradeTransaction {
   payoutAccountId     String?            @map("payout_account_id") @db.Uuid
   payoutAccount       PayoutAccount?     @relation(fields: [payoutAccountId], references: [id], onDelete: Restrict)
 
+  mobileMoneyCharge MobileMoneyCharge?
+
   // Quidax's merchant_reference for the order. One order per reference: the webhook and the requery find the trade by it.
   @@unique([sequenceId])
   @@index([userId, createdAt])
@@ -1494,6 +1530,41 @@ model CryptoTradeTransaction {
   @@index([type, status, needsReview, nextReconcileAt, id])
   @@index([payoutAccountId])
   @@map("crypto_trade_transactions")
+}
+
+/// The payment of a buy paid by mobile money: one row per trade, written with it. Asking the operator for the money can
+/// charge the customer, so every ask first claims this row (state and attempt, one conditional UPDATE). The phone number is
+/// never stored in full and a one-time code never at all. Hand-written CHECK mobile_money_charges_shape_check.
+model MobileMoneyCharge {
+  id      String                 @id @default(uuid(7)) @db.Uuid
+  tradeId String                 @unique @map("trade_id") @db.Uuid
+  trade   CryptoTradeTransaction @relation(fields: [tradeId], references: [id], onDelete: Restrict)
+  state   MobileMoneyChargeState @default(READY)
+
+  // How many times the operator was asked. The fields below are the last attempt's.
+  attempt       Int                  @default(0)
+  operator      MobileMoneyOperator?
+  phoneLastFour String?              @map("phone_last_four")
+  startedAt     DateTime?            @map("started_at") @db.Timestamptz
+  // Why it stands where it does: a ChargeNote (mobile-money-charge.ts).
+  note          String?
+  otpAttempts   Int                  @default(0) @map("otp_attempts")
+  otpSentAt     DateTime?            @map("otp_sent_at") @db.Timestamptz
+  // What the operator adds, as the provider reported it, in the trade's fiat currency.
+  fee           Decimal?             @db.Decimal(24, 8)
+
+  // The provider's id of the deposit last seen on the order, and the one seen before this attempt: a failure of that one
+  // says nothing about this attempt.
+  depositId        String? @map("deposit_id")
+  earlierDepositId String? @map("earlier_deposit_id")
+
+  // When the customer's status screen last made us ask the provider.
+  checkedAt DateTime? @map("checked_at") @db.Timestamptz
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@map("mobile_money_charges")
 }
 
 /// YC1 (D-022): which provider takes a new trade, per customer country, direction and payment method. No enabled row means
@@ -1507,11 +1578,12 @@ model TradeRoute {
   direction     TradeDirection
   paymentMethod PaymentMethodType @map("payment_method")
   provider      TradeProviderId
-  // Off until someone turns the route on. A YELLOW_CARD route that is on still trades only while countryReadiness is empty.
+  // Off until someone turns the route on. A YELLOW_CARD route that is on still trades only while countryReadiness is empty,
+  // and Quidax's Ghana routes only while quidaxRouteReadiness is (quidax-route-readiness.ts).
   enabled       Boolean           @default(false)
 
   // YC3 (B214): our own limits per trade on this route, in `currency`: what the customer pays (buy) or is paid (sell).
-  // Required for a YELLOW_CARD route, unused for QUIDAX (platform_settings applies there). All three or none, and
+  // Required for a YELLOW_CARD route and for Quidax buys in Ghana, unused for Quidax in Nigeria (platform_settings). All three or none, and
   // 0 < min <= max (hand-written CHECK trade_routes_limits_check).
   minAmount Decimal? @map("min_amount") @db.Decimal(20, 2)
   maxAmount Decimal? @map("max_amount") @db.Decimal(20, 2)
@@ -1638,6 +1710,23 @@ model CountryLaunchCheck {
 
   @@index([countryCode, recordedAt])
   @@map("country_launch_checks")
+}
+
+/// D-027: what a person confirmed about a provider in a country, with the proof. Always a new row; of each kind the newest
+/// decides. Written by scripts/quidax-ghana-routes.js. Hand-written CHECK trade_route_confirmations_shape_check.
+model TradeRouteConfirmation {
+  id           String            @id @default(uuid(7)) @db.Uuid
+  countryCode  String            @map("country_code")
+  provider     TradeProviderId
+  confirmation RouteConfirmation
+  passed       Boolean
+  // Where the proof is: a letter, a ticket, a contract. No customer details.
+  evidence     String
+  recordedBy   String            @map("recorded_by")
+  recordedAt   DateTime          @default(now()) @map("recorded_at") @db.Timestamptz
+
+  @@index([countryCode, provider, recordedAt])
+  @@map("trade_route_confirmations")
 }
 
 model QuidaxRampQuote {

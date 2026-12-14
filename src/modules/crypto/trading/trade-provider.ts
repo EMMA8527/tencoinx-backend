@@ -1,12 +1,14 @@
 import type {
   CryptoSaleState,
   CryptoTradeTransaction,
+  MobileMoneyOperator,
   PaymentMethodType,
   PayoutAccount,
   Prisma,
   TradeProviderId,
   TransactionStatus,
 } from '@prisma/client';
+import type { ChargeRefusal } from '../../../services/quidax/quidax-mobile-money';
 import type { VerifiedName } from '../../../utils/name-match.util';
 import type { ReviewReason } from '../../reconciliation/review';
 import type { BuyDestination } from '../lib/buy-destination';
@@ -24,8 +26,8 @@ import type { BuyDestination } from '../lib/buy-destination';
  * Contract for every implementation
  * - A method that throws an HttpException has a message fit for the customer; the provider's own text is only logged.
  * - A throw from placeBuy or placeSell means "record nothing": at most an unpaid, unfunded order is left at the provider,
- *   which lapses. A provider whose lost answer could mean more than that needs a saved trade and a lookup before it fits
- *   here (docs-yellowcard-design.md §4).
+ *   which lapses. A step whose lost answer could mean more than that is not part of placeBuy: it runs after the trade is
+ *   saved, behind a claim, and its outcome comes from a lookup. Charging mobile money is one (MobileMoneyCharger).
  * - Amounts are Decimal. The one exception is PaymentInstructions.amountExpected, shown to the customer exactly as sent.
  * - No method is called inside a database transaction.
  */
@@ -43,7 +45,10 @@ export interface TradeProvider {
   /** What a sale would pay. Never places an order. */
   quoteSell(input: SellQuoteInput): Promise<IndicativeQuote>;
 
-  /** Places the order and returns how the customer pays for it. */
+  /** Set by a provider whose buys can be paid by mobile money. */
+  readonly mobileMoney?: MobileMoneyCharger;
+
+  /** Places the order and returns how the customer pays for it. Never takes money. */
   placeBuy(
     input: BuyOrderInput & { orderReference: string },
   ): Promise<PlacedBuy>;
@@ -84,7 +89,48 @@ export interface BuyOrderInput {
   /** The wallet currency, upper case. */
   currency: string;
   fiatAmount: Prisma.Decimal;
+  /** The route's way of paying. */
+  paymentMethod: PaymentMethodType;
 }
+
+/**
+ * Asks a mobile money operator for the customer's money. MobileMoneyBuys alone calls it, and only after claiming the
+ * trade's charge row: neither method is safe to repeat. Never throws for a provider problem.
+ */
+export interface MobileMoneyCharger {
+  charge(input: {
+    orderReference: string;
+    /** E.164 digits. */
+    phoneNumber: string;
+    operator: MobileMoneyOperator;
+  }): Promise<ChargeAnswer>;
+  /** Passes the customer's code on. Implementations neither store nor log it. */
+  submitOtp(input: { orderReference: string; otp: string }): Promise<OtpAnswer>;
+}
+
+/** What is said to be charged, where the provider says. */
+interface ChargeFigures {
+  readonly amount: Prisma.Decimal | null;
+  readonly fee: Prisma.Decimal | null;
+}
+
+export type ChargeAnswer =
+  | ({ kind: 'awaiting-approval' } & ChargeFigures)
+  | ({ kind: 'needs-otp' } & ChargeFigures)
+  /** No charge exists. */
+  | { kind: 'refused'; reason: ChargeRefusal }
+  /** The provider says the charge failed, in words that could cover one that was made: the order decides. */
+  | { kind: 'said-failed' }
+  /** The customer may have been charged. */
+  | { kind: 'unclear'; reason: string };
+
+export type OtpAnswer =
+  /** Taken. Not a payment: the order says when there is one. */
+  | { kind: 'accepted' }
+  | { kind: 'wrong' }
+  /** Never looked at. */
+  | { kind: 'not-sent' }
+  | { kind: 'unclear'; reason: string };
 
 export interface SellQuoteInput {
   token: string;
@@ -102,7 +148,10 @@ export interface PlaceSellInput {
   chain: string;
   currency: string;
   cryptoAmount: Prisma.Decimal;
-  /** The customer's own account, its name already matched to the verified one. */
+  /**
+   * The customer's own account, its name already matched to the verified one. For mobile money that name is the customer's
+   * by construction and proves nothing (B115): the provider must resolve the owner itself.
+   */
   payoutAccount: PayoutAccount;
 }
 
@@ -125,15 +174,18 @@ export interface OrderQuote {
 export type TradeQuote = IndicativeQuote | OrderQuote;
 
 /** How the customer pays for a buy. One variant per way of paying. */
-export type PaymentInstructions = {
-  kind: typeof PaymentMethodType.BANK_TRANSFER;
-  accountName: string;
-  accountNumber: string;
-  bankName: string;
-  /** Exactly as the provider wrote it: the customer must pay this figure. */
-  amountExpected: string;
-  reference: string;
-};
+export type PaymentInstructions =
+  | {
+      kind: typeof PaymentMethodType.BANK_TRANSFER;
+      accountName: string;
+      accountNumber: string;
+      bankName: string;
+      /** Exactly as the provider wrote it: the customer must pay this figure. */
+      amountExpected: string;
+      reference: string;
+    }
+  /** Nothing to show yet: the operator is asked once the trade is saved (MobileMoneyCharger). */
+  | { kind: typeof PaymentMethodType.MOBILE_MONEY };
 
 interface PlacedOrder {
   /** The trade's own reference, which the customer sees. */

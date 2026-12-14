@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { QuidaxModule } from '../../../services/quidax/quidax.module';
 import { CountryReadinessService } from './country-readiness.service';
+import { MobileMoneyBuys } from './mobile-money-buys.service';
 import { QuidaxProvider } from './quidax.provider';
 import type { TradeProvider } from './trade-provider';
 import { TRADE_PROVIDERS, TradeProviders } from './trade-providers.service';
@@ -22,6 +23,7 @@ import { YellowCardCustomers } from './yellowcard-customers.service';
     CountryReadinessService,
     YellowCardCustomers,
     TradeRoutes,
+    MobileMoneyBuys,
   ],
   exports: [
     QuidaxProvider,
@@ -29,6 +31,7 @@ import { YellowCardCustomers } from './yellowcard-customers.service';
     CountryReadinessService,
     YellowCardCustomers,
     TradeRoutes,
+    MobileMoneyBuys,
   ],
 })
 export class TradingModule {}

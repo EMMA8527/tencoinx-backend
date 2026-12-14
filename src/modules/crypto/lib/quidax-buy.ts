@@ -17,6 +17,12 @@ import {
   type ReviewReason,
 } from '../../reconciliation/review';
 import type { BuyApplyResult, SyncResult } from '../trading/trade-provider';
+import {
+  applyOrderToCharge,
+  depositFee,
+  isMobileMoneyBuy,
+  isPaidDeposit,
+} from './mobile-money-charge';
 
 /**
  * B70: moves Quidax buys out of PENDING, from Quidax's own record of the order (GET on_ramp_transaction/{merchant
@@ -93,6 +99,30 @@ export function mapQuidaxBuyStatus(raw: string): QuidaxBuyMapping {
   return isQuidaxRampStatus(status)
     ? MAPPING[status]
     : { kind: 'review', status: null, reason: 'provider-status-unrecognised' };
+}
+
+/**
+ * As mapQuidaxBuyStatus, for a whole record: a buy whose mobile money payment Quidax reports as received is never unpaid
+ * or over without a refund. Quidax documents a GHS order with `status: failed` beside `mobile_money_deposit.status:
+ * success`, in its `processing` event ("preserved exactly as supplied"), so that pair keeps the buy open, for a person. A
+ * bank transfer has no mobile money deposit, so its mapping is unchanged. Pure, O(1).
+ */
+export function mapQuidaxBuyRecord(
+  record: Pick<QuidaxOnRampRecord, 'status' | 'mobileMoneyDeposit'>,
+): QuidaxBuyMapping {
+  const mapping = mapQuidaxBuyStatus(record.status);
+  if (!isPaidDeposit(record.mobileMoneyDeposit)) return mapping;
+  if (mapping.status === TransactionStatus.PENDING)
+    return { kind: 'status', status: TransactionStatus.PROCESSING };
+  return record.status !== 'refunded' &&
+    (mapping.status === TransactionStatus.FAILED ||
+      mapping.status === TransactionStatus.CANCELLED)
+    ? {
+        kind: 'review',
+        status: TransactionStatus.PROCESSING,
+        reason: 'provider-needs-attention',
+      }
+    : mapping;
 }
 
 const RANK: Record<TransactionStatus, number> = {
@@ -175,10 +205,23 @@ export async function applyQuidaxBuyRecord(
   const mismatch = orderMismatch(trade, record);
   const mapping: QuidaxBuyMapping = mismatch
     ? { kind: 'review', status: null, reason: 'provider-record-mismatch' }
-    : mapQuidaxBuyStatus(record.status);
-  const target = mapping.status;
+    : mapQuidaxBuyRecord(record);
+  const paid = !mismatch && isPaidDeposit(record.mobileMoneyDeposit);
 
   const outcome = await prisma.$transaction(async (tx) => {
+    const { expired } =
+      isMobileMoneyBuy(trade) && !mismatch
+        ? await applyOrderToCharge(
+            tx,
+            trade,
+            {
+              deposit: record.mobileMoneyDeposit,
+              unpaid: mapping.status === TransactionStatus.PENDING,
+            },
+            now,
+          )
+        : { expired: false };
+    const target = expired ? TransactionStatus.CANCELLED : mapping.status;
     let moved = false;
     if (target !== null && RANK[target] > 0) {
       const { count } = await tx.cryptoTradeTransaction.updateMany({
@@ -214,6 +257,15 @@ export async function applyQuidaxBuyRecord(
     ) {
       review = 'conflicting-final-status';
     }
+    if (
+      !review &&
+      paid &&
+      record.status !== 'refunded' &&
+      (current.status === TransactionStatus.CANCELLED ||
+        current.status === TransactionStatus.FAILED)
+    ) {
+      review = 'buy-paid-after-closed';
+    }
     const flagged = review
       ? await flagTradeForReview(tx, trade.id, review)
       : false;
@@ -221,7 +273,13 @@ export async function applyQuidaxBuyRecord(
     // Only what Quidax's API said, for the person reviewing and for support. Never a webhook body.
     await tx.cryptoTradeTransaction.update({
       where: { id: trade.id },
-      data: { providerStatus: record.status, providerSyncedAt: now },
+      data: {
+        providerStatus: record.status,
+        providerSyncedAt: now,
+        ...(paid
+          ? { fee: depositFee(record.mobileMoneyDeposit) ?? undefined }
+          : {}),
+      },
     });
     return { status: current.status, moved, review, flagged };
   });
@@ -265,6 +323,15 @@ function payoutJson(record: QuidaxOnRampRecord): Prisma.InputJsonObject {
           fiatDeposit: {
             status: record.fiatDeposit.status,
             amount: record.fiatDeposit.amount,
+          },
+        }
+      : {}),
+    ...(record.mobileMoneyDeposit
+      ? {
+          mobileMoneyDeposit: {
+            status: record.mobileMoneyDeposit.status,
+            amount: record.mobileMoneyDeposit.amount,
+            fee: record.mobileMoneyDeposit.fee,
           },
         }
       : {}),

@@ -6,10 +6,45 @@ import {
   IsOptional,
   IsIn,
   IsUUID,
+  ValidateNested,
   Matches,
   MaxLength,
 } from 'class-validator';
 import { Type } from 'class-transformer';
+import { MobileMoneyOperator, PaymentMethodType } from '@prisma/client';
+
+const OPERATORS = Object.values(MobileMoneyOperator);
+
+/** Who pays a mobile money buy. Our trading partner checks that the number is registered in the buyer's verified name. */
+export class MobileMoneyPayerDto {
+  @ApiProperty({
+    example: '0241234567',
+    description:
+      'A Ghana mobile money number, local (0241234567) or international (+233241234567).',
+  })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(20)
+  phoneNumber: string;
+
+  @ApiProperty({ enum: OPERATORS })
+  @IsIn(OPERATORS)
+  operator: MobileMoneyOperator;
+}
+
+export class RetryMobileMoneyDto extends MobileMoneyPayerDto {
+  @ApiProperty()
+  @IsString()
+  @IsNotEmpty()
+  pin: string;
+}
+
+export class SubmitMobileMoneyOtpDto {
+  @ApiProperty({ description: 'The code the operator sent to the customer.' })
+  @IsString()
+  @Matches(/^[A-Za-z0-9]{3,12}$/, { message: 'Enter the code as it was sent' })
+  otp: string;
+}
 
 export class BuyCryptoDto {
   @ApiProperty({
@@ -63,6 +98,17 @@ export class BuyCryptoDto {
   @IsOptional()
   @MaxLength(256)
   walletAddress?: string;
+
+  @ApiProperty({
+    required: false,
+    type: MobileMoneyPayerDto,
+    description:
+      'Required where buys are paid by mobile money (Ghana); refused elsewhere (400).',
+  })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => MobileMoneyPayerDto)
+  mobileMoney?: MobileMoneyPayerDto;
 
   @ApiProperty()
   @IsString()
@@ -119,7 +165,7 @@ export class SellCryptoDto {
   @ApiProperty({
     required: false,
     description:
-      "B26 (additive): the payout account to pay. Must be the caller's own active, verified bank account in the wallet currency, in the caller's verified name. Defaults to the default account.",
+      "B26 (additive): the payout account to pay. Must be the caller's own active, verified bank account (or, in Ghana, mobile money account) in the wallet currency, in the caller's verified name. Defaults to the default account.",
   })
   @IsUUID()
   @IsOptional()
@@ -189,6 +235,16 @@ export class GetTradeQuoteDto {
   @IsString()
   @IsOptional()
   currency?: string;
+
+  @ApiProperty({
+    required: false,
+    enum: [PaymentMethodType.BANK_TRANSFER, PaymentMethodType.MOBILE_MONEY],
+    description:
+      "How the buy is paid or the sale is paid out. Defaults to the country's own: bank transfer in Nigeria, mobile money in Ghana.",
+  })
+  @IsIn([PaymentMethodType.BANK_TRANSFER, PaymentMethodType.MOBILE_MONEY])
+  @IsOptional()
+  paymentMethod?: PaymentMethodType;
 }
 
 export class GetTradeRatesDto {

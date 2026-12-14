@@ -23,6 +23,8 @@ import {
   SellCryptoDto,
   GetTradeQuoteDto,
   GetTradeRatesDto,
+  RetryMobileMoneyDto,
+  SubmitMobileMoneyOtpDto,
 } from './dto/crypto-trade.dto';
 import { CryptoTransactionHistoryQueryDto } from './dto/crypto-transaction.dto';
 import { formatCryptoTransactionHistoryItem } from './utils/crypto-transaction-history.util';
@@ -55,15 +57,30 @@ import { TradeableAssetService } from 'src/services/tradeable-asset/tradeable-as
 import { logUserActivity, USER_ACTIVITY } from 'src/utils/user-activity.util';
 import { ExchangeRateService } from 'src/services/exchange-rate/exchange-rate.service';
 import { NotificationService } from 'src/services/notification/notification.service';
+import { MobileMoneyBuys } from './trading/mobile-money-buys.service';
+import {
+  quidaxCurrencyOfCountry,
+  quidaxMethods,
+} from 'src/services/quidax/quidax-currencies';
+import {
+  isMobileMoneyBuy,
+  paymentView,
+  type PaymentView,
+} from './lib/mobile-money-charge';
 import type {
+  PlacedBuy,
   PlacedSell,
   SellQuoteInput,
   TradeCustomer,
   TradeProvider,
 } from './trading/trade-provider';
 import { TradeProviders } from './trading/trade-providers.service';
-import { TradeRoutes } from './trading/trade-routes.service';
 import {
+  type NewTradeRoute,
+  TradeRoutes,
+} from './trading/trade-routes.service';
+import {
+  freshBuyMerchantReference,
   freshSaleMerchantReference,
   merchantReference,
 } from './lib/merchant-reference';
@@ -104,7 +121,7 @@ import {
   namesMatch,
   notifySaleSendOutcome,
   resolveSaleChain,
-  SALE_NAME_MISMATCH,
+  saleNameMismatch,
 } from './lib/crypto-sale';
 import {
   readStoredVerifiedName,
@@ -164,6 +181,9 @@ export function walletIdempotencyKey(userId: string, chain: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 
+const limitText = (limit: Prisma.Decimal | number): string =>
+  typeof limit === 'number' ? limit.toLocaleString() : decimalString(limit);
+
 const isTransactionType = (value: string): value is TransactionType =>
   Object.hasOwn(TransactionType, value);
 
@@ -193,6 +213,7 @@ export class CryptoService {
     @Inject('OpenXSwitchLib') private readonly openXSwitchLib: OpenXSwitchLib,
     private readonly openXSwitchService: OpenXSwitchService,
     private readonly tradeRoutes: TradeRoutes,
+    private readonly mobileMoneyBuys: MobileMoneyBuys,
     private readonly tradeProviders: TradeProviders,
     private readonly tradeableAssetService: TradeableAssetService,
     private readonly exchangeRateService: ExchangeRateService,
@@ -1033,13 +1054,27 @@ export class CryptoService {
     // B109: a sell quote is a non-binding price; it never places an order (each sale places its own).
     if (query.action === 'sell') {
       return this.sellQuote(
-        await this.routedProvider(user, TradeDirection.SELL),
+        (
+          await this.newTradeRoute(
+            user,
+            TradeDirection.SELL,
+            query.paymentMethod,
+          )
+        ).provider,
         { token, network, currency, cryptoAmount: amount },
       );
     }
     // D-019: a buy quote can place an order in the customer's name, so it needs the verified identity first.
     const customer = this.buyCustomer(user);
-    const provider = await this.routedProvider(user, TradeDirection.BUY);
+    const paymentMethod =
+      query.paymentMethod ?? this.defaultMethod(user, TradeDirection.BUY);
+    const { provider, limits } = await this.newTradeRoute(
+      user,
+      TradeDirection.BUY,
+      paymentMethod,
+    );
+    if (limits)
+      this.assertWithinLimit(amount, limits.min, limits.max, currency);
     // B97: priced for the buyer's own wallet, on the provider's network for that wallet's chain (buyDestination).
     const quote = await provider.quoteBuy({
       customer,
@@ -1053,6 +1088,7 @@ export class CryptoService {
       ),
       currency,
       fiatAmount: amount,
+      paymentMethod,
     });
     const order = quote.kind === 'order' ? quote : null;
     const fiatAmount = quote.fiatAmount.toNumber();
@@ -1202,19 +1238,32 @@ export class CryptoService {
 
   /**
    * YC1: the provider a new trade of this customer goes to (TradeRoutes), or a 400. The country is the one stored on the
-   * customer's profile; nothing in a request names a country or a provider. Every trade is paid by bank transfer today.
+   * customer's profile; nothing in a request names a country or a provider. `paymentMethod` defaults to the country's own.
    */
-  private routedProvider(
+  private newTradeRoute(
     user: AuthRequest['user'],
     direction: TradeDirection,
-  ): Promise<TradeProvider> {
+    paymentMethod = this.defaultMethod(user, direction),
+  ): Promise<NewTradeRoute> {
     if (!user.profile) throw new BadRequestException('User not found');
-    return this.tradeRoutes.providerForNewTrade({
+    return this.tradeRoutes.routeForNewTrade({
       userId: user.id,
       countryCode: user.profile.countryCode,
       direction,
-      paymentMethod: PaymentMethodType.BANK_TRANSFER,
+      paymentMethod,
     });
+  }
+
+  /** The usual way to pay or be paid in the customer's country: mobile money in Ghana, a bank transfer elsewhere. O(1). */
+  private defaultMethod(
+    user: AuthRequest['user'],
+    direction: TradeDirection,
+  ): PaymentMethodType {
+    const currency =
+      user.profile && quidaxCurrencyOfCountry(user.profile.countryCode);
+    return currency
+      ? quidaxMethods(currency, direction)[0]
+      : PaymentMethodType.BANK_TRANSFER;
   }
 
   /**
@@ -1222,17 +1271,17 @@ export class CryptoService {
    * answered after the route has changed or closed; only a new buy asks the route. The key is hashed with the user id, so
    * it can only find the caller's own trade. O(1), one or two reads by unique key.
    */
-  private async buyProvider(
+  private async buyRoute(
     user: AuthRequest['user'],
     groupReference: string,
-  ): Promise<TradeProvider> {
+  ): Promise<NewTradeRoute> {
     const placed = await this.prisma.cryptoTradeTransaction.findUnique({
       where: { transactionGroupReference: groupReference },
       select: { provider: true },
     });
     return placed
-      ? this.tradeProviders.require(placed.provider)
-      : this.routedProvider(user, TradeDirection.BUY);
+      ? { provider: this.tradeProviders.require(placed.provider), limits: null }
+      : this.newTradeRoute(user, TradeDirection.BUY);
   }
 
   async buyCrypto(req: AuthRequest, payload: BuyCryptoDto) {
@@ -1248,7 +1297,12 @@ export class CryptoService {
       'buy',
       payload.idempotencyKey,
     );
-    const provider = await this.buyProvider(user, idempotencyReference);
+    const paymentMethod = this.defaultMethod(user, TradeDirection.BUY);
+    const { provider, limits } = await this.buyRoute(
+      user,
+      idempotencyReference,
+    );
+    const payer = this.mobileMoneyPayer(paymentMethod, payload.mobileMoney);
 
     const { asset, chain } = await this.tradeableAssetService.assertTradeable(
       payload.token,
@@ -1267,7 +1321,12 @@ export class CryptoService {
     const { cryptoBuyMin, cryptoBuyMax } = req.platformSettings;
 
     const requested = this.tradeAmount(payload.amount, true, 'Amount');
-    this.assertWithinLimit(requested, cryptoBuyMin, cryptoBuyMax, currency);
+    if (limits) {
+      this.assertWithinLimit(requested, limits.min, limits.max, currency);
+    } else if (!payer) {
+      // Numbers meant as naira. A mobile money buy without route limits is one already placed, being replayed.
+      this.assertWithinLimit(requested, cryptoBuyMin, cryptoBuyMax, currency);
+    }
 
     const destination = await this.buyDestination(
       provider,
@@ -1283,12 +1342,8 @@ export class CryptoService {
         transactionGroupReference: idempotencyReference,
       },
     });
-    if (existingTrade) {
-      return {
-        message: 'Buy crypto initiated successfully',
-        data: this.toTradeResponse(existingTrade),
-      };
-    }
+    if (existingTrade) return this.placedBuyAnswer(existingTrade);
+    if (payer) await this.mobileMoneyBuys.assertNotTooMany(userId);
 
     // B38, early: refuse before placing an order that could not be kept. Rechecked under the lock below.
     await assertWithinKycLimits(this.prisma, {
@@ -1299,15 +1354,24 @@ export class CryptoService {
     });
 
     const order = await provider.placeBuy({
-      orderReference: idempotencyReference,
+      // A mobile money order gets its own reference, as a sale does (F2): a second tap, or a retry after a lost answer,
+      // places another unpaid order that lapses, and the trade's unique key keeps the first. Only a saved trade is charged.
+      orderReference: payer
+        ? freshBuyMerchantReference()
+        : idempotencyReference,
       customer,
       token,
       network,
       destination,
       currency,
       fiatAmount: requested,
+      paymentMethod,
     });
     const { fiatAmount, payment } = order;
+    const byMobileMoney = payment.kind === PaymentMethodType.MOBILE_MONEY;
+    if (byMobileMoney !== Boolean(payer)) {
+      throw new Error(`Buy placed to be paid by ${payment.kind}`);
+    }
 
     const newTradeData: Prisma.CryptoTradeTransactionCreateInput = {
       reference: order.reference,
@@ -1330,13 +1394,7 @@ export class CryptoService {
       cryptoNetwork: network?.toUpperCase(),
       walletAddress: destination.address,
       paymentMethod: payment.kind,
-      bankInfo: {
-        accountName: payment.accountName,
-        accountNumber: payment.accountNumber,
-        name: payment.bankName,
-        amountExpected: payment.amountExpected,
-        reference: payment.reference,
-      },
+      ...this.paymentColumns(payment),
       settlementInfo: order.records.settlementInfo,
       fiatResponse: order.records.fiatResponse,
       tradeResponse: order.records.tradeResponse,
@@ -1372,12 +1430,7 @@ export class CryptoService {
         }
       },
     );
-    if (!created) {
-      return {
-        message: 'Buy crypto initiated successfully',
-        data: this.toTradeResponse(trade),
-      };
-    }
+    if (!created) return this.placedBuyAnswer(trade);
 
     await logUserActivity(this.prisma, {
       userId,
@@ -1398,6 +1451,16 @@ export class CryptoService {
         }),
     );
 
+    if (payment.kind === PaymentMethodType.MOBILE_MONEY) {
+      // Only now, with the trade saved: this can charge the customer, whatever becomes of the answer.
+      if (payer) {
+        await this.mobileMoneyBuys.ask(
+          await this.mobileMoneyBuys.load(userId, trade.id),
+          payer,
+        );
+      }
+      return this.placedBuyAnswer(trade);
+    }
     return {
       message: 'Buy crypto initiated successfully',
       data: {
@@ -1407,6 +1470,148 @@ export class CryptoService {
         paymentReference: payment.reference,
       },
     };
+  }
+
+  /** The payer of a mobile money buy, or null for a bank transfer. A 400 when the request does not fit the country. */
+  private mobileMoneyPayer(
+    paymentMethod: PaymentMethodType,
+    sent: BuyCryptoDto['mobileMoney'],
+  ) {
+    if (paymentMethod !== PaymentMethodType.MOBILE_MONEY) {
+      if (sent) {
+        throw new BadRequestException(
+          'Purchases in your country are paid by bank transfer',
+        );
+      }
+      return null;
+    }
+    if (!sent) {
+      throw new BadRequestException(
+        'Choose the mobile money number to pay from',
+      );
+    }
+    return this.mobileMoneyBuys.payer('GH', sent);
+  }
+
+  private paymentColumns(
+    payment: PlacedBuy['payment'],
+  ): Pick<
+    Prisma.CryptoTradeTransactionCreateInput,
+    'bankInfo' | 'mobileMoneyCharge'
+  > {
+    switch (payment.kind) {
+      case PaymentMethodType.BANK_TRANSFER:
+        return {
+          bankInfo: {
+            accountName: payment.accountName,
+            accountNumber: payment.accountNumber,
+            name: payment.bankName,
+            amountExpected: payment.amountExpected,
+            reference: payment.reference,
+          },
+        };
+      case PaymentMethodType.MOBILE_MONEY:
+        return { mobileMoneyCharge: { create: {} } };
+      default: {
+        const unreachable: never = payment;
+        throw new Error(`Unhandled payment ${JSON.stringify(unreachable)}`);
+      }
+    }
+  }
+
+  /** A saved buy as POST /crypto/buy answers it. `payment` is there only for mobile money. One read for those, else none. */
+  private async placedBuyAnswer(trade: CryptoTradeTransaction) {
+    const payment = await this.mobileMoneyBuys.view(trade);
+    return {
+      message: 'Buy crypto initiated successfully',
+      data: {
+        ...this.toTradeResponse(trade),
+        ...(payment ? { payment } : {}),
+      },
+    };
+  }
+
+  /** The caller's own buy by reference; another customer's is a 404. */
+  private async ownBuy(
+    userId: string,
+    reference: string,
+  ): Promise<CryptoTradeTransaction> {
+    const trade = await this.prisma.cryptoTradeTransaction.findFirst({
+      where: { userId, reference, type: TransactionType.BUY_CRYPTO },
+    });
+    if (!trade) throw new NotFoundException('Purchase not found');
+    return trade;
+  }
+
+  private async ownMobileMoneyBuy(userId: string, reference: string) {
+    const trade = await this.ownBuy(userId, reference);
+    if (!isMobileMoneyBuy(trade)) {
+      throw new BadRequestException(
+        'This purchase is not paid by mobile money',
+      );
+    }
+    return trade;
+  }
+
+  private buyAnswer(
+    trade: CryptoTradeTransaction,
+    payment: PaymentView | null,
+  ) {
+    return {
+      data: {
+        ...this.toTradeResponse(trade),
+        needsReview: trade.needsReview,
+        payment,
+      },
+    };
+  }
+
+  /** One buy of the caller's, for the app's status screen. An open mobile money payment is asked about first. */
+  async getBuy(req: AuthRequest, reference: string) {
+    const found = await this.ownBuy(req.user.id, reference);
+    if (!isMobileMoneyBuy(found)) return this.buyAnswer(found, null);
+    const { trade, charge } = await this.mobileMoneyBuys.refreshed(found);
+    return this.buyAnswer(trade, paymentView(trade, charge));
+  }
+
+  /**
+   * Asks the operator again for a buy that was not charged (MobileMoneyBuys.askAgain). It can charge the customer, so it
+   * passes what a new buy passes: the verified identity and an open route. A closed route still shows where the buy stands.
+   */
+  async retryMobileMoney(
+    req: AuthRequest,
+    reference: string,
+    dto: RetryMobileMoneyDto,
+  ) {
+    const { user } = req;
+    this.buyCustomer(user);
+    const found = await this.ownMobileMoneyBuy(user.id, reference);
+    await this.newTradeRoute(
+      user,
+      TradeDirection.BUY,
+      PaymentMethodType.MOBILE_MONEY,
+    );
+    const { trade, charge } = await this.mobileMoneyBuys.askAgain(
+      user.id,
+      found.id,
+      this.mobileMoneyBuys.payer('GH', dto),
+    );
+    return this.buyAnswer(trade, paymentView(trade, charge));
+  }
+
+  /** The route is not asked: the customer is in the middle of a payment we asked for. */
+  async submitMobileMoneyOtp(
+    req: AuthRequest,
+    reference: string,
+    dto: SubmitMobileMoneyOtpDto,
+  ) {
+    const found = await this.ownMobileMoneyBuy(req.user.id, reference);
+    const { trade, charge } = await this.mobileMoneyBuys.submitOtp(
+      req.user.id,
+      found.id,
+      dto.otp,
+    );
+    return this.buyAnswer(trade, paymentView(trade, charge));
   }
 
   /**
@@ -1531,7 +1736,17 @@ export class CryptoService {
     if (req.withdrawalReplayOnly) throw withdrawalReplayGone();
     // YC1: a new sale, so the route picks its provider. After the replay: a sale already placed is answered whatever the
     // route says now.
-    const provider = await this.routedProvider(user, TradeDirection.SELL);
+    const payoutMethod = await this.salePayoutMethod(
+      userId,
+      profile.countryCode,
+      currency,
+      payload.payoutAccountId,
+    );
+    const { provider } = await this.newTradeRoute(
+      user,
+      TradeDirection.SELL,
+      payoutMethod,
+    );
 
     // The sell limits are in USD. No price means no check, so no sell: never priced at a guess.
     const tokenUsdPrice = (await this.usdPrices(token)).get(token);
@@ -1553,9 +1768,10 @@ export class CryptoService {
       userId,
       currency,
       payload.payoutAccountId,
+      payoutMethod,
     );
     if (!namesMatch(verifiedName, payoutAccount.accountName)) {
-      throw new BadRequestException(SALE_NAME_MISMATCH);
+      throw new BadRequestException(saleNameMismatch(payoutMethod));
     }
 
     const wallet = await this.prisma.cryptoWallet.findUnique({
@@ -1800,20 +2016,66 @@ export class CryptoService {
   }
 
   /**
-   * The bank account the sale pays: the one the customer chose (theirs, active, a verified bank account in the wallet
-   * currency; anything else is a 404, never another customer's), or their default. O(1) queries.
+   * How a sale is paid out: the kind of the account it names, or of the customer's default one. Only read where Quidax pays
+   * more than one kind (Ghana); anything else is a bank payout, and an account that is none of these is refused later.
+   */
+  private async salePayoutMethod(
+    userId: string,
+    countryCode: string,
+    currency: string,
+    payoutAccountId: string | undefined,
+  ): Promise<PaymentMethodType> {
+    const methods = quidaxCurrencyOfCountry(countryCode)?.payOut ?? [
+      PaymentMethodType.BANK_TRANSFER,
+    ];
+    if (methods.length === 1) return methods[0];
+    const account = await this.findPayoutAccount(
+      userId,
+      currency,
+      payoutAccountId,
+      methods,
+    );
+    return account?.methodType ?? methods[0];
+  }
+
+  /**
+   * The account the sale pays: the one the customer chose (theirs, active, a verified account of the
+   * payout's kind in the wallet currency; anything else is a 404, never another customer's), or their default. O(1) queries.
    */
   private async salePayoutAccount(
     userId: string,
     currency: string,
     payoutAccountId: string | undefined,
+    method: PaymentMethodType,
   ): Promise<PayoutAccount> {
-    const account = await this.prisma.payoutAccount.findFirst({
+    const account = await this.findPayoutAccount(
+      userId,
+      currency,
+      payoutAccountId,
+      [method],
+    );
+    if (!account?.bankName || !account.accountNumber || !account.accountName) {
+      if (payoutAccountId)
+        throw new NotFoundException('Payout account not found');
+      throw new BadRequestException(
+        `Add a ${method === PaymentMethodType.MOBILE_MONEY ? 'mobile money' : 'bank'} payout account in your own name before selling crypto`,
+      );
+    }
+    return account;
+  }
+
+  private findPayoutAccount(
+    userId: string,
+    currency: string,
+    payoutAccountId: string | undefined,
+    methods: readonly PaymentMethodType[],
+  ): Promise<PayoutAccount | null> {
+    return this.prisma.payoutAccount.findFirst({
       where: {
         userId,
         ...(payoutAccountId ? { id: payoutAccountId } : {}),
         status: GenericStatus.ACTIVE,
-        methodType: PaymentMethodType.BANK_TRANSFER,
+        methodType: { in: [...methods] },
         isVerified: true,
         OR: [
           { currencyCode: equalsIgnoreCase(currency) },
@@ -1822,14 +2084,6 @@ export class CryptoService {
       },
       orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }],
     });
-    if (!account?.bankName || !account.accountNumber || !account.accountName) {
-      if (payoutAccountId)
-        throw new NotFoundException('Payout account not found');
-      throw new BadRequestException(
-        'Add a bank payout account in your own name before selling crypto',
-      );
-    }
-    return account;
   }
 
   /** F3: the customer's price floor, exact; null when none was sent. The DTO has checked its shape. */
@@ -1948,7 +2202,7 @@ export class CryptoService {
       cryptoUsdPrice: input.tokenUsdPrice.toDecimalPlaces(8),
       walletAddress: input.wallet.address,
       settlementAddress: order.depositAddress,
-      paymentMethod: PaymentMethodType.BANK_TRANSFER,
+      paymentMethod: payoutAccount.methodType,
       bankInfo: order.records.bankInfo,
       settlementInfo: order.records.settlementInfo,
       cryptoResponse: order.records.cryptoResponse,
@@ -2026,8 +2280,8 @@ export class CryptoService {
    */
   private assertWithinLimit(
     value: Prisma.Decimal,
-    min: number,
-    max: number,
+    min: Prisma.Decimal | number,
+    max: Prisma.Decimal | number,
     unit: string,
   ) {
     if (
@@ -2037,7 +2291,7 @@ export class CryptoService {
       return;
 
     throw new BadRequestException(
-      `Amount must be between ${min.toLocaleString()} ${unit} and ${max.toLocaleString()} ${unit}.`,
+      `Amount must be between ${limitText(min)} ${unit} and ${limitText(max)} ${unit}.`,
     );
   }
 

@@ -4,6 +4,12 @@ import axios, { AxiosInstance, AxiosRequestConfig, AxiosResponse } from "axios";
 
 const REQUEST_TIMEOUT_MS = 30_000;
 
+/**
+ * `secretBody`: the request carries a one-time code the other side may quote back, so a failure is logged by status only.
+ * redactForLog masks runs of six digits; a code can be shorter.
+ */
+export type HttpRequestConfig = AxiosRequestConfig & { secretBody?: boolean };
+
 export interface HttpClientProviderConfig {
     baseURL: string;
     headers?: Record<string, any>;
@@ -42,8 +48,9 @@ export class HttpClient {
             (err) => {
                 // Normalize errors. The axios error itself carries the request headers and body: never log it.
                 const data = cleanJson(err.response?.data);
+                const detail = err.config?.secretBody ? 'not logged' : redactForLog(data);
                 this.logger.warn(
-                    `${err.config?.method?.toUpperCase()} ${String(err.config?.url).split('?')[0]} failed (${err.response?.status ?? err.code}): ${redactForLog(data)}`,
+                    `${err.config?.method?.toUpperCase()} ${String(err.config?.url).split('?')[0]} failed (${err.response?.status ?? err.code}): ${detail}`,
                 );
                 return Promise.reject({
                     message: data || err.message,
@@ -58,7 +65,7 @@ export class HttpClient {
         return res.data;
     }
 
-    async post<T = any>(url: string, data?: any, config?: AxiosRequestConfig): Promise<T> {
+    async post<T = any>(url: string, data?: any, config?: HttpRequestConfig): Promise<T> {
         const res = await this.client.post(url, data, config);
         return res.data;
     }

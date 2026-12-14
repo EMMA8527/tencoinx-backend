@@ -23,3 +23,8 @@ export function merchantReference(
 export function freshSaleMerchantReference(): string {
   return `tcx-sell-${randomBytes(16).toString('hex')}`;
 }
+
+/** As freshSaleMerchantReference, for a buy paid by mobile money. */
+export function freshBuyMerchantReference(): string {
+  return `tcx-buy-${randomBytes(16).toString('hex')}`;
+}

@@ -187,6 +187,11 @@ export const AUTH_THROTTLE_PRESETS = {
     identity: { limit: 30, ttl: 15 * MINUTE, blockDuration: 15 * MINUTE },
     scope: 'identity-only',
   },
+  /** Asking a mobile money operator again puts a prompt on somebody's phone. The hourly bound per customer is in the service. */
+  mobileMoneyCharge: {
+    identity: { limit: 10, ttl: 15 * MINUTE, blockDuration: 15 * MINUTE },
+    scope: 'identity-only',
+  },
   /** Checks the PIN outside a money action: PIN sign-in, PIN change. Both also have their own lockout (pin-attempts). */
   pin: {
     identity: { limit: 10, ttl: 15 * MINUTE, blockDuration: 15 * MINUTE },

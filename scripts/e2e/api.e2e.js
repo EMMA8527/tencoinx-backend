@@ -323,6 +323,7 @@ const { yellowCardChecks } = require('./yellowcard-checks');
 const { yellowCardCatalogChecks } = require('./yellowcard-catalog-checks');
 const { yellowCardReplayChecks } = require('./yellowcard-replay-checks');
 const { yellowCardCustomerChecks } = require('./yellowcard-customer-checks');
+const { quidaxGhanaChecks } = require('./quidax-ghana-checks');
 
 let app;
 let prisma;
@@ -653,14 +654,14 @@ async function resetDatabase() {
   await insertTradeRoutes();
 }
 
-/** YC1: puts back the trade routes a migrated database starts with, by running the init migration's own INSERT. */
+/** YC1: puts back the trade routes a migrated database starts with, by running the migrations' own INSERTs. */
 async function insertTradeRoutes() {
   const migrations = path.join(ROOT, 'prisma/migrations');
   const sql = fs.readdirSync(migrations, { withFileTypes: true }).filter((entry) => entry.isDirectory())
     .map(({ name }) => fs.readFileSync(path.join(migrations, name, 'migration.sql'), 'utf8')).join('\n');
-  const [insert] = /^INSERT INTO "trade_routes"[^;]*;/m.exec(sql) ?? [];
-  if (!insert) throw new Error('the migration inserts no trade_routes: no customer could trade');
-  await prisma.$executeRawUnsafe(insert);
+  const inserts = sql.match(/^INSERT INTO "trade_routes"[^;]*;/gm) ?? [];
+  if (!inserts.length) throw new Error('the migrations insert no trade_routes: no customer could trade');
+  for (const insert of inserts) await prisma.$executeRawUnsafe(insert);
 }
 
 async function seed() {
@@ -8051,8 +8052,8 @@ async function main() {
     };
     const due = (trade, data = {}) => prisma.cryptoTradeTransaction.update({ where: { id: trade.id }, data: { needsReview: false, reviewReason: null, createdAt: new Date(Date.now() - 3_600_000), nextReconcileAt: new Date(Date.now() - 60_000), ...data } });
 
-    const seeded = await prisma.tradeRoute.findMany({ orderBy: { direction: 'asc' } });
-    check('YC1: the migration gives exactly Nigeria\'s two routes: buy and sell by bank transfer, Quidax, enabled', JSON.stringify(seeded.map((r) => [r.countryCode, r.direction, r.paymentMethod, r.provider, r.enabled])) === '[["NG","BUY","BANK_TRANSFER","QUIDAX",true],["NG","SELL","BANK_TRANSFER","QUIDAX",true]]', seeded);
+    const seeded = await prisma.tradeRoute.findMany({ where: { enabled: true }, orderBy: { direction: 'asc' } });
+    check('YC1: the migrations turn on exactly Nigeria\'s two routes: buy and sell by bank transfer, Quidax', JSON.stringify(seeded.map((r) => [r.countryCode, r.direction, r.paymentMethod, r.provider, r.enabled])) === '[["NG","BUY","BANK_TRANSFER","QUIDAX",true],["NG","SELL","BANK_TRANSFER","QUIDAX",true]]', seeded);
     const badCountry = await prisma.tradeRoute.create({ data: { countryCode: 'gh', direction: 'BUY', paymentMethod: 'BANK_TRANSFER', provider: 'QUIDAX' } }).then(() => 'stored', String);
     const twin = await prisma.tradeRoute.create({ data: { countryCode: 'NG', direction: 'BUY', paymentMethod: 'BANK_TRANSFER', provider: 'YELLOW_CARD' } }).then(() => 'stored', (error) => error.code);
     const noProvider = await prisma.$executeRawUnsafe(`INSERT INTO crypto_trade_transactions (id, reference, user_id, type) VALUES (gen_random_uuid(), 'x', gen_random_uuid(), 'BUY_CRYPTO')`).then(() => 'stored', String);
@@ -8218,6 +8219,10 @@ async function main() {
 
   await section('YC4 B: ID numbers encrypted, countries, dates, ID types, address', async () => {
     await yellowCardCustomerChecks({ app, api, check, prisma, dist, capturedLogs, signUpAndIn, resetLimits, withPatched, waitFor, kycRecord, kycWebhook, kycProfile, kycHistory, vaultOf, flw, kycNameCols, setDojahEntity: (entity) => { dojahEntity = entity; } });
+  });
+
+  await section('QGH: Quidax in Ghana, mobile money buys, sales, and the routes that keep both off', async () => {
+    await quidaxGhanaChecks({ api, check, prisma, dist, Prisma, capturedLogs, signUpAndIn, resetLimits, withPatched, quidaxWebhook, quidaxService: app.get(QuidaxService), reconciler: app.get(WithdrawalReconcilerService, { strict: false }), notifyEvents, notificationQueueIdle, PIN, mobileMoneyBuys: app.get(dist('modules/crypto/trading/mobile-money-buys.service').MobileMoneyBuys, { strict: false }) });
   });
 
   await section('Database errors never reach the client', async () => {

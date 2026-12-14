@@ -28,6 +28,8 @@ export type ReviewReason =
   | 'provider-record-mismatch'
   /** B70: Quidax reports a final status other than the final status we already recorded. */
   | 'conflicting-final-status'
+  /** A mobile money buy we had closed as unpaid or failed, whose payment Quidax then reports as received. */
+  | 'buy-paid-after-closed'
   /** B81: OpenXSwitch's transaction names a chain that is not the chain of the wallet it names. */
   | 'chain-mismatch'
   /**
