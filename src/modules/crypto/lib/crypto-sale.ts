@@ -2,6 +2,7 @@ import type { Logger } from '@nestjs/common';
 import {
   type CryptoTradeTransaction,
   CryptoSaleState,
+  PaymentMethodType,
   Prisma,
   TransactionStatus,
   TransactionType,
@@ -240,6 +241,12 @@ export {
 /** The error when a payout account's name is not the customer's verified name (Quidax would refuse it too). */
 export const SALE_NAME_MISMATCH =
   'The name on this bank account does not match your verified name. Choose an account in your own name.';
+
+export function saleNameMismatch(method: PaymentMethodType): string {
+  return method === PaymentMethodType.MOBILE_MONEY
+    ? SALE_NAME_MISMATCH.replace('bank', 'mobile money')
+    : SALE_NAME_MISMATCH;
+}
 
 /** Bank account numbers are never stored on a trade or logged in full (AGENTS.md §4): the last 4 digits only. */
 export function maskAccountNumber(accountNumber: string): string {

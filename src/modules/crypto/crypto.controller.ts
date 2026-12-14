@@ -24,6 +24,8 @@ import {
   GetTradeQuoteDto,
   GetTradeRatesDto,
   GetTradeAssetsDto,
+  RetryMobileMoneyDto,
+  SubmitMobileMoneyOtpDto,
 } from './dto/crypto-trade.dto';
 import { CryptoTransactionHistoryQueryDto } from './dto/crypto-transaction.dto';
 import { type AuthRequest } from 'src/common/types/guards.types';
@@ -31,6 +33,7 @@ import { UserPinGuard } from 'src/common/guards/pin.guard';
 import { NewDeviceGuard } from 'src/common/guards/new-device.guard';
 import { UserPhoneVerificationGuard } from 'src/common/guards/phone-verification.guard';
 import { RequirePlatformFeature } from 'src/common/guards/platform-feature.guard';
+import { AuthThrottle } from 'src/common/throttle/auth-throttle.decorator';
 import { WithdrawalRateLimit } from 'src/common/interceptor/withdrawal-rate-limit.interceptor';
 import { TradeableAssetService } from 'src/services/tradeable-asset/tradeable-asset.service';
 
@@ -168,6 +171,52 @@ export class CryptoController {
   @ApiOperation({ summary: 'Buy Crypto' })
   buyCrypto(@Req() req: AuthRequest, @Body() dto: BuyCryptoDto) {
     return this.cryptoService.buyCrypto(req, dto);
+  }
+
+  @Get('buy/:reference')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: "One of the caller's buys by reference, with its payment step",
+    description:
+      'For a mobile money buy, `payment.step` says what to show: NOT_STARTED, CHECKING, AWAITING_APPROVAL, NEEDS_OTP, PAID, COMPLETED, REFUSED, FAILED or EXPIRED. Poll it every few seconds while the step is CHECKING or AWAITING_APPROVAL. `payment` is null for a bank transfer.',
+  })
+  getBuy(@Req() req: AuthRequest, @Param('reference') reference: string) {
+    return this.cryptoService.getBuy(req, reference);
+  }
+
+  @Post('buy/:reference/mobile-money/otp')
+  @HttpCode(HttpStatus.OK)
+  @AuthThrottle('otpVerify', 'session')
+  @ApiOperation({
+    summary:
+      'Send the code the operator gave the customer (payment.canSubmitOtp)',
+    description:
+      'Always answers with the payment as it now stands: a wrong code is a 200 with step NEEDS_OTP and reason WRONG_OTP. At most 5 codes a payment.',
+  })
+  submitMobileMoneyOtp(
+    @Req() req: AuthRequest,
+    @Param('reference') reference: string,
+    @Body() dto: SubmitMobileMoneyOtpDto,
+  ) {
+    return this.cryptoService.submitMobileMoneyOtp(req, reference, dto);
+  }
+
+  @Post('buy/:reference/mobile-money/retry')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(UserPhoneVerificationGuard, UserPinGuard)
+  @RequirePlatformFeature('tradingEnabled')
+  @AuthThrottle('mobileMoneyCharge', 'session')
+  @ApiOperation({
+    summary: 'Ask the operator for the payment again (payment.canRetry)',
+    description:
+      'Only starts a new payment when the last one is known not to have charged the customer; otherwise it answers with where that one stands. May name another number.',
+  })
+  retryMobileMoney(
+    @Req() req: AuthRequest,
+    @Param('reference') reference: string,
+    @Body() dto: RetryMobileMoneyDto,
+  ) {
+    return this.cryptoService.retryMobileMoney(req, reference, dto);
   }
 
   /**

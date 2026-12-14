@@ -3,6 +3,7 @@ import type {
   CryptoTransaction,
   FiatTransaction,
 } from '@prisma/client';
+import { PaymentMethodType } from '@prisma/client';
 import {
   PayNotificationType,
   PayTxMethod,
@@ -266,21 +267,21 @@ export function tradeNotificationContent(
         kind,
         trade,
         'Crypto sale started',
-        `We are sending ${decimalString(trade.cryptoAmount)} ${trade.cryptoCurrency} to our payout partner. ${decimalString(trade.fiatAmount, 2)} ${trade.fiatCurrency} will be paid to your bank account once it arrives.`,
+        `We are sending ${decimalString(trade.cryptoAmount)} ${trade.cryptoCurrency} to our payout partner. ${decimalString(trade.fiatAmount, 2)} ${trade.fiatCurrency} will be paid to your ${payoutPlace(trade)} once it arrives.`,
       );
     case 'crypto.sell.processing':
       return tradeUpdate(
         kind,
         trade,
         'Crypto received',
-        `Your ${decimalString(trade.cryptoAmount)} ${trade.cryptoCurrency} has arrived. Your ${trade.fiatCurrency} payout is on its way to your bank account.`,
+        `Your ${decimalString(trade.cryptoAmount)} ${trade.cryptoCurrency} has arrived. Your ${trade.fiatCurrency} payout is on its way to your ${payoutPlace(trade)}.`,
       );
     case 'crypto.sell.completed':
       return tradeUpdate(
         kind,
         trade,
         'Crypto sale completed',
-        `${decimalString(trade.fiatAmount, 2)} ${trade.fiatCurrency} has been paid to your bank account.`,
+        `${decimalString(trade.fiatAmount, 2)} ${trade.fiatCurrency} has been paid to your ${payoutPlace(trade)}.`,
       );
     case 'crypto.sell.failed':
       return tradeUpdate(
@@ -321,6 +322,14 @@ export function tradeNotificationContent(
       throw new Error(`Unhandled trade notification ${String(unreachable)}`);
     }
   }
+}
+
+function payoutPlace({
+  paymentMethod,
+}: Pick<CryptoTradeTransaction, 'paymentMethod'>): string {
+  return paymentMethod === PaymentMethodType.MOBILE_MONEY
+    ? 'mobile money account'
+    : 'bank account';
 }
 
 /** A buy status update (B70). The amounts are the order's own, never a balance, so the push text can carry them. */

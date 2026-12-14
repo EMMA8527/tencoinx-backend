@@ -95,6 +95,8 @@ async function yellowCardCatalogChecks(h) {
     lists = full();
     serveLists();
     const startedAt = new Date();
+    const routesOf = () => prisma.tradeRoute.findMany({ orderBy: { id: 'asc' } });
+    const routesBefore = await routesOf();
     const first = await catalog.sync();
     const momo = await stored('ug-buy-momo');
     const senegal = await stored('sn-buy-momo');
@@ -103,7 +105,7 @@ async function yellowCardCatalogChecks(h) {
     check('YC3 catalog: a first sync stores the three lists with amounts to the last digit (a max of 0 and an unstated one stay apart), leaves out what we do not trade, and says when',
       same(changesOf(first), { channels: '5,0,0,0', networks: '4,0,0,0', assets: '2,0,0,0' }) && momo.direction === 'BUY' && momo.paymentMethod === 'MOBILE_MONEY' && momo.active && momo.minAmount.toFixed() === '15000.12345678' && momo.maxAmount.isZero() && senegal.minAmount === null && senegal.maxAmount === null
       && bankNetwork.accountType === 'BANK_TRANSFER' && same(tether.limits, { buy: { UGX: { max: '50000000', min: '1000.5' } }, sell: {} }) && (await stored('ug-card')) === null && (await syncedAt()) >= startedAt && stub.requests.length === 3, { first: changesOf(first), momo, tether: tether.limits });
-    check('YC3 catalog: the sync creates no route and turns none on', (await prisma.tradeRoute.count()) === 2);
+    check('YC3 catalog: the sync creates no route and turns none on', same(await routesOf(), routesBefore));
 
     const before = await stored('ug-buy-bank');
     lists = { channels: [...full().channels].reverse(), networks: [...full().networks].reverse().map((n) => ({ ...n, channelIds: [...n.channelIds].reverse() })), coins: full().coins };

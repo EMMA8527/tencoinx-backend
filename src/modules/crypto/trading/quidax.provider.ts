@@ -3,12 +3,14 @@ import {
   BadRequestException,
   Injectable,
   Logger,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import {
   type CryptoTradeTransaction,
   PaymentMethodType,
   Prisma,
   type QuidaxRampQuote,
+  TradeDirection,
   TradeProviderId,
   TransactionType,
 } from '@prisma/client';
@@ -24,14 +26,24 @@ import type {
   QuidaxRampTransaction,
 } from '../../../services/quidax/quidax.interfaces';
 import {
+  quidaxMethods,
+  requireQuidaxCurrency,
+} from '../../../services/quidax/quidax-currencies';
+import {
+  localMobileMoneyNumber,
+  readChargeFailure,
+  readOtpFailure,
+} from '../../../services/quidax/quidax-mobile-money';
+import {
   quidaxCustomer,
+  QuidaxRequestError,
   QuidaxService,
 } from '../../../services/quidax/quidax.service';
 import { decimalString, parseDecimal } from '../../../utils/decimal.util';
 import { namesMatch } from '../../../utils/name-match.util';
 import {
   maskAccountNumber,
-  SALE_NAME_MISMATCH,
+  saleNameMismatch,
   syncQuidaxSale,
 } from '../lib/crypto-sale';
 import { merchantReference } from '../lib/merchant-reference';
@@ -39,8 +51,11 @@ import { syncQuidaxBuy } from '../lib/quidax-buy';
 import type {
   BuyApplyResult,
   BuyOrderInput,
+  ChargeAnswer,
   IndicativeQuote,
+  MobileMoneyCharger,
   OrderQuote,
+  OtpAnswer,
   PlacedBuy,
   PlacedSell,
   PlaceSellInput,
@@ -60,6 +75,8 @@ const QUOTE_LIFETIME_MS = 10 * 60 * 1000;
  * Quidax's steps do not line up with "quote, place, confirm", so they stay inside:
  * - A buy quote IS an unpaid Quidax order, stored as a QuidaxRampQuote. placeBuy claims that order, or places one, and
  *   confirms it; confirming only fetches the account to pay into.
+ * - A buy paid by mobile money (Ghana) is the same order, never confirmed: confirming opens a bank account, which Quidax
+ *   refuses for GHS. `mobileMoney` charges the customer once the trade is saved.
  * - A sale's deposit address exists only after its order is placed, the payout account attached and the order confirmed.
  *   The caller checks the price floor and the network fee after that; an order refused then is unfunded and lapses.
  */
@@ -67,6 +84,10 @@ const QUOTE_LIFETIME_MS = 10 * 60 * 1000;
 export class QuidaxProvider implements TradeProvider {
   readonly id = TradeProviderId.QUIDAX;
   readonly name = 'Quidax';
+  readonly mobileMoney: MobileMoneyCharger = {
+    charge: (input) => this.chargeMobileMoney(input),
+    submitOtp: (input) => this.submitMobileMoneyOtp(input),
+  };
   private readonly logger = new Logger(QuidaxProvider.name);
 
   constructor(
@@ -82,6 +103,8 @@ export class QuidaxProvider implements TradeProvider {
   /** Places a Quidax order, or answers the customer's unused one for the same request from the last 10 minutes. */
   async quoteBuy(input: BuyOrderInput): Promise<OrderQuote> {
     const { userId } = input.customer;
+    assertPaidBy(input.currency, TradeDirection.BUY, input.paymentMethod);
+    await this.assertWithinQuidaxLimits(input);
     await this.prisma.quidaxRampQuote.deleteMany({
       where: { userId, createdAt: { lt: quoteCutoff() } },
     });
@@ -123,6 +146,8 @@ export class QuidaxProvider implements TradeProvider {
     input: BuyOrderInput & { orderReference: string },
   ): Promise<PlacedBuy> {
     const { currency } = input;
+    assertPaidBy(currency, TradeDirection.BUY, input.paymentMethod);
+    await this.assertWithinQuidaxLimits(input);
     const quote = await this.claimQuote(await this.findRecentQuote(input));
     let response: QuidaxRampResponse;
     if (quote) {
@@ -132,6 +157,12 @@ export class QuidaxProvider implements TradeProvider {
       await this.storeQuote(input, response, { used: true });
     }
     const transaction = response.data;
+    if (input.paymentMethod === PaymentMethodType.MOBILE_MONEY)
+      return this.placedMobileMoneyBuy(
+        input,
+        response,
+        quote?.merchantReference ?? input.orderReference,
+      );
     const confirmation = (
       await this.quidax.confirmBuy(transaction.merchant_reference)
     ).data;
@@ -187,6 +218,138 @@ export class QuidaxProvider implements TradeProvider {
   }
 
   /**
+   * The placed order as a mobile money buy. Checked field by field against what was asked, as a sale is: the customer is
+   * charged next, for this order.
+   */
+  private placedMobileMoneyBuy(
+    input: BuyOrderInput,
+    response: QuidaxRampResponse,
+    orderReference: string,
+  ): PlacedBuy {
+    const transaction = response.data;
+    const refuse = (why: string): never => {
+      this.logger.error(
+        `Buy ${String(transaction.merchant_reference)}: ${why}; order not kept, nothing charged`,
+      );
+      throw new BadGatewayException(
+        'Unable to place this order right now. Please try again later.',
+      );
+    };
+    if (transaction.merchant_reference !== orderReference)
+      return refuse('Quidax answered for another merchant reference');
+    const fiatAmount = parseDecimal(transaction.from_amount);
+    const cryptoAmount = parseDecimal(transaction.to_amount);
+    if (
+      String(transaction.from_currency).toUpperCase() !== input.currency ||
+      !fiatAmount?.equals(input.fiatAmount)
+    )
+      return refuse('Quidax priced another amount or currency');
+    if (
+      String(transaction.to_currency).toUpperCase() !==
+        input.token.toUpperCase() ||
+      !cryptoAmount?.greaterThan(0)
+    )
+      return refuse('Quidax sells another coin, or none');
+    const transactionJson = toTransactionJson(transaction);
+    return {
+      reference: transaction.reference,
+      orderReference: transaction.merchant_reference,
+      providerTransactionId: transaction.public_id,
+      fiatAmount,
+      cryptoAmount,
+      cryptoCurrency: transaction.to_currency.toUpperCase(),
+      providerFee: new Prisma.Decimal(0),
+      payment: { kind: PaymentMethodType.MOBILE_MONEY },
+      records: {
+        settlementInfo: transactionJson,
+        fiatResponse: {},
+        tradeResponse: { initiate: transactionJson },
+      },
+    };
+  }
+
+  private async chargeMobileMoney(
+    input: Parameters<MobileMoneyCharger['charge']>[0],
+  ): Promise<ChargeAnswer> {
+    let charged: Awaited<ReturnType<QuidaxService['chargeMobileMoney']>>;
+    try {
+      charged = await this.quidax.chargeMobileMoney({
+        merchantReference: input.orderReference,
+        phoneNumber: input.phoneNumber,
+        operator: input.operator,
+      });
+    } catch (error) {
+      if (error instanceof QuidaxRequestError)
+        return readChargeFailure(error.failure);
+      // Our own key is missing: thrown before anything is sent.
+      if (error instanceof ServiceUnavailableException)
+        return { kind: 'refused', reason: 'UNAVAILABLE' };
+      throw error;
+    }
+    if (!charged) return { kind: 'unclear', reason: 'unreadable-answer' };
+    const figures = {
+      amount: parseDecimal(charged.amount),
+      fee: parseDecimal(charged.fee),
+    };
+    switch (charged.nextStep) {
+      case 'PIN':
+        return { kind: 'awaiting-approval', ...figures };
+      case 'OTP':
+        return { kind: 'needs-otp', ...figures };
+      default:
+        return { kind: 'unclear', reason: 'undocumented-next-step' };
+    }
+  }
+
+  private async submitMobileMoneyOtp(input: {
+    orderReference: string;
+    otp: string;
+  }): Promise<OtpAnswer> {
+    try {
+      return (await this.quidax.verifyMobileMoneyOtp(
+        input.orderReference,
+        input.otp,
+      ))
+        ? { kind: 'accepted' }
+        : { kind: 'unclear', reason: 'unreadable-answer' };
+    } catch (error) {
+      if (error instanceof QuidaxRequestError)
+        return readOtpFailure(error.failure);
+      if (error instanceof ServiceUnavailableException)
+        return { kind: 'not-sent' };
+      throw error;
+    }
+  }
+
+  /**
+   * Quidax's own limits, for a currency they bound (quidax-currencies.ts): a 400 that names the range, before an order is
+   * placed. When Quidax does not say, the order goes ahead and Quidax refuses it itself if it must.
+   */
+  private async assertWithinQuidaxLimits(input: BuyOrderInput): Promise<void> {
+    const { currency, fiatAmount } = input;
+    if (requireQuidaxCurrency(currency).buyLimits !== 'route-and-quidax')
+      return;
+    let limits: Awaited<ReturnType<QuidaxService['getBuyLimits']>>;
+    try {
+      limits = await this.quidax.getBuyLimits(currency);
+    } catch (error) {
+      if (!(error instanceof QuidaxRequestError)) throw error;
+      limits = null;
+    }
+    const min = parseDecimal(limits?.min);
+    const max = parseDecimal(limits?.max);
+    if (!min || !max) {
+      this.logger.warn(`Quidax gave no ${currency} buy limits; not checked`);
+      return;
+    }
+    if (fiatAmount.lessThan(min) || fiatAmount.greaterThan(max)) {
+      throw new BadRequestException(
+        `Amount must be between ${decimalString(min, 2)} ${currency} and ${decimalString(max, 2)} ${currency}.`,
+      );
+    }
+  }
+
+  /**
    * Places the Quidax off-ramp order and gets its deposit address, checking every answer against what was asked. Any
    * answer that is not ours is a 502 and nothing is sent: an unconfirmed or unpaid Quidax order lapses on its own.
    */
@@ -208,10 +371,20 @@ export class QuidaxProvider implements TradeProvider {
         ? value
         : refuse(`Quidax answered a non-text ${field}`);
 
+    const method = payoutAccount.methodType;
+    assertPaidBy(currency, TradeDirection.SELL, method);
     const bankCode = await this.quidax.resolveBankCode(
       payoutAccount.bankName,
       payoutAccount.bankCode,
+      { currency, method },
     );
+    // Mobile money numbers are stored as 233..., and Quidax's sample is the local form.
+    const { country } = requireQuidaxCurrency(currency);
+    const accountNumber =
+      method === PaymentMethodType.MOBILE_MONEY
+        ? (localMobileMoneyNumber(country, payoutAccount.accountNumber) ??
+          refuse('the payout number is not one of this country'))
+        : payoutAccount.accountNumber;
     const initiated = (
       await this.quidax.initiateSell({
         amount: decimalString(cryptoAmount),
@@ -262,8 +435,9 @@ export class QuidaxProvider implements TradeProvider {
       await this.quidax.addOffRampBankAccount(
         orderReference,
         bankCode,
-        payoutAccount.accountNumber,
+        accountNumber,
         currency,
+        method,
       )
     ).data;
     const attached: QuidaxPayoutAccount = {
@@ -281,7 +455,13 @@ export class QuidaxProvider implements TradeProvider {
         bank_code: text(attachedAnswer.metadata?.bank_code, 'bank_code'),
       },
     };
-    if (attached.metadata.account_number !== payoutAccount.accountNumber)
+    if (
+      attached.metadata.account_number !== accountNumber &&
+      // The same number written 233... is still the same account.
+      (method !== PaymentMethodType.MOBILE_MONEY ||
+        localMobileMoneyNumber(country, attached.metadata.account_number) !==
+          accountNumber)
+    )
       refuse('Quidax attached another account number');
     // Quidax's own resolution of the account's name, checked against the KYC name again: the stored name was resolved
     // by another provider when the account was added.
@@ -289,7 +469,7 @@ export class QuidaxProvider implements TradeProvider {
       this.logger.warn(
         `Sale ${orderReference}: Quidax's resolved account name does not match the verified name; refused, nothing sent`,
       );
-      throw new BadRequestException(SALE_NAME_MISMATCH);
+      throw new BadRequestException(saleNameMismatch(method));
     }
 
     const confirmed = (await this.quidax.confirmSell(orderReference)).data;
@@ -390,7 +570,7 @@ export class QuidaxProvider implements TradeProvider {
   ): Promise<QuidaxRampResponse> {
     const { customer, destination } = input;
     return this.quidax.initiateBuy({
-      amount: input.fiatAmount.toNumber(),
+      amount: decimalString(input.fiatAmount),
       currency: input.currency,
       token: input.token,
       network: destination.slug,
@@ -448,6 +628,21 @@ export class QuidaxProvider implements TradeProvider {
       data: { usedAt: new Date() },
     });
     return count === 1 ? quote : null;
+  }
+}
+
+/** A customer's wallet currency and their country's way of paying can disagree: refused before Quidax is asked. O(1). */
+function assertPaidBy(
+  currency: string,
+  direction: TradeDirection,
+  method: PaymentMethodType,
+): void {
+  if (
+    !quidaxMethods(requireQuidaxCurrency(currency), direction).includes(method)
+  ) {
+    throw new BadRequestException(
+      `This way of paying is not available in ${currency.toUpperCase()}`,
+    );
   }
 }
 

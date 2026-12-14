@@ -113,6 +113,29 @@ export interface QuidaxOnRampRecord {
     amount: string | null;
   } | null;
   fiatDeposit: { status: string | null; amount: string | null } | null;
+  /** A buy paid by mobile money (GHS); null for a bank transfer, and until a charge was asked for. */
+  mobileMoneyDeposit: {
+    publicId: string | null;
+    /** Documented: `success`. A failed one is read as `failed`; anything else is still open. */
+    status: string | null;
+    amount: string | null;
+    fee: string | null;
+  } | null;
+}
+
+/** POST initiate_mobile_money: the customer's next step. Its `instruction` text is Quidax's and is never shown (B130). */
+export interface QuidaxMobileMoneyCharge {
+  /** Upper case. Documented: PIN (approve on the phone) and OTP (send us the code). */
+  nextStep: string;
+  amount: string | null;
+  fee: string | null;
+  currency: string | null;
+}
+
+/** GET purchase_limits/buy: the least and most one customer may buy for, as plain decimals. */
+export interface QuidaxBuyLimits {
+  min: string;
+  max: string;
 }
 
 /** What the requery learnt: the order, a definite "Quidax has no such order", or nothing usable. */

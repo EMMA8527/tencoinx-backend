@@ -5,13 +5,31 @@ import {
   Logger,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import {
+  type MobileMoneyOperator,
+  PaymentMethodType,
+  TradeDirection,
+} from '@prisma/client';
 import type { VerifiedName } from '../../utils/name-match.util';
 import { redactForLog } from '../../utils/text.util';
 import { ApiKeyService } from '../api-key/api-key.service';
 import { HttpClient } from '../http-client';
 import {
+  type QuidaxCurrency,
+  requireQuidaxCurrency,
+  requireQuidaxPair,
+} from './quidax-currencies';
+import {
+  findOperator,
+  isMobileMoneyOperator,
+  QUIDAX_OPERATOR,
+  type QuidaxFailure,
+} from './quidax-mobile-money';
+import {
   QuidaxBankListResponse,
+  QuidaxBuyLimits,
   QuidaxCustomer,
+  QuidaxMobileMoneyCharge,
   QuidaxNetwork,
   QuidaxOffRampConfirmation,
   QuidaxOffRampLookup,
@@ -68,14 +86,24 @@ export const QUIDAX_CLIENT_ERROR_MESSAGE =
  * A Quidax call that failed. `providerStatus` is Quidax's HTTP status when it answered (undefined for a network error or
  * a timeout), so a caller can tell a definite refusal from an unclear outcome. `providerMessage` is Quidax's own text,
  * for matching a documented refusal (addOffRampBankAccount) only: never sent to the client, and logged only through
- * redactForLog. Still a 502 to the client by default, with the generic QUIDAX_CLIENT_ERROR_MESSAGE (B130).
+ * redactForLog. `providerFields` are the keys of a message that is an object (a validation refusal), never its values.
+ * Still a 502 to the client by default, with the generic QUIDAX_CLIENT_ERROR_MESSAGE (B130).
  */
 export class QuidaxRequestError extends BadGatewayException {
   constructor(
     readonly providerMessage: string,
     readonly providerStatus: number | undefined,
+    readonly providerFields: readonly string[] = [],
   ) {
     super(QUIDAX_CLIENT_ERROR_MESSAGE);
+  }
+
+  get failure(): QuidaxFailure {
+    return {
+      status: this.providerStatus,
+      message: this.providerMessage,
+      fields: this.providerFields,
+    };
   }
 }
 
@@ -84,9 +112,9 @@ export class QuidaxRequestError extends BadGatewayException {
  * (POST .../bank_account answers 400 "Name does not match"). The customer's to fix, so a 400 with a clear message.
  */
 export class QuidaxNameMismatchException extends BadRequestException {
-  constructor() {
+  constructor(method: PaymentMethodType = PaymentMethodType.BANK_TRANSFER) {
     super(
-      'The name on this bank account does not match your verified name. Choose an account in your own name.',
+      `The name on this ${method === PaymentMethodType.MOBILE_MONEY ? 'mobile money' : 'bank'} account does not match your verified name. Choose an account in your own name.`,
     );
   }
 }
@@ -121,8 +149,9 @@ export class QuidaxService {
     return network;
   }
 
+  /** `amount` is the exact fiat amount as a plain decimal string, never a float (B168). */
   async initiateBuy(input: {
-    amount: number;
+    amount: string;
     currency: string;
     token: string;
     network: string;
@@ -131,18 +160,19 @@ export class QuidaxService {
     /** quidaxCustomer: the buyer's verified name (B127, D-019). */
     customer: QuidaxCustomer;
   }): Promise<QuidaxRampResponse> {
-    this.assertNgnCurrency(input.currency);
+    const network = this.resolveNetwork(input.network);
+    requireQuidaxPair({ ...input, network, direction: TradeDirection.BUY });
     return this.initiate(
       '/api/v1/merchants/custodial/on_ramp_transactions/initiate',
       {
         from_currency: input.currency.toLowerCase(),
         to_currency: input.token.toLowerCase(),
-        from_amount: String(input.amount),
+        from_amount: input.amount,
         merchant_reference: input.merchantReference,
         customer: input.customer,
         wallet_address: {
           address: input.walletAddress,
-          network: this.resolveNetwork(input.network),
+          network,
         },
       },
     );
@@ -161,14 +191,15 @@ export class QuidaxService {
     merchantReference: string;
     customer: QuidaxCustomer;
   }): Promise<QuidaxRampResponse> {
-    this.assertNgnCurrency(input.currency);
+    const network = this.resolveNetwork(input.network);
+    requireQuidaxPair({ ...input, network, direction: TradeDirection.SELL });
     return this.initiate(
       '/api/v1/merchants/custodial/off_ramp_transactions/initiate',
       {
         from_currency: input.token.toLowerCase(),
         to_currency: input.currency.toLowerCase(),
         from_amount: input.amount,
-        network: this.resolveNetwork(input.network),
+        network,
         customer: input.customer,
         merchant_reference: input.merchantReference,
       },
@@ -188,12 +219,13 @@ export class QuidaxService {
     currency: string;
     network: string;
   }): Promise<QuidaxSellQuote> {
-    this.assertNgnCurrency(input.currency);
+    const network = this.resolveNetwork(input.network);
+    requireQuidaxPair({ ...input, network, direction: TradeDirection.SELL });
     const query = new URLSearchParams({
       token: input.token.toLowerCase(),
       currency: input.currency.toLowerCase(),
       token_amount: input.amount,
-      token_network: this.resolveNetwork(input.network),
+      token_network: network,
     });
     const response = await this.request<unknown>(
       'GET',
@@ -232,6 +264,74 @@ export class QuidaxService {
       );
     }
     return response;
+  }
+
+  /**
+   * Asks the operator to charge the customer's mobile money account for an order. THIS CAN TAKE MONEY, and Quidax documents
+   * no protection against a second call while the first is still open: call it only behind a claim (MobileMoneyBuys). A
+   * QuidaxRequestError may mean anything (readChargeFailure). `phoneNumber`: E.164 digits.
+   */
+  async chargeMobileMoney(input: {
+    merchantReference: string;
+    phoneNumber: string;
+    operator: MobileMoneyOperator;
+  }): Promise<QuidaxMobileMoneyCharge | null> {
+    const response = await this.request<unknown>(
+      'POST',
+      '/api/v1/merchants/custodial/on_ramp_transactions/initiate_mobile_money',
+      {
+        merchant_reference: input.merchantReference,
+        phone_number: input.phoneNumber,
+        network_provider: QUIDAX_OPERATOR[input.operator],
+      },
+    );
+    const data =
+      isRecord(response) && response.status === 'ok' && isRecord(response.data)
+        ? response.data
+        : null;
+    const nextStep = data && text(data.next_step);
+    if (!data || !nextStep) return null;
+    return {
+      nextStep: nextStep.toUpperCase(),
+      amount: amount(data.amount),
+      fee: amount(data.fee),
+      currency: text(data.currency)?.toLowerCase() ?? null,
+    };
+  }
+
+  /**
+   * Sends the customer's one-time code. Both names are sent: the guide documents `otp`, the errors page says only `token`
+   * is read. The code exists in this request alone: never stored, and a failure is logged by status only. True when Quidax
+   * took it, which does not mean the payment is done.
+   */
+  async verifyMobileMoneyOtp(
+    merchantReference: string,
+    otp: string,
+  ): Promise<boolean> {
+    const response = await this.request<unknown>(
+      'POST',
+      '/api/v1/merchants/custodial/on_ramp_transactions/verify_mobile_money_otp',
+      { merchant_reference: merchantReference, token: otp, otp },
+      { secretBody: true },
+    );
+    return isRecord(response) && response.status === 'ok';
+  }
+
+  /** What one customer may buy for, as Quidax says now; null when it does not say. Throws QuidaxRequestError. */
+  async getBuyLimits(currency: string): Promise<QuidaxBuyLimits | null> {
+    const { code } = requireQuidaxCurrency(currency);
+    const response = await this.request<unknown>(
+      'GET',
+      `/api/v1/merchants/purchase_limits/buy?currency_symbol=${code}`,
+    );
+    const data =
+      isRecord(response) && response.status === 'ok' && isRecord(response.data)
+        ? response.data
+        : null;
+    if (!data || text(data.code)?.toLowerCase() !== code) return null;
+    const min = amount(data.min_value);
+    const max = amount(data.max_value);
+    return min !== null && max !== null ? { min, max } : null;
   }
 
   /**
@@ -313,10 +413,12 @@ export class QuidaxService {
     return { kind: 'found', record };
   }
 
-  async getBanks(): Promise<QuidaxBankListResponse> {
+  async getBanks(
+    country: QuidaxCurrency['country'] = 'NG',
+  ): Promise<QuidaxBankListResponse> {
     const response = await this.request<QuidaxBankListResponse>(
       'GET',
-      '/api/v1/merchants/custodial/banks?country=NG',
+      `/api/v1/merchants/custodial/banks?country=${country}`,
     );
     this.assertSuccess(response);
     if (!Array.isArray(response.data)) {
@@ -327,17 +429,42 @@ export class QuidaxService {
     return response;
   }
 
+  /**
+   * Quidax's code for the institution a payout goes to. Ghana's list mixes operators and banks, so each is looked for only
+   * among its own kind, and by name only: our stored code there is another provider's and could be someone else's here.
+   */
   async resolveBankCode(
     bankName: string,
     existingBankCode?: string | null,
+    {
+      currency = 'ngn',
+      method = PaymentMethodType.BANK_TRANSFER,
+    }: { currency?: string; method?: PaymentMethodType } = {},
   ): Promise<string> {
-    const banks = (await this.getBanks()).data;
+    const { country } = requireQuidaxCurrency(currency);
+    const listed = (await this.getBanks(country)).data;
+    if (method === PaymentMethodType.MOBILE_MONEY) {
+      const operator = findOperator(listed, bankName);
+      if (!operator) {
+        throw new BadRequestException(
+          `Payouts to ${bankName} mobile money are not available. Choose another account.`,
+        );
+      }
+      return operator.code;
+    }
+    const mixed = country === 'GH';
+    const banks = mixed
+      ? listed.filter(({ name }) => !isMobileMoneyOperator(name))
+      : listed;
     const normalizedName = this.normalizeBankName(bankName);
     const bank =
       banks.find(
         (candidate) =>
           this.normalizeBankName(candidate.name) === normalizedName,
-      ) ?? banks.find((candidate) => candidate.code === existingBankCode);
+      ) ??
+      (mixed
+        ? undefined
+        : banks.find((candidate) => candidate.code === existingBankCode));
 
     if (!bank) {
       throw new BadRequestException(
@@ -356,6 +483,7 @@ export class QuidaxService {
     bankCode: string,
     accountNumber: string,
     currency = 'ngn',
+    method: PaymentMethodType = PaymentMethodType.BANK_TRANSFER,
   ): Promise<QuidaxResourceResponse<QuidaxPayoutAccount>> {
     let response: QuidaxResourceResponse<QuidaxPayoutAccount>;
     try {
@@ -376,7 +504,7 @@ export class QuidaxService {
         error.providerStatus === 400 &&
         /name does not match/i.test(error.providerMessage)
       ) {
-        throw new QuidaxNameMismatchException();
+        throw new QuidaxNameMismatchException(method);
       }
       throw error;
     }
@@ -415,14 +543,6 @@ export class QuidaxService {
     return response;
   }
 
-  private assertNgnCurrency(currency: string): void {
-    if (currency.toLowerCase() !== 'ngn') {
-      throw new BadRequestException(
-        'Quidax Ramp currently supports NGN transactions only',
-      );
-    }
-  }
-
   private async initiate(
     path: string,
     body: Record<string, unknown>,
@@ -447,6 +567,7 @@ export class QuidaxService {
     method: 'GET' | 'POST',
     path: string,
     body?: Record<string, unknown>,
+    { secretBody = false } = {},
   ): Promise<T> {
     const config = await this.getConfig();
     try {
@@ -454,7 +575,11 @@ export class QuidaxService {
 
       return method === 'GET'
         ? await this.client.get<T>(path, requestConfig)
-        : await this.client.post<T>(path, body, requestConfig);
+        : await this.client.post<T>(
+            path,
+            body,
+            secretBody ? { ...requestConfig, secretBody } : requestConfig,
+          );
     } catch (error: unknown) {
       const message = this.getErrorMessage(error) || 'Quidax request failed';
       const status =
@@ -462,9 +587,9 @@ export class QuidaxService {
           ? error.status
           : undefined;
       this.logger.error(
-        `Quidax ${method} request failed (${status ?? 'no answer'}): ${redactForLog(message)}`,
+        `Quidax ${method} request failed (${status ?? 'no answer'}): ${secretBody ? 'not logged' : redactForLog(message)}`,
       );
-      throw new QuidaxRequestError(message, status);
+      throw new QuidaxRequestError(message, status, messageFields(error));
     }
   }
 
@@ -532,6 +657,13 @@ export class QuidaxService {
   }
 }
 
+/** The keys of a Quidax message that is an object ({"phone_number":["is missing"]}), capped. */
+function messageFields(error: unknown): string[] {
+  const body = isRecord(error) ? error.message : undefined;
+  const message = isRecord(body) ? body.message : undefined;
+  return isRecord(message) ? Object.keys(message).slice(0, 10) : [];
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -575,6 +707,9 @@ export function parseOnRampRecord(value: unknown): QuidaxOnRampRecord | null {
   }
   const payout = isRecord(value.crypto_payout) ? value.crypto_payout : null;
   const deposit = isRecord(value.fiat_deposit) ? value.fiat_deposit : null;
+  const mobile = isRecord(value.mobile_money_deposit)
+    ? value.mobile_money_deposit
+    : null;
   return {
     publicId,
     merchantReference,
@@ -593,6 +728,12 @@ export function parseOnRampRecord(value: unknown): QuidaxOnRampRecord | null {
     fiatDeposit: deposit && {
       status: text(deposit.status)?.toLowerCase() ?? null,
       amount: amount(deposit.amount),
+    },
+    mobileMoneyDeposit: mobile && {
+      publicId: text(mobile.public_id),
+      status: text(mobile.status)?.toLowerCase() ?? null,
+      amount: amount(mobile.amount),
+      fee: amount(mobile.fee),
     },
   };
 }
