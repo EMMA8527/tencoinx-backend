@@ -11,7 +11,7 @@ async function adminOperationsLogicChecks({ check, dist }) {
   const admin = (file) => dist(`modules/admin/${file}`);
   const { canonicalJson, PROPOSAL_KINDS, isProposalKind } = admin('proposals/proposal-kinds');
   check('JSON compares the same whatever the order of its keys, and differs when a value does', canonicalJson({ b: [1, { d: null, c: 'x' }], a: '1' }) === canonicalJson({ a: '1', b: [1, { c: 'x', d: null }] }) && canonicalJson({ a: '1' }) !== canonicalJson({ a: 1 }) && canonicalJson([1, 2]) !== canonicalJson([2, 1]));
-  check('the kinds are a closed list: no inherited name is one', same(Object.keys(PROPOSAL_KINDS), ['CREDIT_DEPOSIT', 'RETURN_WITHDRAWAL', 'CLOSE', 'APPROVE_KYC']) && !['toString', '__proto__', 'constructor', ''].some(isProposalKind));
+  check('the kinds are a closed list: no inherited name is one', same(Object.keys(PROPOSAL_KINDS), ['CREDIT_DEPOSIT', 'RETURN_WITHDRAWAL', 'CLOSE', 'APPROVE_KYC', 'CLOSE_CASE']) && !['toString', '__proto__', 'constructor', ''].some(isProposalKind));
   const rules = admin('reviews/review-rules');
   const fiat = (over) => ({ needsReview: true, reviewReason: 'no-record-refund-disabled', type: 'WITHDRAW', status: 'PROCESSING', method: 'BANK_TRANSFER', provider: 'flutterWave', ...over });
   check('a bank item goes back to the reconciler only in a state it scans', rules.fiatMayBeLookedAtAgain(fiat()) && ![{ needsReview: false }, { status: 'COMPLETED' }, { status: 'FAILED' }, { type: 'DEPOSIT' }, { reviewReason: 'paid-after-refund' }, { reviewReason: 'chain-mismatch' }, { reviewReason: 'toString' }, { reviewReason: null }].some((over) => rules.fiatMayBeLookedAtAgain(fiat(over))));
@@ -56,7 +56,7 @@ async function adminOperationsChecks(h) {
   const item = await see(`/reviews/UNMATCHED_DEPOSIT/${parked.id}`);
   check('a parked deposit is in the queue with what Flutterwave said, a masked email and one action', item.status === 200 && same(dataOf(item).actions, ['CREDIT_DEPOSIT']) && dataOf(item).reason === 'UNKNOWN_CUSTOMER' && dataOf(item).amount === '4100' && dataOf(item).customer === null && !JSON.stringify(item.body).includes('stranger4100@'), item.body);
   const ownerless = await act(`/reviews/UNMATCHED_DEPOSIT/${parked.id}/proposals`, { action: 'CREDIT_DEPOSIT', reason: REASON });
-  const wrongTool = [await act(`/reviews/UNMATCHED_DEPOSIT/${parked.id}/proposals`, { action: 'CLOSE', reason: REASON }), await act(`/reviews/UNMATCHED_DEPOSIT/${parked.id}/look-again`, { reason: REASON })];
+  const wrongTool = [await act(`/reviews/UNMATCHED_DEPOSIT/${parked.id}/proposals`, { action: 'CLOSE', refundReference: 'RFD-1', reason: REASON }), await act(`/reviews/UNMATCHED_DEPOSIT/${parked.id}/look-again`, { reason: REASON })];
   check('it cannot be credited to nobody, closed, or sent back', ownerless.status === 422 && wrongTool.every(conflict) && (await prisma.adminProposal.count()) === 0, said([ownerless, ...wrongTool]));
 
   flw.verifyDown = true;
@@ -269,7 +269,7 @@ async function adminOperationsChecks(h) {
   check('a crypto deposit nobody could settle is in the queue with the company\'s id and no amount, coin or customer; what the company said is masked, and our code is the reason',
     lostShown.source === 'MISSING_DEPOSIT' && lostShown.reason === 'deposit-not-settled' && same([lostShown.amount, lostShown.currency, lostShown.customer, lostShown.transaction], [null, null, null, null]) && lostShown.provider === 'OpenXSwitch' && lostShown.reference === lostDeposit.providerTransactionId && same(lostShown.actions, ['LOOK_AGAIN'])
     && factOf(lostShown, 'Last look found').theirs.startsWith('HTTP 500') && !JSON.stringify(lostShown).includes('ada.lovelace@') && factOf(lostShown, 'Automatic checks so far').ours === '12' && factOf(lostShown, 'Next look').ours === lostDeposit.nextLookAt.toISOString() && factOf(lostShown, 'Listed').theirs === lostDeposit.listedAt.toISOString(), lostShown);
-  check('one listed without an id says so in words, and has no action', namelessShown.reference === 'No id' && !JSON.stringify(namelessShown).includes('ab12ab12') && same(namelessShown.actions, []) && factOf(namelessShown, 'Next look').ours === null && conflict(await askAgain(nameless)) && same(await missingNow(nameless), nameless), namelessShown);
+  check('one listed without an id says so in words, and can only be closed', namelessShown.reference === 'No id' && !JSON.stringify(namelessShown).includes('ab12ab12') && same(namelessShown.actions, ['CLOSE']) && factOf(namelessShown, 'Next look').ours === null && conflict(await askAgain(nameless)) && same(await missingNow(nameless), nameless), namelessShown);
   const byHandToo = await Promise.all(['CREDIT_DEPOSIT', 'RETURN_WITHDRAWAL', 'CLOSE'].map((action) => act(`/reviews/MISSING_DEPOSIT/${lostDeposit.id}/proposals`, { action, reason: REASON })));
   const viewer = await staff('reviews:view');
   check('it cannot be credited or closed by hand, and only reviews:manage may ask for a look', byHandToo.every(conflict) && is(await askAgain(lostDeposit, viewer), 403, 'FORBIDDEN') && same(dataOf(await see(`/reviews/MISSING_DEPOSIT/${lostDeposit.id}`, viewer)).actions, []), said(byHandToo));
