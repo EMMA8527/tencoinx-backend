@@ -3,11 +3,17 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { PendingChargeStatus, Prisma } from '@prisma/client';
+import {
+  MissingDepositStatus,
+  PendingChargeStatus,
+  Prisma,
+} from '@prisma/client';
+import { walletDepositCheckConfig } from '../../../config/env.config';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { decimalString } from '../../../utils/decimal.util';
 import type { SignedInContext } from '../access/admin-access';
 import { holds } from '../access/permissions';
+import { hasProviderId } from '../../reconciliation/missing-deposit';
 import { AdminAudit } from '../audit/admin-audit.service';
 import { AdminProposals } from '../proposals/admin-proposals.service';
 import type { ProposalKind } from '../proposals/proposal-kinds';
@@ -44,6 +50,8 @@ import {
   fiatMayBeClosed,
   fiatMayBeLookedAtAgain,
   fiatMayBeReturned,
+  MISSING_DEPOSIT_REASON,
+  missingDepositMayBeLookedAtAgain,
   REVIEW_SOURCES,
   type ReviewAction,
   type ReviewProposal,
@@ -57,11 +65,13 @@ const TABLES: Record<ReviewSource, Prisma.Sql> = {
   TRADE: Prisma.sql`crypto_trade_transactions t WHERE t.needs_review`,
   UNMATCHED_DEPOSIT: Prisma.sql`unmatched_deposits t WHERE t.status = 'NEEDS_REVIEW'`,
   CHARGE: Prisma.sql`pending_charges t WHERE t.status = 'NEEDS_REVIEW'`,
+  MISSING_DEPOSIT: Prisma.sql`missing_wallet_deposits t WHERE t.status = 'NEEDS_REVIEW'`,
 };
 const CUSTOMER = {
   select: { id: true, fullName: true, username: true },
 } as const;
 const NO_REASON = 'unknown';
+const NO_ID = 'No id';
 
 type Item = { readonly source: ReviewSource; readonly id: string };
 type Found = Cursor & Item;
@@ -84,7 +94,7 @@ type Detail = {
   possible: ReviewAction[];
 };
 
-/** Everything the system set aside for a person, from five tables as one queue. */
+/** Everything the system set aside for a person, from six tables as one queue. */
 @Injectable()
 export class AdminReviewsService {
   constructor(
@@ -95,7 +105,7 @@ export class AdminReviewsService {
 
   /**
    * Oldest first, under one cursor: each table gives its own next `limit + 1` rows and the first of them all together are the
-   * page, so none is skipped or repeated. O(sources * limit) rows read, from partial indexes over flagged rows only.
+   * page, so none is skipped or repeated. O(sources * limit) rows read, from indexes that begin with the flag or the status.
    */
   async list(query: AdminReviewsQueryDto) {
     const { limit } = query;
@@ -218,28 +228,38 @@ export class AdminReviewsService {
     const ids = (source: ReviewSource) => ({
       in: found.filter((item) => item.source === source).map(({ id }) => id),
     });
-    const [fiat, crypto, trades, deposits, charges, open] = await Promise.all([
-      this.prisma.fiatTransaction.findMany({
-        where: { id: ids('FIAT'), needsReview: true },
-        include: FIAT_ROW,
-      }),
-      this.prisma.cryptoTransaction.findMany({
-        where: { id: ids('CRYPTO'), needsReview: true },
-        include: CRYPTO_ROW,
-      }),
-      this.prisma.cryptoTradeTransaction.findMany({
-        where: { id: ids('TRADE'), needsReview: true },
-        include: TRADE_ROW,
-      }),
-      this.prisma.unmatchedDeposit.findMany({
-        where: { id: ids('UNMATCHED_DEPOSIT'), status: 'NEEDS_REVIEW' },
-        include: { user: CUSTOMER },
-      }),
-      this.prisma.pendingCharge.findMany({
-        where: { id: ids('CHARGE'), status: PendingChargeStatus.NEEDS_REVIEW },
-      }),
-      this.proposals.openFor(found.map(({ id }) => id)),
-    ]);
+    const [fiat, crypto, trades, deposits, charges, missing, open] =
+      await Promise.all([
+        this.prisma.fiatTransaction.findMany({
+          where: { id: ids('FIAT'), needsReview: true },
+          include: FIAT_ROW,
+        }),
+        this.prisma.cryptoTransaction.findMany({
+          where: { id: ids('CRYPTO'), needsReview: true },
+          include: CRYPTO_ROW,
+        }),
+        this.prisma.cryptoTradeTransaction.findMany({
+          where: { id: ids('TRADE'), needsReview: true },
+          include: TRADE_ROW,
+        }),
+        this.prisma.unmatchedDeposit.findMany({
+          where: { id: ids('UNMATCHED_DEPOSIT'), status: 'NEEDS_REVIEW' },
+          include: { user: CUSTOMER },
+        }),
+        this.prisma.pendingCharge.findMany({
+          where: {
+            id: ids('CHARGE'),
+            status: PendingChargeStatus.NEEDS_REVIEW,
+          },
+        }),
+        this.prisma.missingWalletDeposit.findMany({
+          where: {
+            id: ids('MISSING_DEPOSIT'),
+            status: MissingDepositStatus.NEEDS_REVIEW,
+          },
+        }),
+        this.proposals.openFor(found.map(({ id }) => id)),
+      ]);
     const rows: Omit<ReviewRow, 'openProposalId'>[] = [
       ...fiat.map((row) => fromTransaction('FIAT', fiatRow(row), row)),
       ...crypto.map((row) => fromTransaction('CRYPTO', cryptoRow(row), row)),
@@ -264,6 +284,17 @@ export class AdminReviewsService {
         customer: null,
         provider: providerName(row.provider),
         reference: row.providerTransactionId,
+        waitingSince: row.createdAt.toISOString(),
+      })),
+      ...missing.map((row) => ({
+        id: row.id,
+        source: 'MISSING_DEPOSIT' as const,
+        reason: MISSING_DEPOSIT_REASON,
+        amount: null,
+        currency: null,
+        customer: null,
+        provider: providerName(row.provider),
+        reference: hasProviderId(row) ? row.providerTransactionId : NO_ID,
         waitingSince: row.createdAt.toISOString(),
       })),
     ];
@@ -386,6 +417,33 @@ export class AdminReviewsService {
           possible: allowed('LOOK_AGAIN', chargeMayBeLookedAtAgain(row)),
         };
       }
+      case 'MISSING_DEPOSIT': {
+        const row = await this.prisma.missingWalletDeposit.findUniqueOrThrow({
+          where: { id },
+        });
+        const { enabled } = walletDepositCheckConfig();
+        return {
+          facts: [
+            // Ours: when we found it in the company's list. Theirs: when they say it was made.
+            fact(
+              'Listed',
+              row.createdAt.toISOString(),
+              row.listedAt?.toISOString() ?? null,
+            ),
+            fact('Last look found', null, maskFreeText(row.lastResult)),
+            fact('Automatic checks so far', String(row.attempts)),
+            fact(
+              'Next look',
+              enabled ? (row.nextLookAt?.toISOString() ?? null) : null,
+            ),
+          ],
+          transaction: null,
+          possible: allowed(
+            'LOOK_AGAIN',
+            missingDepositMayBeLookedAtAgain(row, enabled),
+          ),
+        };
+      }
     }
   }
 }
@@ -427,8 +485,14 @@ function filtersFor(
   source: ReviewSource,
   { reason, currency, customerId }: AdminReviewsQueryDto,
 ): Prisma.Sql[] | null {
-  // A charge that never became final has no amount and no owner yet.
-  if (source === 'CHARGE' && (currency || customerId)) return null;
+  // A charge that never became final, and a deposit we only have the company's id of, have no amount and no owner yet.
+  const isBare = source === 'CHARGE' || source === 'MISSING_DEPOSIT';
+  if (isBare && (currency || customerId)) return null;
+  if (source === 'MISSING_DEPOSIT') {
+    return reason === undefined || reason === MISSING_DEPOSIT_REASON
+      ? []
+      : null;
+  }
   const isDeposit = source === 'UNMATCHED_DEPOSIT';
   const currencies: Record<ReviewSource, Prisma.Sql> = {
     FIAT: Prisma.sql`t.currency = ${currency}`,
@@ -436,6 +500,7 @@ function filtersFor(
     TRADE: Prisma.sql`(t.fiat_currency = ${currency} OR t.crypto_currency = ${currency})`,
     UNMATCHED_DEPOSIT: Prisma.sql`t.currency = ${currency}`,
     CHARGE: Prisma.sql`FALSE`,
+    MISSING_DEPOSIT: Prisma.sql`FALSE`,
   };
   return [
     ...(reason
@@ -450,7 +515,7 @@ function filtersFor(
   ];
 }
 
-/** Clears the flag so that the reconciler's scan takes the row on its next run. What it was flagged with. */
+/** Clears the flag so that the reconciler's scan, or the deposit check's, takes the row on its next run. What it was flagged with. */
 async function handBack(
   tx: Prisma.TransactionClient,
   source: ReviewSource,
@@ -485,6 +550,25 @@ async function handBack(
         },
       });
       return row.reviewReason;
+    }
+    case 'MISSING_DEPOSIT': {
+      // The check closes a row with one conditional UPDATE: it either came first, and this reads a closed row, or waits for
+      // this and closes the row all the same.
+      await tx.$queryRaw`SELECT id FROM missing_wallet_deposits WHERE id = ${id}::uuid FOR UPDATE`;
+      const row = await tx.missingWalletDeposit.findUnique({ where: { id } });
+      const { enabled } = walletDepositCheckConfig();
+      if (!row || !missingDepositMayBeLookedAtAgain(row, enabled)) {
+        throw refused;
+      }
+      await tx.missingWalletDeposit.update({
+        where: { id },
+        data: {
+          status: MissingDepositStatus.OPEN,
+          attempts: 0,
+          nextLookAt: due.nextReconcileAt,
+        },
+      });
+      return MISSING_DEPOSIT_REASON;
     }
     case 'CRYPTO':
     case 'TRADE':

@@ -26,7 +26,10 @@ export interface WalletProvider {
    */
   accountRef(): Promise<string>;
 
-  /** Makes a wallet, or answers the one already made for this key. Throws on any failure; nothing is stored then. */
+  /**
+   * Makes a wallet, or answers the one already made for this key. Throws on any failure, an answer without a wallet id or
+   * an address included; nothing is stored then.
+   */
   createAddress(request: CreateAddressRequest): Promise<CreatedAddress>;
 
   /** The wallet's balance lines for a token; lines that cannot be read are left out. Throws when they cannot be had. */
@@ -52,8 +55,9 @@ export interface WalletProvider {
   readWebhook(body: unknown): WebhookNotice;
 
   /**
-   * Deposits the company has, newest first, one page per call: to find any whose webhook never came. Pages until
-   * everything since `since` was seen (`next` null). New deposits may push one onto two pages, never off both.
+   * Deposits the company has, one page per call: to find any whose webhook never came. `next` is null only once everything
+   * since `since` was seen; a page that leaves that in doubt throws, or goes on. New deposits may put one on two pages,
+   * never on none.
    */
   listIncoming(query: ListIncomingQuery): Promise<IncomingPage>;
 }
@@ -111,7 +115,7 @@ export type SendEstimate =
       feeInUsd: string | null;
       feeToken: string | null;
     }
-  /** `reason` is the company's own words for the customer, when it gave any. */
+  /** `reason`: the company's own words, only for a clear refusal of what the customer asked; null for anything else. */
   | { kind: 'unavailable'; reason: string | null; error: unknown };
 
 /** Compiles only while the recipient always pays the network fee: every caller that relies on it goes through here. */
@@ -194,6 +198,8 @@ export type WalletTransaction = {
   note: string | null;
   txHash: string | null;
   confirmation: string | null;
+  /** When the company made the record; null when it does not say. */
+  createdAt: Date | null;
   confirmedAt: Date | null;
   /** The whole answer, stored with our row. */
   raw: Record<string, unknown>;
@@ -212,7 +218,14 @@ export type ListIncomingQuery = {
 
 export type IncomingPage = {
   transactions: WalletTransaction[];
-  /** Items that could not be read. Never silently dropped: a caller reports them. */
-  unreadable: number;
+  /** Items that could not be read. Never silently dropped: any of them may be somebody's money. */
+  unreadable: UnreadableItem[];
   next: string | null;
+};
+
+export type UnreadableItem = {
+  /** The company's transaction id, when that much could be read: it can still be fetched by it. */
+  id: string | null;
+  /** The same for the same item, so one listed on every pass is reported once. Reveals nothing of its content. */
+  fingerprint: string;
 };

@@ -41,6 +41,26 @@ export function knownChain(chain: string): ChainSlug | null {
   return CHAIN_BY_SPELLING.get(canonicalChain(chain)) ?? null;
 }
 
+/** What a transaction's page starts with on each chain's own explorer; the hash follows. */
+const EXPLORER_TX: Record<ChainSlug, string> = {
+  bitcoin: 'https://mempool.space/tx/',
+  ethereum: 'https://etherscan.io/tx/',
+  bsc: 'https://bscscan.com/tx/',
+  tron: 'https://tronscan.org/#/transaction/',
+  polygon: 'https://polygonscan.com/tx/',
+  solana: 'https://solscan.io/tx/',
+  base: 'https://basescan.org/tx/',
+  avalanche: 'https://snowtrace.io/tx/',
+  ton: 'https://tonscan.org/tx/',
+  celo: 'https://celoscan.io/tx/',
+};
+
+/** The transaction on its chain's explorer; null for a chain we do not know, never another chain's explorer. O(1). */
+export function explorerTxUrl(chain: string, hash: string): string | null {
+  const known = knownChain(chain);
+  return known && `${EXPLORER_TX[known]}${hash}`;
+}
+
 /**
  * L4: a chain as clients send it, an OpenXSwitch chain's `name` or `slug` ("BNB Smart Chain (BEP20)", "tron"). What
  * validates it is membership in OpenXSwitch's list (OpenXSwitchChains.resolve, a 400 otherwise); this pattern only caps

@@ -77,6 +77,26 @@ export type WalletWebhookDeps = WebhookDeps & {
   balanceRefresh: DepositBalanceRefresher;
 };
 
+/**
+ * What came of one wallet transaction, whoever asked about it. `message` is the webhook's answer. An unclear lookup is not
+ * here: it throws (retryLater).
+ */
+export type WalletDelivery = { message: string } & (
+  | {
+      /** It is on record in our books at its own status; `moved` when this call put it there. */
+      kind: 'recorded';
+      type: WalletEvent['type'];
+      status: CryptoTxStatus;
+      moved: boolean;
+      confirmedAt: Date | null;
+    }
+  /** Nothing was applied, and only a person settles it. A successful deposit is in unmatched_deposits. */
+  | { kind: 'for-a-person'; status: WalletTransaction['status'] }
+  | { kind: 'unknown-status'; rawStatus: string | null }
+  /** On a wallet that is not a customer's. */
+  | { kind: 'not-ours' }
+);
+
 /** At most this many of our wallets can share one provider wallet id (one per EVM chain); more is a data problem. */
 const MAX_WALLETS_PER_PROVIDER_WALLET = 50;
 
@@ -139,9 +159,28 @@ function retryLater(name: string, reason: string): never {
 }
 
 /**
- * Records a wallet company's deposit or withdrawal event (B36). Call it only for a request whose signature was checked; even
- * so, the signed body is used for one thing only, the transaction id. Amount, status, token, wallet and balance are
- * fetched from the company's API (the transaction, then the balances for a success), as AGENTS.md §4 requires.
+ * A wallet company's webhook (B36): the body gives a transaction id and nothing else, and settleWalletTransaction does the
+ * rest. Call it only for a request whose signature was checked. 400 for a body without an id.
+ */
+export async function handleWalletWebhook(
+  deps: WalletWebhookDeps,
+  body: unknown,
+): Promise<{ message: string }> {
+  const { logger, provider } = deps;
+  const notice = provider.readWebhook(body);
+  if (notice.kind === 'ignored') {
+    logger.log(`[${provider.name} Webhook] ignored method=${notice.event}`);
+    return { message: 'Event ignored' };
+  }
+  const { message } = await settleWalletTransaction(deps, notice.transactionId);
+  return { message };
+}
+
+/**
+ * Records a wallet company's deposit or withdrawal (B36), known by its transaction id alone. The one way in for the webhook
+ * and for the check that finds deposits whose webhook never came (wallet-deposit-check.service.ts). Amount, status, token,
+ * wallet and balance are fetched from the company's API (the transaction, then the balances for a success), as AGENTS.md
+ * §4 requires.
  *
  * B81 / M-1: the wallet is found by the company and its wallet id alone, then the transaction's chain must be the wallet's
  * chain under the canonical identity (wallet-chain.ts): a display name and a slug for one chain agree. Rows sharing one
@@ -161,7 +200,7 @@ function retryLater(name: string, reason: string): never {
  * review-only suspense row (SETTLED_CONFLICT); the customer's history is left alone. One chain list snapshot per
  * delivery (F-B).
  *
- * Answers: 200 once the event is recorded, already recorded (I1: also when the chain is unknown but the transaction is
+ * Answers, as the webhook gives them: 200 once the event is recorded, already recorded (I1: also when the chain is unknown but the transaction is
  * already settled), not ours, or parked or flagged for a person; 502 whenever the re-fetch is unclear (timeout, 5xx, 404,
  * an unreadable or different transaction, a balance lookup that failed, a successful withdrawal with no balance line
  * yet, a chain the list does not know, or a chain list we needed and could not get), so the company retries; 400 only
@@ -170,19 +209,12 @@ function retryLater(name: string, reason: string): never {
  * A successful deposit with no balance line yet (M4) is recorded and answered 200: retrying could lose it after 12 hours.
  * Its balance is left as it was and refreshed by a queued job, or by the token's next event.
  */
-export async function handleWalletWebhook(
+export async function settleWalletTransaction(
   deps: WalletWebhookDeps,
-  body: unknown,
-) {
+  providerId: string,
+): Promise<WalletDelivery> {
   const { prisma, logger, provider } = deps;
   const { name } = provider;
-  const notice = provider.readWebhook(body);
-  if (notice.kind === 'ignored') {
-    logger.log(`[${name} Webhook] ignored method=${notice.event}`);
-    return { message: 'Event ignored' };
-  }
-
-  const providerId = notice.transactionId;
   let tx: WalletTransaction | null;
   try {
     tx = await provider.fetchTransaction(providerId);
@@ -214,7 +246,7 @@ export async function handleWalletWebhook(
     logger.warn(
       `[${name} Webhook] transaction ${tx.id} ignored: no customer wallet ${tx.walletId}`,
     );
-    return { message: 'Event ignored' };
+    return { kind: 'not-ours', message: 'Event ignored' };
   }
 
   const eventChain = tx.chain;
@@ -289,12 +321,12 @@ export async function handleWalletWebhook(
             'nothing applied; needs a person',
           ].join('; '),
       );
-      return { message: 'Event flagged for review' };
+      return forAPerson(tx);
     case 'held-for-review':
       logger.error(
         `[${name} Webhook] deposit ${event.providerId} matches crypto wallet=${wallet.id}, but ${describeHold(outcome.hold)}, which only a person settles: nothing applied`,
       );
-      return { message: 'Event flagged for review' };
+      return forAPerson(tx);
     default: {
       const unreachable: never = outcome;
       throw new Error(
@@ -329,9 +361,23 @@ export async function handleWalletWebhook(
     }
   }
 
-  if (!recorded) return { message: 'Webhook already processed' };
-  return { message: 'Webhook processed successfully' };
+  return {
+    kind: 'recorded',
+    type: event.type,
+    status: event.status,
+    moved: recorded !== null,
+    confirmedAt: event.confirmedAt,
+    message: recorded
+      ? 'Webhook processed successfully'
+      : 'Webhook already processed',
+  };
 }
+
+const forAPerson = ({ status }: WalletTransaction): WalletDelivery => ({
+  kind: 'for-a-person',
+  status,
+  message: 'Event flagged for review',
+});
 
 /** The hold in a log line: ids and enum values only. */
 function describeHold(hold: DepositHold): string {
@@ -388,7 +434,7 @@ async function deferUnknownChain(
   candidates: CryptoWallet[],
   tx: WalletTransaction,
   eventChain: string,
-): Promise<{ message: string }> {
+): Promise<WalletDelivery> {
   deps.provider.chains.requestRefresh();
   const { settledId, parkedId } = await deps.prisma.$transaction(async (db) => {
     await lockWalletDeposit(db, deps.provider.id, tx.id);
@@ -412,7 +458,14 @@ async function deferUnknownChain(
     deps.logger.warn(
       `[${deps.provider.name} Webhook] transaction ${tx.id} is on chain ${eventChain}, which the chain list does not know, and is already settled as crypto transaction=${settledId}: chain list refresh requested, nothing to retry`,
     );
-    return { message: 'Webhook already processed' };
+    return {
+      kind: 'recorded',
+      type: tx.outgoing ? TransactionType.WITHDRAW : TransactionType.DEPOSIT,
+      status: CRYPTO_TX_STATUS.SUCCESS,
+      moved: false,
+      confirmedAt: tx.confirmedAt,
+      message: 'Webhook already processed',
+    };
   }
   deps.logger.warn(
     `[${deps.provider.name} Webhook] transaction ${tx.id} is on chain ${eventChain}, which the chain list does not know (wallet ${tx.walletId} is on ${candidates.map((wallet) => wallet.chain).join(',')}): ` +
@@ -447,7 +500,7 @@ async function flagChainMismatch(
   tx: WalletTransaction,
   eventChain: string,
   reason: Extract<UnmatchedDepositReason, 'CHAIN_MISMATCH' | 'CHAIN_AMBIGUOUS'>,
-) {
+): Promise<WalletDelivery> {
   const { prisma, logger } = deps;
   const { settledId, settledConflictId, flaggedId, parkedId } =
     await prisma.$transaction(async (db) => {
@@ -511,7 +564,7 @@ async function flagChainMismatch(
         ? outcome.join('; ')
         : 'nothing of ours to flag; needs a person'),
   );
-  return { message: 'Event flagged for review' };
+  return forAPerson(tx);
 }
 
 /**
@@ -766,8 +819,9 @@ async function flagUnknownStatus(
   { prisma, logger, provider }: WalletWebhookDeps,
   wallet: CryptoWallet,
   tx: WalletTransaction,
-) {
-  const status = tx.rawStatus ?? 'none';
+): Promise<WalletDelivery> {
+  const { rawStatus } = tx;
+  const status = rawStatus ?? 'none';
   const ids: Prisma.CryptoTransactionWhereInput[] = [
     { provider: provider.id, providerTransactionId: tx.id },
   ];
@@ -787,7 +841,11 @@ async function flagUnknownStatus(
     logger.warn(
       `[${provider.name} Webhook] transaction ${tx.id} has unknown status=${status}; nothing of ours is open for it`,
     );
-    return { message: 'Event ignored: unknown status' };
+    return {
+      kind: 'unknown-status',
+      rawStatus,
+      message: 'Event ignored: unknown status',
+    };
   }
 
   const flagged = await flagCryptoForReview(
@@ -800,7 +858,11 @@ async function flagUnknownStatus(
       `[${provider.name} Webhook] crypto withdrawal=${ours.id} transaction=${tx.id} unknown status=${status}: flagged for review`,
     );
   }
-  return { message: 'Event flagged for review' };
+  return {
+    kind: 'unknown-status',
+    rawStatus,
+    message: 'Event flagged for review',
+  };
 }
 
 /** What applyWalletEvent did. The last two only ever happen to a deposit. */

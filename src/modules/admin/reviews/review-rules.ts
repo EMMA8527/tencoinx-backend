@@ -1,5 +1,7 @@
 import {
   type FiatTransaction,
+  MissingDepositStatus,
+  type MissingWalletDeposit,
   type PendingCharge,
   PendingChargeStatus,
   TransactionMethod,
@@ -9,6 +11,7 @@ import {
   type UnmatchedDepositReason,
   UnmatchedDepositStatus,
 } from '@prisma/client';
+import { hasProviderId } from '../../reconciliation/missing-deposit';
 import type { ReviewReason } from '../../reconciliation/review';
 import { FLUTTERWAVE } from '../../webhook/charge-deposit';
 
@@ -24,6 +27,7 @@ export const REVIEW_SOURCES = [
   'TRADE',
   'UNMATCHED_DEPOSIT',
   'CHARGE',
+  'MISSING_DEPOSIT',
 ] as const;
 export type ReviewSource = (typeof REVIEW_SOURCES)[number];
 export const REVIEW_PROPOSALS = [
@@ -132,6 +136,24 @@ export const chargeMayBeLookedAtAgain = (
   row.status === PendingChargeStatus.NEEDS_REVIEW &&
   row.provider === FLUTTERWAVE &&
   mayLookAgain(row.reviewReason);
+
+/**
+ * Why any crypto deposit the wallet company lists is in the queue: the check could not settle it (wallet-deposit-check). The
+ * rows have no reason of their own; what the last look found can be the company's text, and is a fact.
+ */
+export const MISSING_DEPOSIT_REASON = 'deposit-not-settled';
+
+/**
+ * Asking again only makes the check's next look come sooner, so it takes an id to fetch, and a check that is on: while it
+ * is off, an item taken out of the queue would be looked at by nobody.
+ */
+export const missingDepositMayBeLookedAtAgain = (
+  row: Pick<MissingWalletDeposit, 'status' | 'providerTransactionId'>,
+  checkIsOn: boolean,
+): boolean =>
+  checkIsOn &&
+  row.status === MissingDepositStatus.NEEDS_REVIEW &&
+  hasProviderId(row);
 
 export const depositMayBeCredited = (
   row: Pick<

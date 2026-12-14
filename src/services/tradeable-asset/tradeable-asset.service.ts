@@ -1,4 +1,8 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
+import {
+  type ChainDirectory,
+  resolveTradeChain,
+} from 'src/modules/crypto/wallets/chain-index';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { equalsIgnoreCase } from 'src/utils/query.util';
 
@@ -37,10 +41,7 @@ export class TradeableAssetService {
     return { data };
   }
 
-  /**
-   * B26/B95: an asset with its active networks, by symbol, whatever its switches. A sale matches its network through the
-   * OpenXSwitch chain rules (crypto-sale.ts resolveSaleChain), not by text, so it reads the configured networks itself.
-   */
+  /** An asset with its active networks, by symbol, whatever its switches. */
   findAsset(symbol: string) {
     return this.prisma.tradeableAsset.findFirst({
       where: { symbol: equalsIgnoreCase(symbol) },
@@ -53,32 +54,39 @@ export class TradeableAssetService {
     });
   }
 
+  /**
+   * The asset and the network of it that `blockchain` names, for a quote or a buy; 400 when there is none. The network is
+   * matched by the chain rules a sale uses (resolveTradeChain), never by text, so an asset that can be bought on a network
+   * can be sold on it too. `chains` is read only for an asset that is on.
+   */
   async assertTradeable(
     symbol: string,
     blockchain: string,
     action: TradeAction,
+    chains: Pick<ChainDirectory, 'snapshot'>,
   ) {
-    const asset = await this.prisma.tradeableAsset.findFirst({
-      where: { symbol: equalsIgnoreCase(symbol) },
-      include: {
-        blockchains: {
-          where: { isActive: true },
-          orderBy: { sortOrder: 'asc' },
-        },
-      },
-    });
-
-    const enabled = action === 'buy' ? asset?.buyEnabled : asset?.sellEnabled;
-    const chain = asset?.blockchains.find(
-      (c) => c.blockchain.toLowerCase() === blockchain.toLowerCase(),
-    );
-
-    if (!asset || !enabled || !chain) {
-      throw new BadRequestException(
+    const unavailable = () =>
+      new BadRequestException(
         `${symbol.toUpperCase()} on ${blockchain} is not available to ${action}.`,
       );
-    }
+    const asset = await this.findAsset(symbol);
+    const enabled = action === 'buy' ? asset?.buyEnabled : asset?.sellEnabled;
+    if (!asset || !enabled) throw unavailable();
 
+    const found = resolveTradeChain(
+      await chains.snapshot(),
+      asset.blockchains.map((configured) => configured.blockchain),
+      blockchain,
+    );
+    if (found.kind === 'ambiguous') {
+      throw new BadRequestException(
+        `Network "${blockchain}" matches more than one network. Send the network's slug instead.`,
+      );
+    }
+    const chain =
+      found.kind === 'found' &&
+      asset.blockchains.find((c) => c.blockchain === found.configured);
+    if (!chain) throw unavailable();
     return { asset, chain };
   }
 }

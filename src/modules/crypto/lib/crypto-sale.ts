@@ -12,11 +12,6 @@ import type { NotificationService } from '../../../services/notification/notific
 import type { TradeNotificationKind } from '../../../services/notification/notification.event';
 import type { QuidaxService } from '../../../services/quidax/quidax.service';
 import type { QuidaxOffRampRecord } from '../../../services/quidax/quidax.interfaces';
-import {
-  lookupChain,
-  type ChainIdentity,
-  type ChainIndex,
-} from '../wallets/chain-index';
 import { bestEffort } from '../../../utils/best-effort.util';
 import { exactPlus, parseDecimal } from '../../../utils/decimal.util';
 import {
@@ -252,40 +247,6 @@ export function saleNameMismatch(method: PaymentMethodType): string {
 export function maskAccountNumber(accountNumber: string): string {
   const digits = accountNumber.trim();
   return digits.length <= 4 ? '****' : `******${digits.slice(-4)}`;
-}
-
-// ---------------------------------------------------------------------------------------------------------------------
-// The chain rule (B95)
-// ---------------------------------------------------------------------------------------------------------------------
-
-export type SaleChain =
-  /** The request names a listed chain that the asset is configured to sell on. */
-  | { kind: 'found'; chain: ChainIdentity }
-  /** The request names more than one listed chain. */
-  | { kind: 'ambiguous' }
-  /** The request names no listed chain. */
-  | { kind: 'unknown' }
-  /** The request names a listed chain, but none of the asset's sell networks resolves to it. */
-  | { kind: 'not-tradeable' };
-
-/**
- * B95: the chain a sale is on, by the B2.x chain rules, under ONE list snapshot. The request is looked up like any client
- * text (lookupChain); each configured sell network of the asset is looked up the same way, and the sale may go ahead
- * only on a configured network that resolves to the same slug. A configured network that is ambiguous or not listed
- * never matches anything, so a misconfigured network is a clean refusal, not a guess. Pure, O(configured).
- */
-export function resolveSaleChain(
-  index: ChainIndex,
-  configured: readonly string[],
-  requested: string,
-): SaleChain {
-  const wanted = lookupChain(index, requested);
-  if (wanted.kind !== 'found') return wanted;
-  const listed = configured.some((network) => {
-    const found = lookupChain(index, network);
-    return found.kind === 'found' && found.chain.slug === wanted.chain.slug;
-  });
-  return listed ? wanted : { kind: 'not-tradeable' };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
