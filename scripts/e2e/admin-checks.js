@@ -204,7 +204,7 @@ async function adminChecks(h) {
     const onEvery = (which, options) => Promise.all(routes.filter(which).map(async (route) => ({ route, r: await call(route.method, pathOf(route), { body: bodyFor(route), ...(await options(route)) }) })));
     const misses = (answers, status, code) => answers.filter(({ r }) => !is(r, status, code)).map(({ route, r }) => [route.handler, r.status, r.body.code]);
     const guarded = (route) => route.access.kind !== 'public';
-    check(`the app declares its ${routes.length} admin routes, 6 of them before a session`, routes.length === 75 && routes.filter((r) => !guarded(r)).length === 6, routes.map((r) => `${r.method} ${r.path} ${r.access.permissions?.join('|') ?? r.access.kind}`));
+    check(`the app declares its ${routes.length} admin routes, 6 of them before a session`, routes.length === 76 && routes.filter((r) => !guarded(r)).length === 6, routes.map((r) => `${r.method} ${r.path} ${r.access.permissions?.join('|') ?? r.access.kind}`));
     const noKey = await onEvery(() => true, async () => ({ key: null }));
     check('every admin route is a 404 without the server key', misses(noKey, 404).length === 0, misses(noKey, 404));
     const noSession = await onEvery(guarded, async () => ({}));
@@ -225,9 +225,9 @@ async function adminChecks(h) {
     const notSteppedUp = await tokenOf(root, { steppedUp: false });
     const steps = await onEvery((route) => route.stepUp, async () => ({ token: notSteppedUp }));
     const free = routes.filter((r) => r.access.kind === 'permission' && r.method !== 'GET' && !r.stepUp).map((r) => r.handler).sort();
-    check('the only writes without a fresh code are the daily work on tickets and cases', same(free, ['AdminComplianceController.assign', 'AdminComplianceController.link', 'AdminComplianceController.note', 'AdminComplianceController.open', 'AdminComplianceController.update', 'AdminSupportController.assign', 'AdminSupportController.note', 'AdminSupportController.refer', 'AdminSupportController.reply', 'AdminSupportController.resolve', 'AdminSupportController.update']), free);
+    check('the only writes without a fresh code are the daily work on tickets and cases, and looking at the name on an ID', same(free, ['AdminComplianceController.assign', 'AdminComplianceController.link', 'AdminComplianceController.note', 'AdminComplianceController.open', 'AdminComplianceController.update', 'AdminKycController.nameOnId', 'AdminSupportController.assign', 'AdminSupportController.note', 'AdminSupportController.refer', 'AdminSupportController.reply', 'AdminSupportController.resolve', 'AdminSupportController.update']), free);
     check(`every sensitive route (${steps.length}) is STEP_UP_REQUIRED without a fresh code`, steps.length === 22 && misses(steps, 403, 'STEP_UP_REQUIRED').length === 0, misses(steps, 403, 'STEP_UP_REQUIRED'));
-    const unknownFields = await onEvery((route) => guarded(route) && route.method !== 'DELETE' && route.method !== 'GET' && !/logout|recovery|enable|resend|reset-auth|withdraw$/.test(route.path), async () => ({ token: await tokenOf(root), body: { surprise: 1 }, headers: { 'idempotency-key': randomUUID() } }));
+    const unknownFields = await onEvery((route) => guarded(route) && route.method !== 'DELETE' && route.method !== 'GET' && !/logout|recovery|enable|resend|reset-auth|withdraw$|name-on-id$/.test(route.path), async () => ({ token: await tokenOf(root), body: { surprise: 1 }, headers: { 'idempotency-key': randomUUID() } }));
     check('a body with an unknown field is refused', misses(unknownFields, 422).length === 0 && unknownFields.every(({ r }) => r.body.message.some((m) => /surprise should not exist/.test(m))), misses(unknownFields, 422));
     const rootToken = await tokenOf(root);
     const customerRoutes = ['/user/me', '/user/overview', '/pay/beneficiaries', '/crypto/assets', '/profile/settings'];

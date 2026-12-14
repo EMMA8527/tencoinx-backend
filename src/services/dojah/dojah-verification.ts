@@ -286,6 +286,26 @@ function readRecordName(record: JsonRecord): {
   return parts && name ? { parts, name } : null;
 }
 
+/**
+ * The name on the ID a record is about, read as assessVerification reads it; null without one, or when the record is another
+ * customer's. `expectedReference`: the one it was asked for by.
+ */
+export function nameOfRecord(
+  body: unknown,
+  expectedReference: string,
+): VerifiedName | null {
+  const record = asRecord(body) ?? {};
+  return isRecordOf(record, expectedReference)
+    ? (readRecordName(record)?.name ?? null)
+    : null;
+}
+
+/** A record that does not say whose it is passes: it was asked for by the reference. */
+function isRecordOf(record: JsonRecord, expectedReference: string): boolean {
+  const reference = text(record.reference_id);
+  return !reference || reference === expectedReference;
+}
+
 function isUsableIdNumber(number: string | null): number is string {
   // B92: a "number" of punctuation alone names no ID, and would equal every other such one.
   return (
@@ -446,8 +466,7 @@ export function assessVerification(
   if (record.status !== true || status !== 'completed') {
     reasons.push('status_not_completed');
   }
-  const recordReference = text(record.reference_id);
-  if (recordReference && recordReference !== expectedReference) {
+  if (!isRecordOf(record, expectedReference)) {
     reasons.push('reference_mismatch');
   }
 

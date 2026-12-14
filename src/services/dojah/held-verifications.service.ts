@@ -7,10 +7,12 @@ import {
   getSelfieMatchThreshold,
 } from '../../modules/kyc/constants/kyc.constants';
 import { IdentityVault } from '../identity-vault/identity-vault.service';
+import type { VerifiedName } from '../../utils/name-match.util';
 import { DojahService } from './dojah.service';
 import {
   assessVerification,
   identityOfRecord,
+  nameOfRecord,
   type ReviewReason,
   type VerifiedIdentity,
 } from './dojah-verification';
@@ -84,6 +86,11 @@ export type HeldJudgement =
       };
     };
 
+const isHeld = (profile: {
+  identityVerified: boolean;
+  isUnderReview: boolean;
+}): boolean => profile.isUnderReview && !profile.identityVerified;
+
 /** Verifications held for a person, decided by our staff. The webhook's rules and records, not copies of them. */
 @Injectable()
 export class HeldVerifications {
@@ -137,13 +144,7 @@ export class HeldVerifications {
       },
     });
     const profile = user?.profile;
-    if (
-      !user ||
-      !profile ||
-      user.deletedAt !== null ||
-      profile.identityVerified ||
-      !profile.isUnderReview
-    ) {
+    if (!profile || user.deletedAt !== null || !isHeld(profile)) {
       return { kind: 'not-held' };
     }
     const assessed = assessVerification(
@@ -181,6 +182,25 @@ export class HeldVerifications {
     };
   }
 
+  /**
+   * D-040: the name on the ID of a check that is held, as a fetched record has it, for a person to compare. Null when none is
+   * held. Under the profile lock, so it is still held when the transaction that asks commits. Writes and logs nothing.
+   */
+  async nameOnId(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    { reference, record }: HeldRecord,
+  ): Promise<{ readonly name: VerifiedName | null } | null> {
+    await lockProfileRow(tx, userId);
+    const profile = await tx.userProfile.findFirst({
+      where: { userId, user: { deletedAt: null } },
+      select: { identityVerified: true, isUnderReview: true },
+    });
+    return profile && isHeld(profile)
+      ? { name: nameOfRecord(record, reference) }
+      : null;
+  }
+
   /** Records the approval exactly as the webhook records one. In the transaction that judged it, which holds the locks. */
   async approve(
     tx: Prisma.TransactionClient,
@@ -213,9 +233,7 @@ export class HeldVerifications {
       where: { userId },
       select: { identityVerified: true, isUnderReview: true, kycLevel: true },
     });
-    if (!profile || profile.identityVerified || !profile.isUnderReview) {
-      return false;
-    }
+    if (!profile || !isHeld(profile)) return false;
     const latest = await tx.kycHistory.findFirst({
       where: { userId, provider: 'DOJAH' },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],

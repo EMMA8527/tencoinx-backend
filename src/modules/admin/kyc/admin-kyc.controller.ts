@@ -4,6 +4,7 @@ import {
   RequirePermission,
   RequireStepUp,
   type SignedInContext,
+  WithoutStepUp,
 } from '../access/admin-access';
 import { AdminController } from '../access/admin-controller.decorator';
 import { AdminReasonDto } from '../shared/list.dto';
@@ -34,6 +35,18 @@ export class AdminKycController {
     @CurrentAdmin() admin: SignedInContext,
   ) {
     return { data: await this.kyc.get(admin, customerId) };
+  }
+
+  /** The only route that gives the name on an ID. A POST: each look is an entry in the audit log. */
+  @Post(':customerId/name-on-id')
+  @HttpCode(200)
+  @RequirePermission('kyc:manage')
+  @WithoutStepUp()
+  async nameOnId(
+    @Param('customerId', IdPipe) customerId: string,
+    @CurrentAdmin() admin: SignedInContext,
+  ) {
+    return { data: await this.kyc.nameOnId(admin, customerId) };
   }
 
   @Post(':customerId/refuse')

@@ -8,6 +8,8 @@ import {
 import type { SignedInContext } from '../access/admin-access';
 import { holds } from '../access/permissions';
 import { AdminAudit } from '../audit/admin-audit.service';
+import { LIMITS } from '../auth/admin-auth.constants';
+import { AdminLimits } from '../auth/admin-limits.service';
 import { customerSearch } from '../customers/customer-search';
 import { AdminProposals } from '../proposals/admin-proposals.service';
 import { conflict } from '../shared/admin-errors';
@@ -45,6 +47,8 @@ const WAITING: readonly (KycCheckStatus | undefined)[] = [
   'PROCESSING',
 ];
 const MAX_HISTORY = 50;
+const NOT_UNDER_REVIEW = 'This identity check is not under review any more.';
+const NO_NAME = "Dojah's record of this check has no name.";
 
 const PERSON = {
   id: true,
@@ -71,6 +75,7 @@ export class AdminKycService {
     private readonly held: HeldVerifications,
     private readonly proposals: AdminProposals,
     private readonly audit: AdminAudit,
+    private readonly limits: AdminLimits,
   ) {}
 
   /** One row for each customer who has tried, by the time of Dojah's last result. Closed accounts are left out. */
@@ -179,13 +184,58 @@ export class AdminKycService {
     };
   }
 
+  /**
+   * D-040: the name on the ID beside the one the customer signed up with, for who decides a name that did not match. Dojah's
+   * record as it is now; kept nowhere. The audit entry says who looked at whose and never the name, and is committed before the
+   * name leaves this method: no entry, no name.
+   */
+  async nameOnId(context: SignedInContext, customerId: string) {
+    await this.limits.claim(LIMITS.namesOnIds, context.actor.id);
+    const person = await this.prisma.user.findUnique({
+      where: { id: customerId },
+      select: { ...PERSON, firstName: true, otherName: true, lastName: true },
+    });
+    if (!person) throw new NotFoundException('Customer not found');
+    // Nobody's record is fetched who is not under review. Asked again below, under the lock.
+    if (
+      person.deletedAt !== null ||
+      !person.profile ||
+      kycCheckStatus(person.profile) !== 'REVIEW'
+    ) {
+      throw conflict(NOT_UNDER_REVIEW);
+    }
+    const record = await this.held.fetch(customerId);
+    if (!record) throw conflict(NO_NAME);
+    const onId = await this.prisma.$transaction(async (tx) => {
+      await holdActor(tx, context.actor, 'kyc:manage');
+      const held = await this.held.nameOnId(tx, customerId, record);
+      if (!held) throw conflict(NOT_UNDER_REVIEW);
+      if (!held.name) throw conflict(NO_NAME);
+      await this.audit.record(tx, context, {
+        action: 'kyc.name_viewed',
+        resource: 'customer',
+        resourceId: customerId,
+        description: "Looked at the name on a customer's ID",
+      });
+      return held.name;
+    });
+    return {
+      nameOnId: { first: onId.first, middle: onId.middle, last: onId.last },
+      signedUpName: {
+        first: person.firstName,
+        middle: person.otherName,
+        last: person.lastName,
+      },
+    };
+  }
+
   /** One person is enough: nothing opens, and the customer may try again. They read our fixed words, never `reason`. */
   async refuse(context: SignedInContext, customerId: string, reason: string) {
     await this.prisma.$transaction(async (tx) => {
       await holdActor(tx, context.actor, 'kyc:manage');
       await this.proposals.endOpenFor(tx, context, KYC_RESOURCE, customerId);
       if (!(await this.held.refuse(tx, customerId))) {
-        throw conflict('This identity check is not under review any more.');
+        throw conflict(NOT_UNDER_REVIEW);
       }
       await this.audit.record(tx, context, {
         action: 'kyc.refused',
