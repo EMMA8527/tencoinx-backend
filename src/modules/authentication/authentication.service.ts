@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  type HttpException,
   Injectable,
   Logger,
   ServiceUnavailableException,
@@ -13,6 +14,7 @@ import {
   AccountStatus,
   type Prisma,
   SessionAuthMethod,
+  SessionScope,
   SessionStatus,
   User,
 } from '@prisma/client';
@@ -42,7 +44,11 @@ import {
   VerifySigninDto,
 } from './dto/auth.dto';
 import type { ClientContext } from '../../utils/request-context.util';
-import { signInSessionExpiry } from '../../utils/session.util';
+import {
+  ACCOUNT_STATUS_FOR,
+  signInSessionExpiry,
+  supportSessionExpiry,
+} from '../../utils/session.util';
 import {
   formatUserName,
   signupNameFromFullName,
@@ -61,6 +67,7 @@ import {
 } from '../../utils/username-hold.util';
 import { uniqueViolationFields } from '../../utils/prisma-error.util';
 import {
+  type AccountState,
   lockAccountState,
   endDevicePush,
   lockActiveSessions,
@@ -76,6 +83,45 @@ import { INCORRECT_PIN_MESSAGE } from '../../common/guards/pin.guard';
 import type { AuthRequest } from '../../common/types/guards.types';
 import { PinAttemptService } from '../../common/security/pin-attempts.service';
 const MAX_UID_ATTEMPTS = 5;
+
+/** What a support-only sign-in answers (D-039): nothing about the account but a first name. */
+export type SupportAuthResult = {
+  accessToken: string;
+  expiresAt: Date;
+  scope: typeof SessionScope.SUPPORT;
+  firstName: string;
+};
+
+/**
+ * Why an account as it stands may not have a session of this scope; null when it may. That an account is restricted
+ * (`ACCOUNT_RESTRICTED`, the app then offers support) is said only to somebody who has just shown its password, and of a
+ * frozen account alone: a suspended one has no way in. O(1).
+ */
+function signInRefusal(
+  account: AccountState | null,
+  scope: SessionScope,
+  hasShownPassword: boolean,
+): HttpException | null {
+  if (!account)
+    return new UnauthorizedException(API_MESSAGES.UNABLE_TO_SIGN_IN);
+  if (account.deletedAt !== null) {
+    return new UnauthorizedException(API_MESSAGES.ACCOUNT_DELETED);
+  }
+  const { accountStatus } = account;
+  if (accountStatus === ACCOUNT_STATUS_FOR[scope]) return null;
+  if (accountStatus === AccountStatus.ACTIVE) {
+    return new ConflictException({
+      message: API_MESSAGES.ACCOUNT_OPEN,
+      code: 'ACCOUNT_OPEN',
+    });
+  }
+  return new UnauthorizedException({
+    message: API_MESSAGES.UNABLE_TO_SIGN_IN,
+    ...(accountStatus === AccountStatus.FROZEN && hasShownPassword
+      ? { code: 'ACCOUNT_RESTRICTED' }
+      : {}),
+  });
+}
 
 /** A sign-up that lost a race it cannot resolve itself (see signup); nothing was written. */
 const SIGNUP_RETRY_MESSAGE =
@@ -352,7 +398,11 @@ export class AuthenticationService {
     dto: SigninDto,
     context: ClientContext,
   ): Promise<{ message: string; userId: string }> {
-    const user = await this.validateSigninCredentials(dto.email, dto.password);
+    const user = await this.validateSigninCredentials(
+      dto.email,
+      dto.password,
+      dto.supportOnly ? SessionScope.SUPPORT : SessionScope.FULL,
+    );
 
     const code = await this.otpService.issueSignInCode(user.id, user.email);
 
@@ -388,7 +438,7 @@ export class AuthenticationService {
   async verifySignin(
     dto: VerifySigninDto,
     context: ClientContext,
-  ): Promise<AuthResult> {
+  ): Promise<AuthResult | SupportAuthResult> {
     const user = await this.prisma.user.findUnique({
       where: { id: dto.userId },
     });
@@ -398,8 +448,8 @@ export class AuthenticationService {
     }
 
     // B258: a deleted or restricted account is told so only once the code is right: openSession refuses it.
-    // if test user skip otp
-    if (user.isTestUser) {
+    // if test user skip otp. Never for a support-only session: nothing but the code shows who asks (B60).
+    if (user.isTestUser && !dto.supportOnly) {
       return this.openSession(
         user,
         context,
@@ -413,6 +463,8 @@ export class AuthenticationService {
     if (!otp || !(await this.otpService.consume(otp.id))) {
       throw new BadRequestException(API_MESSAGES.INVALID_VERIFICATION_CODE);
     }
+
+    if (dto.supportOnly) return this.openSupportSession(user, context);
 
     // Password + email code is the proof that unlocks PIN sign-in (B20).
     await this.pinAttempts.clearSignInLock(user.id);
@@ -432,6 +484,7 @@ export class AuthenticationService {
   private async validateSigninCredentials(
     email: string,
     password: string,
+    scope: SessionScope,
   ): Promise<User> {
     const user = await this.prisma.user.findUnique({
       where: { email },
@@ -445,13 +498,8 @@ export class AuthenticationService {
       throw new UnauthorizedException(API_MESSAGES.INVALID_CREDENTIALS);
     }
 
-    if (user.deletedAt) {
-      throw new UnauthorizedException(API_MESSAGES.ACCOUNT_DELETED);
-    }
-
-    if (user.accountStatus !== AccountStatus.ACTIVE) {
-      throw new UnauthorizedException(API_MESSAGES.UNABLE_TO_SIGN_IN);
-    }
+    const refusal = signInRefusal(user, scope, true);
+    if (refusal) throw refusal;
 
     return user;
   }
@@ -682,12 +730,13 @@ export class AuthenticationService {
       // B206: FOR NO KEY UPDATE, so a device sign-out that holds the devices recordDevice waits for can still write its
       // audit row (a foreign-key share of the user row).
       const account = await lockAccountState(tx, user.id);
-      if (account !== null && account.deletedAt !== null) {
-        throw new UnauthorizedException(API_MESSAGES.ACCOUNT_DELETED);
-      }
-      if (account?.accountStatus !== AccountStatus.ACTIVE) {
-        throw new UnauthorizedException(API_MESSAGES.UNABLE_TO_SIGN_IN);
-      }
+      const hasShownPassword = action === 'USER_SIGNIN' && !user.isTestUser;
+      const refusal = signInRefusal(
+        account,
+        SessionScope.FULL,
+        hasShownPassword,
+      );
+      if (refusal) throw refusal;
 
       await tx.user.update({
         where: { id: user.id },
@@ -735,6 +784,52 @@ export class AuthenticationService {
     });
 
     return AuthResultEntity.create(accessToken, expiresAt, user);
+  }
+
+  /**
+   * D-039: the end of a support-only sign-in: the session and its line in the customer's log, and nothing else. No device row,
+   * no `lastActiveAt`, no PIN lock lifted: none of what the withdrawal holds and PIN sign-in look at moves.
+   *
+   * The account is judged under the user row's lock, as in openSession. A change of its status takes that lock first and ends
+   * the sessions after (AdminCustomersService.changeStatus): it either came first, and is seen here, or waits and then ends
+   * the session made here. Lock order step 4.
+   */
+  private async openSupportSession(
+    user: User,
+    context: ClientContext,
+  ): Promise<SupportAuthResult> {
+    const accessToken = createSessionToken();
+    const expiresAt = supportSessionExpiry(new Date());
+    const scope = SessionScope.SUPPORT;
+
+    await this.prisma.$transaction(async (tx) => {
+      const account = await lockAccountState(tx, user.id);
+      const refusal = signInRefusal(account, scope, true);
+      if (refusal) throw refusal;
+
+      await tx.userSession.create({
+        data: {
+          userId: user.id,
+          sessionTokenHash: hashSessionToken(accessToken),
+          ipAddress: context.ipAddress,
+          userAgent: context.userAgent,
+          platform: context.platform,
+          authMethod: SessionAuthMethod.OTP,
+          scope,
+          expiresAt,
+        },
+      });
+      await tx.userAuditLog.create({
+        data: {
+          userId: user.id,
+          action: 'USER_SIGNIN_SUPPORT',
+          description: 'Signed in to support only',
+          ipAddress: context.ipAddress,
+        },
+      });
+    });
+
+    return { accessToken, expiresAt, scope, firstName: user.firstName };
   }
 
   /**

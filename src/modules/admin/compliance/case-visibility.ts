@@ -12,6 +12,7 @@ import { holds, type Permission } from '../access/permissions';
  */
 
 export const REPORTS: Permission = 'compliance:reports';
+const CASES: Permission = 'compliance:view';
 /** `resource` in the audit log, and of a proposal. */
 export const CASE_AUDIT = 'compliance_case';
 /** Of a link between two cases. Its own, with the link's id: it must be hidden when either case is, whenever that happens. */
@@ -58,11 +59,23 @@ export const visibleProposals = (permissions: readonly string[]): Prisma.Sql =>
     ? Prisma.sql`TRUE`
     : Prisma.sql`NOT CASE WHEN p.resource = ${CASE_PROPOSAL} THEN ${isRestricted(Prisma.sql`p.resource_id`)} ELSE FALSE END`;
 
+/** `action` of the audit entry that a ticket was referred to compliance. */
+export const REFERRED = 'support_ticket.referred';
+
+/**
+ * Whether somebody is told that a ticket was referred to compliance. Not who sees cases but not the restricted ones: a referral
+ * whose case is not in their list would tell them that it became one. Always, whatever the case is now: a rule that depended
+ * on it would say what it hides. Who sees no case at all has nothing to compare it with.
+ */
+export const maySeeReferrals = (permissions: readonly string[]): boolean =>
+  maySeeRestricted(permissions) || !holds(permissions, CASES);
+
 /** For `admin_audit_logs l`: what is written about a case, and about a proposal to close one, whenever it was written. */
 export const visibleAudit = (permissions: readonly string[]): Prisma.Sql =>
   maySeeRestricted(permissions)
     ? Prisma.sql`TRUE`
-    : Prisma.sql`NOT CASE l.resource
+    : Prisma.sql`${maySeeReferrals(permissions) ? Prisma.sql`TRUE` : Prisma.sql`l.action <> ${REFERRED}`}
+      AND NOT CASE l.resource
         WHEN ${CASE_AUDIT} THEN ${isRestricted(Prisma.sql`l.resource_id`)}
         WHEN ${CASE_LINK_AUDIT} THEN EXISTS (SELECT 1 FROM compliance_case_links k
           JOIN compliance_cases hidden ON hidden.id IN (k.case_id, k.record_id)

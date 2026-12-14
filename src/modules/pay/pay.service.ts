@@ -197,7 +197,10 @@ function sendResponse(
   };
 }
 
-/** Outgoing money in the history summary. Failed and cancelled transactions moved nothing, so they are left out. */
+/**
+ * Outgoing money in the history summary. Failed and cancelled transactions moved nothing in the end, so they are left out, but
+ * for what was taken back of a failed withdrawal the bank paid after all (B318).
+ */
 const OUTGOING_TYPES = new Set<TransactionType>([
   TransactionType.WITHDRAW,
   TransactionType.SEND,
@@ -847,7 +850,7 @@ export class PayService {
       this.prisma.fiatTransaction.groupBy({
         by: ['type', 'status'],
         where: periodWhere,
-        _sum: { amount: true, totalAmount: true },
+        _sum: { amount: true, totalAmount: true, recoveredAmount: true },
         _count: { _all: true },
       }),
     ]);
@@ -857,7 +860,10 @@ export class PayService {
     let txCount = 0;
     for (const group of periodTotals) {
       txCount += group._count._all;
-      if (!SETTLED_OR_OPEN.has(group.status)) continue;
+      if (!SETTLED_OR_OPEN.has(group.status)) {
+        totalSent = totalSent.plus(group._sum.recoveredAmount ?? 0);
+        continue;
+      }
       // What moved the wallet (walletEffect): debits by totalAmount, credits by amount (L4).
       if (OUTGOING_TYPES.has(group.type)) {
         totalSent = totalSent.plus(group._sum.totalAmount ?? 0);

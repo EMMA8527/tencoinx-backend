@@ -50,6 +50,7 @@ import {
   depositMayBeCredited,
   fiatMayBeClosed,
   fiatMayBeLookedAtAgain,
+  fiatMayBeRecovered,
   fiatMayBeReturned,
   MISSING_DEPOSIT_REASON,
   missingDepositMayBeClosed,
@@ -188,7 +189,7 @@ export class AdminReviewsService {
         action: 'review.looked_again',
         resource: 'review',
         resourceId: id,
-        description: `Sent an item back to be checked automatically (${source})`,
+        description: `Sent an item back to be checked automatically (${ITEM[source]})`,
         reason,
         changes: [{ field: 'review', before, after: null }],
       });
@@ -327,6 +328,21 @@ export class AdminReviewsService {
             fact('Amount', money(row.amount, row.currency)),
             fact('Taken from the wallet', money(row.totalAmount, row.currency)),
             fact('Status', row.status),
+            ...(fiatMayBeRecovered(row)
+              ? [
+                  fact(
+                    'Taken back so far',
+                    money(row.recoveredAmount, row.currency),
+                  ),
+                  fact(
+                    'Still owed',
+                    money(
+                      row.totalAmount.minus(row.recoveredAmount),
+                      row.currency,
+                    ),
+                  ),
+                ]
+              : []),
             fact('Provider transfer', null, row.providerTransactionId),
             fact('Automatic checks so far', String(row.reconcileAttempts)),
           ],
@@ -334,6 +350,7 @@ export class AdminReviewsService {
           possible: [
             ...allowed('LOOK_AGAIN', fiatMayBeLookedAtAgain(row)),
             ...allowed('RETURN_WITHDRAWAL', fiatMayBeReturned(row)),
+            ...allowed('RECOVER_PAYMENT', fiatMayBeRecovered(row)),
             ...allowed('CLOSE', fiatMayBeClosed(row)),
           ],
         };
@@ -465,6 +482,7 @@ export class AdminReviewsService {
 const SOURCES_OF: Record<ReviewProposal, readonly ReviewSource[]> = {
   CREDIT_DEPOSIT: ['UNMATCHED_DEPOSIT'],
   RETURN_WITHDRAWAL: ['FIAT'],
+  RECOVER_PAYMENT: ['FIAT'],
   CLOSE: CLOSABLE_SOURCES,
 };
 
@@ -481,6 +499,7 @@ function inputFor(
     case 'CREDIT_DEPOSIT':
       return { depositId: id, customerId: customerId ?? null };
     case 'RETURN_WITHDRAWAL':
+    case 'RECOVER_PAYMENT':
       return { transactionId: id };
     case 'CLOSE':
       return {
@@ -498,6 +517,16 @@ const fact = (
   ours: string | null,
   theirs: string | null = null,
 ): Fact => ({ label, ours, theirs });
+/** In the audit log's sentences. */
+const ITEM: Record<ReviewSource, string> = {
+  FIAT: 'bank transaction',
+  CRYPTO: 'crypto transaction',
+  TRADE: 'trade',
+  UNMATCHED_DEPOSIT: 'deposit nobody was found for',
+  CHARGE: 'unfinished payment',
+  MISSING_DEPOSIT: 'missing crypto deposit',
+};
+
 const money = (amount: Prisma.Decimal, currency: string) =>
   `${decimalString(amount)} ${currency}`;
 

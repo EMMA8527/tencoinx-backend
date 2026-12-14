@@ -63,6 +63,13 @@ export const SECURITY_NOTIFICATION_KINDS = ['security.pin_reset'] as const;
  */
 export const SUPPORT_NOTIFICATION_KINDS = ['support.replied'] as const;
 
+/**
+ * Money taken back from a wallet (B318). Built from the FiatBalanceHistory row, because one withdrawal can be taken back in
+ * parts and the customer hears of each. Always in the app: it is not a transaction the customer made. The switch for pushes
+ * applies.
+ */
+export const RECOVERY_NOTIFICATION_KINDS = ['withdraw.recovered'] as const;
+
 export type FiatNotificationKind = (typeof FIAT_NOTIFICATION_KINDS)[number];
 export type CryptoNotificationKind = (typeof CRYPTO_NOTIFICATION_KINDS)[number];
 export type TradeNotificationKind = (typeof TRADE_NOTIFICATION_KINDS)[number];
@@ -82,7 +89,14 @@ export type SupportNotificationEvent = {
   supportMessageId: string;
 };
 
+export type RecoveryNotificationEvent = {
+  kind: (typeof RECOVERY_NOTIFICATION_KINDS)[number];
+  userId: string;
+  ledgerEntryId: string;
+};
+
 export type UserNotificationEvent =
+  | RecoveryNotificationEvent
   | SupportNotificationEvent
   | SecurityNotificationEvent
   | { kind: FiatNotificationKind; userId: string; fiatTransactionId: string }
@@ -105,6 +119,12 @@ export function isSupportEvent(
   return 'supportMessageId' in event;
 }
 
+export function isRecoveryEvent(
+  event: UserNotificationEvent,
+): event is RecoveryNotificationEvent {
+  return 'ledgerEntryId' in event;
+}
+
 export type NotificationKind = UserNotificationEvent['kind'];
 
 /** The id of the record the event is about. */
@@ -113,6 +133,7 @@ export function notificationSubjectId(event: UserNotificationEvent): string {
   if ('cryptoTransactionId' in event) return event.cryptoTransactionId;
   if (isSecurityEvent(event)) return event.auditLogId;
   if (isSupportEvent(event)) return event.supportMessageId;
+  if (isRecoveryEvent(event)) return event.ledgerEntryId;
   return event.tradeId;
 }
 
@@ -131,6 +152,7 @@ const ALL_KINDS: ReadonlySet<string> = new Set<string>([
   ...TRADE_NOTIFICATION_KINDS,
   ...SECURITY_NOTIFICATION_KINDS,
   ...SUPPORT_NOTIFICATION_KINDS,
+  ...RECOVERY_NOTIFICATION_KINDS,
 ]);
 
 function isKindOf<K extends string>(
@@ -180,6 +202,9 @@ export function parseUserNotificationEvent(
   }
   if (isKindOf(SUPPORT_NOTIFICATION_KINDS, kind)) {
     return { kind, userId, supportMessageId: id('supportMessageId') };
+  }
+  if (isKindOf(RECOVERY_NOTIFICATION_KINDS, kind)) {
+    return { kind, userId, ledgerEntryId: id('ledgerEntryId') };
   }
   throw new Error(`Unhandled notification kind: ${kind}`);
 }

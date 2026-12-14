@@ -17,6 +17,7 @@ import {
 } from '@nestjs/swagger';
 import { IdempotencyKey } from '../../common/decorators/idempotency-key.decorator';
 import { AuthGuard } from '../../common/guards/auth.guard';
+import { AllowSupportSession } from '../../common/guards/support-session.decorator';
 import { UserRateLimit } from '../../common/throttle/user-rate-limit.guard';
 import type { AuthRequest } from '../../common/types/guards.types';
 import { IdPipe } from '../admin/shared/id.pipe';
@@ -36,7 +37,7 @@ const NeedsKey = () =>
       '8-128 letters, digits, - or _. The same key again answers with what the first call made.',
   });
 
-/** D-035: the customer's support requests. The same accounts as on every other route: the guard refuses a restricted one. */
+/** D-035: the customer's support requests. Open to the support-only session of a frozen account too (D-039). */
 @ApiTags('Support')
 @ApiBearerAuth()
 @UseGuards(AuthGuard)
@@ -45,18 +46,21 @@ export class SupportController {
   constructor(private readonly support: SupportService) {}
 
   @Get()
+  @AllowSupportSession()
   @ApiOperation({ summary: 'Your support requests, the latest first' })
   list(@Req() { user }: AuthRequest, @Query() query: SupportTicketsQueryDto) {
     return this.support.list(user.id, query);
   }
 
   @Get('unread')
+  @AllowSupportSession()
   @ApiOperation({ summary: 'How many have an answer you have not read' })
   async unread(@Req() { user }: AuthRequest) {
     return { data: await this.support.unread(user.id) };
   }
 
   @Post()
+  @AllowSupportSession()
   @UserRateLimit('supportMessage')
   @NeedsKey()
   @ApiOperation({ summary: 'Ask for help' })
@@ -69,6 +73,7 @@ export class SupportController {
   }
 
   @Get(':id')
+  @AllowSupportSession()
   @ApiOperation({
     summary: 'One request with its messages, oldest first. Marks it read',
   })
@@ -81,6 +86,7 @@ export class SupportController {
   }
 
   @Post(':id/messages')
+  @AllowSupportSession()
   @UserRateLimit('supportMessage')
   @NeedsKey()
   @ApiOperation({ summary: 'Write in a request. 409 once it is closed' })
@@ -94,6 +100,7 @@ export class SupportController {
   }
 
   @Post(':id/close')
+  @AllowSupportSession()
   @HttpCode(200)
   @ApiOperation({ summary: 'Close a request for good' })
   async close(@Req() { user }: AuthRequest, @Param('id', IdPipe) id: string) {

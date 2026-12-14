@@ -114,6 +114,26 @@ export class MailService {
     await this.sendEmail(email, `TenCoinX: ${subject}`, text, 'security alert');
   }
 
+  /** D-039: to a frozen customer, whom no push reaches. Says that there is an answer, nothing of it and nothing of the account. */
+  async sendSupportAnswerNotice(
+    email: string,
+    displayName: string,
+    ticketNumber: string,
+  ): Promise<boolean> {
+    const text = [
+      `Hi ${displayName},`,
+      '',
+      `There is an answer to your support request ${ticketNumber}. Open the TenCoinX app to read it.`,
+    ].join('\n');
+
+    return this.sendEmail(
+      email,
+      `TenCoinX: an answer to your support request ${ticketNumber}`,
+      text,
+      'support answer',
+    );
+  }
+
   /** False when email is not set up, so nothing was sent. Throws when sending failed. */
   private async sendEmail(
     to: string,

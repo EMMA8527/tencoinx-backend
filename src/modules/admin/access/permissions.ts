@@ -101,7 +101,7 @@ export const PERMISSIONS = {
   'compliance:view': [
     'Compliance',
     'See compliance cases',
-    'Every case but those about suspicious activity.',
+    'Compliance cases and their notes.',
   ],
   'compliance:manage': [
     'Compliance',
@@ -110,8 +110,8 @@ export const PERMISSIONS = {
   ],
   'compliance:reports': [
     'Compliance',
-    'See suspicious-activity cases',
-    'Cases about suspicious activity and what was reported. Nobody without this may know that one exists.',
+    'Work confidential cases',
+    'Cases that only named people may see, and what was reported.',
   ],
   'integrations:view': [
     'System',
@@ -146,6 +146,8 @@ export const PERMISSIONS = {
 >;
 
 export type Permission = keyof typeof PERMISSIONS;
+/** As people know it: "Approve changes", not "approvals:decide". */
+export const permissionLabel = (key: Permission): string => PERMISSIONS[key][1];
 export const PERMISSION_KEYS = Object.keys(PERMISSIONS) as Permission[];
 
 /** Holds everything, whatever is added later. Only the Super Admin system role has it; no role made by an admin can. */

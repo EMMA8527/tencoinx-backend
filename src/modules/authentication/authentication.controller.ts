@@ -13,12 +13,14 @@ import {
   ApiBearerAuth,
   ApiConflictResponse,
   ApiCreatedResponse,
+  ApiExtraModels,
   ApiForbiddenResponse,
   ApiOkResponse,
   ApiOperation,
   ApiTags,
   ApiTooManyRequestsResponse,
   ApiUnauthorizedResponse,
+  getSchemaPath,
 } from '@nestjs/swagger';
 import {
   ApiErrorResponseDto,
@@ -26,6 +28,7 @@ import {
   MessageResponseDto,
   SigninOtpResponseDto,
   SignupResponseDto,
+  SupportSessionResponseDto,
   UnlockResponseDto,
 } from '../../common/dto/api-response.dto';
 import { AuthenticationService } from './authentication.service';
@@ -80,7 +83,13 @@ export class AuthenticationController {
     type: SigninOtpResponseDto,
   })
   @ApiUnauthorizedResponse({
-    description: 'Invalid credentials or inactive account',
+    description:
+      'Invalid credentials or inactive account. `code: ACCOUNT_RESTRICTED`: the same request with `supportOnly: true` opens support',
+    type: ApiErrorResponseDto,
+  })
+  @ApiConflictResponse({
+    description:
+      '`code: ACCOUNT_OPEN`: `supportOnly` for an account that is not restricted. Sign in as usual',
     type: ApiErrorResponseDto,
   })
   @ApiBadRequestResponse({ type: ApiErrorResponseDto })
@@ -93,11 +102,22 @@ export class AuthenticationController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Verify sign-in OTP',
-    description: 'Completes sign-in and returns a session token.',
+    description:
+      'Completes sign-in and returns a session token. With `supportOnly: true`, one that opens support requests and sign-out alone.',
   })
+  @ApiExtraModels(AuthResultResponseDto, SupportSessionResponseDto)
   @ApiOkResponse({
     description: 'Signed in successfully',
-    type: AuthResultResponseDto,
+    schema: {
+      oneOf: [
+        { $ref: getSchemaPath(AuthResultResponseDto) },
+        { $ref: getSchemaPath(SupportSessionResponseDto) },
+      ],
+    },
+  })
+  @ApiConflictResponse({
+    description: '`code: ACCOUNT_OPEN`, as in the first step',
+    type: ApiErrorResponseDto,
   })
   @ApiBadRequestResponse({
     description: 'Invalid or expired verification code',

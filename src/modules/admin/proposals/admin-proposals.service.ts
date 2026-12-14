@@ -13,7 +13,8 @@ import { PrismaService } from '../../../prisma/prisma.service';
 import { uniqueViolationFields } from '../../../utils/prisma-error.util';
 import { maskPersonalText } from '../../../utils/text.util';
 import type { AdminActor, SignedInContext } from '../access/admin-access';
-import { holds } from '../access/permissions';
+import { holds, permissionLabel } from '../access/permissions';
+import { codesInWords } from '../shared/words';
 import { AdminAudit, type AuditChange } from '../audit/admin-audit.service';
 import { visibleProposals } from '../compliance/case-visibility';
 import { conflict, forbidden } from '../shared/admin-errors';
@@ -417,7 +418,7 @@ export class AdminProposals {
     };
     const { decide } = PROPOSAL_KINDS[proposal.kind];
     if (!holds(context.actor.permissions, decide)) {
-      await refuse(`needs ${decide}`);
+      await refuse(`needs the permission "${permissionLabel(decide)}"`);
     }
     if (isSamePerson(proposal, context.actor)) {
       await refuse('the same admin proposed it', SAME_PERSON);
@@ -516,7 +517,7 @@ export class AdminProposals {
       action: status === EXPIRED ? 'proposal.expired' : 'proposal.stale',
       resource: 'proposal',
       resourceId: id,
-      description: `Ended without running: ${summary}. ${message}`,
+      description: `Ended without running: ${summary}. ${codesInWords(message)}`,
       result: 'failure',
       changes: [{ field: 'status', before: OPEN, after: status }],
     });

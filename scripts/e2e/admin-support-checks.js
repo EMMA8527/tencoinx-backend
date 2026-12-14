@@ -110,7 +110,7 @@ async function supportChecks(h) {
   const free = await openOne(bola, { subject: 'Free to take' });
   const taking = await Promise.all([act(`/support/${free.id}/assign`, { adminId: sam.id, currentAdminId: null }, sam), act(`/support/${free.id}/assign`, { adminId: sue.id, currentAdminId: null }, sue)]);
   const winner = (await rowOf(free.id)).assigneeId;
-  check('two who take a ticket at once: one gets it, the other is told', same(taking.map((r) => r.status).sort(), [200, 409]) && winner === [sam, sue][taking.findIndex((r) => r.status === 200)].id, said(taking));
+  check('two who take a ticket at once: one gets it, the other is told', same(taking.map((r) => r.status).sort(), [200, 409]) && taking.find((r) => r.status === 409).body.message === 'Somebody else has this now.' && winner === [sam, sue][taking.findIndex((r) => r.status === 200)].id, said(taking));
   const both = await Promise.all(Array.from({ length: 8 }, (_, n) => act(`/support/${free.id}/replies`, { message: `answer ${n}` }, n % 2 ? sam : sue)));
   const order = await prisma.supportMessage.findMany({ where: { ticketId: free.id }, orderBy: { sequence: 'asc' } });
   check('eight answers at once are all kept, in an order without a gap', both.every((r) => r.status === 201) && same(order.map((m) => m.sequence), [1, 2, 3, 4, 5, 6, 7, 8, 9]) && (await rowOf(free.id)).messageCount === 9, said(both));
@@ -214,7 +214,7 @@ async function supportChecks(h) {
   const frozen = await read('');
   const whileFrozen = dataOf(await see(`/support/${talkative.id}`));
   const answered = await act(`/support/${talkative.id}/replies`, { message: 'we will look into it' });
-  check('a frozen customer is refused as on every route; their ticket stays with staff, who can answer, and is told only the status', frozen.status === 401 && whileFrozen.customer.status === 'FROZEN' && keysOf(whileFrozen.customer) === 'deleted,fullName,id,status,username' && answered.status === 201, frozen.body);
+  check('a frozen customer\'s full session is refused as on every route; their ticket stays with staff, who can answer, and is told only the status', frozen.status === 401 && whileFrozen.customer.status === 'FROZEN' && keysOf(whileFrozen.customer) === 'deleted,fullName,id,status,username' && answered.status === 201, frozen.body);
   await prisma.user.update({ where: { id: ada.userId }, data: { accountStatus: 'ACTIVE' } });
   check('once active again they read it', dataOf(await read('/unread')).count === 1);
 
@@ -369,7 +369,7 @@ async function complianceChecks(h) {
   const toBea = await act(`/compliance/${dark}/assign`, { adminId: bea.id });
   check('it can only be given to somebody who may see it', forList.includes(bea.id) && !forDark.includes(bea.id) && forDark.includes(sid.id) && forVisible.includes(bea.id) && !forVisible.includes(viewer.id) && toBea.status === 422 && (await rowOf(dark)).assigneeId === sera.id, said(toBea));
   const taking = await Promise.all([act(`/compliance/${visible}/assign`, { adminId: bea.id, currentAdminId: null }, bea), act(`/compliance/${visible}/assign`, { adminId: ben.id, currentAdminId: null }, ben)]);
-  check('two who take a case at once: one gets it', same(taking.map((r) => r.status).sort(), [200, 409]), said(taking));
+  check('two who take a case at once: one gets it', same(taking.map((r) => r.status).sort(), [200, 409]) && taking.find((r) => r.status === 409).body.message === 'Somebody else has this now.', said(taking));
 
   // --- A change of type ----------------------------------------------------------------------------------------------------------
   await act(`/compliance/${visible}/assign`, { adminId: bea.id }, sera);
@@ -426,6 +426,41 @@ async function complianceChecks(h) {
   const asSeen = dataOf(await see(`/support/${ticket.id}`, support));
   await act(`/compliance/${cases[0].id}/update`, { type: 'SUSPICIOUS_ACTIVITY', reason: REASON }, sera);
   check('and the ticket never shows what becomes of it', same(dataOf(await see(`/support/${ticket.id}`, support)), asSeen) && (await see(`/compliance/${cases[0].id}`, support)).status === 403 && (await readAll(`/compliance?ticketId=${ticket.id}&`, bea)).length === 0);
+
+  // Who may be told that a ticket was referred: never somebody who sees cases but not all of them, whatever the case is.
+  const asked = await prisma.supportTicket.findFirst({ where: { referredAt: null, status: { not: 'CLOSED' } } });
+  const ownRefer = await act(`/support/${asked.id}/refer`, { reason: 'Looks odd to me' }, bea);
+  const ordinary = await prisma.complianceCase.findUnique({ where: { requestKey: `ticket:${asked.id}` } });
+  const auditorRole = await prisma.adminRole.findUnique({ where: { systemKey: 'auditor' } });
+  const auditor = await makeAdmin(null, { roleId: auditorRole.id }).then(async (who) => ({ ...who, token: await tokenOf(who) }));
+  const readers = {
+    supportAndAudit: [await staff(['support:view', 'audit:view']), true], everything: [sera, true], reportsToo: [await staff(['support:view', 'audit:view', 'compliance:view', 'compliance:reports']), true],
+    allButReports: [bea, false], casesOnly: [await staff(['support:view', 'audit:view', 'compliance:view']), false], auditor: [auditor, false],
+  };
+  const told = {};
+  for (const [name, [who, may]] of Object.entries(readers)) {
+    for (const one of [ticket.id, asked.id]) { // its case is hidden now; its case is an ordinary one
+      const page = dataOf(await see(`/support/${one}`, who));
+      const lines = [await readAll(`/audit-logs?resourceId=${one}&`, who), await readAll('/audit-logs?action=support_ticket.referred&', who), await readAll(`/audit-logs?search=to%20compliance&resourceId=${one}&`, who)].map((rows) => rows.filter((l) => l.resourceId === one && l.action === 'support_ticket.referred').length);
+      const others = await readAll(`/audit-logs?resourceId=${one}&`, who);
+      told[`${name} ${one === asked.id ? 'ordinary' : 'hidden'}`] = [page.referredAt !== null, page.history.some((step) => /^Referred/.test(step.label)), ...lines.map((n) => n === 1)].every((seen) => seen === may) && others.some((l) => l.action === 'support_ticket.referred') === may;
+      told[`${name} ${one === asked.id ? 'ordinary' : 'hidden'}: the rest`] = same(others.filter((l) => l.action !== 'support_ticket.referred').length, await prisma.adminAuditLog.count({ where: { resourceId: one, action: { not: 'support_ticket.referred' } } }));
+    }
+  }
+  check('a referral is told to support and to who sees every case, in the ticket, its history and the audit log, and to nobody in between', ownRefer.status === 200 && dataOf(ownRefer).referredAt === null && ordinary.restricted === false && auditorRole.permissions.includes('compliance:view') && Object.values(told).every(Boolean), told);
+
+  // --- The words ---------------------------------------------------------------------------------------------------------------------------
+  const spoken = await opened({ type: 'POLICY' }, bea);
+  await act(`/compliance/${spoken}/update`, { status: 'IN_REVIEW', dueAt: '2026-12-31T12:00:00Z', reason: REASON }, bea);
+  await act(`/compliance/${spoken}/close`, { outcome: 'NO_ACTION', reason: REASON }, bea);
+  const lines = await prisma.adminAuditLog.findMany({ where: { resourceId: spoken }, orderBy: { createdAt: 'asc' } });
+  check('the log of a case is in words, with the codes beside them', / status from Open to In review, due date from none to 31 Dec 2026 at 13:00 Lagos time\. Reason: /.test(lines[1].description) && lines[1].metadata.changes.some((c) => c.field === 'status' && c.after === 'IN_REVIEW') && / as No action\. Reason: /.test(lines[2].description), lines.map((l) => l.description));
+  const { PERMISSIONS } = admin('access/permissions');
+  const words = [...Object.values(PERMISSIONS).flat(), ...(await prisma.adminRole.findMany({ where: { systemKey: { not: null } } })).flatMap((r) => [r.name, r.description])].join('\n');
+  check('no permission or role says what is hidden', !/suspicious/i.test(words) && words.includes('Work confidential cases') && auditorRole.description === 'Sees everything but private contact details and confidential cases. Changes nothing.');
+  await prisma.adminRole.update({ where: { systemKey: 'auditor' }, data: { description: 'Sees everything but private contact details and suspicious-activity cases. Changes nothing.' } });
+  await get(admin('roles/admin-roles.service').AdminRolesService).onModuleInit();
+  check('what runs when the server starts brings the words of an existing role in line', same(await prisma.adminRole.findUnique({ where: { systemKey: 'auditor' } }).then(({ id, description, permissions }) => [id, description, permissions]), [auditorRole.id, auditorRole.description, auditorRole.permissions]));
 
   // --- B330, B331 -----------------------------------------------------------------------------------------------------------------------
   const named = await opened({ type: 'SANCTIONS', customerId: zed.userId });

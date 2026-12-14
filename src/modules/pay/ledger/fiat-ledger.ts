@@ -35,6 +35,16 @@ function latestEntry(db: LedgerReader, userId: string, currency: string) {
   });
 }
 
+/** The balance with the wallet locked: it stays this until the transaction ends. O(1), one index lookup. */
+export async function lockedFiatBalance(
+  tx: Prisma.TransactionClient,
+  wallet: Pick<FiatLedgerEntry, 'userId' | 'currency'>,
+): Promise<Prisma.Decimal> {
+  await lockFiatWallets(tx, [wallet]);
+  const latest = await latestEntry(tx, wallet.userId, wallet.currency);
+  return latest?.afterBalance ?? new Prisma.Decimal(0);
+}
+
 /** Current balance, for display only. Spending checks happen in postFiatEntries, under the wallet lock. */
 export async function getFiatBalance(
   db: LedgerReader,
@@ -47,13 +57,14 @@ export async function getFiatBalance(
 
 /**
  * Appends entries to the ledger. Must run inside a transaction, together with the records the entries belong to: a debit
- * larger than the balance throws and rolls all of it back.
+ * larger than the balance throws and rolls all of it back. The ids of the new entries, in the order given.
  */
 export async function postFiatEntries(
   tx: Prisma.TransactionClient,
   entries: FiatLedgerEntry[],
-): Promise<void> {
+): Promise<string[]> {
   await lockFiatWallets(tx, entries);
+  const ids: string[] = [];
 
   for (const entry of entries) {
     if (
@@ -75,7 +86,8 @@ export async function postFiatEntries(
       throw new BadRequestException('Insufficient wallet balance');
     }
 
-    await tx.fiatBalanceHistory.create({
+    const { id } = await tx.fiatBalanceHistory.create({
+      select: { id: true },
       data: {
         userId: entry.userId,
         currency: entry.currency,
@@ -96,7 +108,9 @@ export async function postFiatEntries(
         },
       },
     });
+    ids.push(id);
   }
+  return ids;
 }
 
 /**

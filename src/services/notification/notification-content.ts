@@ -1,6 +1,7 @@
 import type {
   CryptoTradeTransaction,
   CryptoTransaction,
+  FiatBalanceHistory,
   FiatTransaction,
 } from '@prisma/client';
 import { PaymentMethodType } from '@prisma/client';
@@ -380,6 +381,29 @@ export function supportReplyContent(ticket: {
       ticketId: ticket.id,
     },
     push: sameForPush(title, body),
+  };
+}
+
+/** B318: says what happened, with the amount taken this time. The reference is in the app alone, not on a lock screen. */
+export function recoveryContent(
+  { amount, currency }: Pick<FiatBalanceHistory, 'amount' | 'currency'>,
+  reference: string,
+): NotificationContent {
+  const title = 'We took back a payment';
+  const taken = `${fiatString(amount)} ${currency}`;
+  const why = (withdrawal: string) =>
+    `The bank paid ${withdrawal} after we had returned the money to your wallet, so we took back ${taken}.`;
+  return {
+    type: PayNotificationType.WITHDRAW,
+    title,
+    body: why(`your withdrawal ${reference}`),
+    metaData: {
+      event: 'withdraw.recovered',
+      reference,
+      amount: fiatString(amount),
+      currency,
+    },
+    push: { title, body: why('a withdrawal of yours') },
   };
 }
 

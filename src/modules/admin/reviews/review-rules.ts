@@ -33,6 +33,7 @@ export type ReviewSource = (typeof REVIEW_SOURCES)[number];
 export const REVIEW_PROPOSALS = [
   'CREDIT_DEPOSIT',
   'RETURN_WITHDRAWAL',
+  'RECOVER_PAYMENT',
   'CLOSE',
 ] as const;
 export type ReviewProposal = (typeof REVIEW_PROPOSALS)[number];
@@ -128,9 +129,23 @@ export const fiatMayBeReturned = (row: FiatState): boolean =>
   row.method === TransactionMethod.BANK_TRANSFER &&
   row.provider === FLUTTERWAVE;
 
-/** Ended, so the customer's money is where its status says. An open one still holds it. */
+const PAID_AFTER_REFUND = 'paid-after-refund' satisfies ReviewReason;
+
+/** A bank withdrawal we refunded and the bank then paid: the customer has the money twice (B318). */
+export const fiatMayBeRecovered = (row: FiatState): boolean =>
+  row.needsReview &&
+  row.reviewReason === PAID_AFTER_REFUND &&
+  row.type === TransactionType.WITHDRAW &&
+  row.status === TransactionStatus.FAILED &&
+  row.method === TransactionMethod.BANK_TRANSFER &&
+  row.provider === FLUTTERWAVE;
+
+/**
+ * Ended, so the customer's money is where its status says. An open one still holds it, and one that can be taken back leaves
+ * the queue when all of it was.
+ */
 export const fiatMayBeClosed = (row: FiatState): boolean =>
-  row.needsReview && !isOpen(row.status);
+  row.needsReview && !isOpen(row.status) && !fiatMayBeRecovered(row);
 
 export const chargeMayBeLookedAtAgain = (
   row: Pick<PendingCharge, 'status' | 'provider' | 'reviewReason'>,

@@ -35,6 +35,7 @@ import {
   CreditDeposit,
   ReturnWithdrawal,
 } from './reviews/review-proposals';
+import { RecoverPayment } from './reviews/recover-payment';
 import {
   AdminPermissionsController,
   AdminRolesController,
@@ -91,6 +92,7 @@ import { AdminWalletsService } from './wallets/admin-wallets.service';
     AdminTransactionsService,
     CreditDeposit,
     ReturnWithdrawal,
+    RecoverPayment,
     CloseReview,
     ApproveKyc,
     CloseCase,

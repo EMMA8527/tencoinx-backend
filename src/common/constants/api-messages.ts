@@ -5,6 +5,8 @@ export const API_MESSAGES = {
     'The verification code is invalid or has expired.',
   INVALID_CREDENTIALS: 'Invalid credentials.',
   UNABLE_TO_SIGN_IN: 'Unable to sign in. Please try again later.',
+  ACCOUNT_OPEN: 'This account is open. Sign in as usual.',
+  SUPPORT_SESSION_ONLY: 'You can only use support right now.',
   ACCOUNT_DELETED:
     'This account does not exist or has been deleted.',
   ACCOUNT_DELETE_SUCCESS: 'Your account has been deleted successfully.',

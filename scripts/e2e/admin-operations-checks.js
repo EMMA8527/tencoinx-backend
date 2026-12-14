@@ -11,11 +11,15 @@ async function adminOperationsLogicChecks({ check, dist }) {
   const admin = (file) => dist(`modules/admin/${file}`);
   const { canonicalJson, PROPOSAL_KINDS, isProposalKind } = admin('proposals/proposal-kinds');
   check('JSON compares the same whatever the order of its keys, and differs when a value does', canonicalJson({ b: [1, { d: null, c: 'x' }], a: '1' }) === canonicalJson({ a: '1', b: [1, { c: 'x', d: null }] }) && canonicalJson({ a: '1' }) !== canonicalJson({ a: 1 }) && canonicalJson([1, 2]) !== canonicalJson([2, 1]));
-  check('the kinds are a closed list: no inherited name is one', same(Object.keys(PROPOSAL_KINDS), ['CREDIT_DEPOSIT', 'RETURN_WITHDRAWAL', 'CLOSE', 'APPROVE_KYC', 'CLOSE_CASE']) && !['toString', '__proto__', 'constructor', ''].some(isProposalKind));
+  check('the kinds are a closed list: no inherited name is one', same(Object.keys(PROPOSAL_KINDS), ['CREDIT_DEPOSIT', 'RETURN_WITHDRAWAL', 'RECOVER_PAYMENT', 'CLOSE', 'APPROVE_KYC', 'CLOSE_CASE']) && !['toString', '__proto__', 'constructor', ''].some(isProposalKind));
+  const { changesInWords, codesInWords, inWords, lagosTime } = admin('shared/words');
+  check('stored sentences are in words: codes, fields and dates', changesInWords([{ field: 'priority', before: 'NORMAL', after: 'URGENT' }, { field: 'status', before: 'OPEN', after: 'IN_REVIEW' }, { field: 'dueAt', before: null, after: '2026-12-31T23:30:00.000Z' }]) === 'priority from Normal to Urgent, status from Open to In review, due date from none to 1 Jan 2027 at 00:30 Lagos time' && lagosTime(new Date('2026-12-31T12:00:00Z')) === '31 Dec 2026 at 13:00 Lagos time' && inWords('RESOLVED_WITH_CUSTOMER') === 'Resolved with customer' && codesInWords('It cannot be approved: name_mismatch, UNKNOWN_CUSTOMER. WDR-AB12 NGN stays') === 'It cannot be approved: name mismatch, unknown customer. WDR-AB12 NGN stays');
   const rules = admin('reviews/review-rules');
   const fiat = (over) => ({ needsReview: true, reviewReason: 'no-record-refund-disabled', type: 'WITHDRAW', status: 'PROCESSING', method: 'BANK_TRANSFER', provider: 'flutterWave', ...over });
   check('a bank item goes back to the reconciler only in a state it scans', rules.fiatMayBeLookedAtAgain(fiat()) && ![{ needsReview: false }, { status: 'COMPLETED' }, { status: 'FAILED' }, { type: 'DEPOSIT' }, { reviewReason: 'paid-after-refund' }, { reviewReason: 'chain-mismatch' }, { reviewReason: 'toString' }, { reviewReason: null }].some((over) => rules.fiatMayBeLookedAtAgain(fiat(over))));
   check('an open withdrawal can be returned and never closed; an ended one the other way round', ['PENDING', 'PROCESSING'].every((status) => rules.fiatMayBeReturned(fiat({ status })) && !rules.fiatMayBeClosed(fiat({ status }))) && ['COMPLETED', 'FAILED', 'CANCELLED'].every((status) => !rules.fiatMayBeReturned(fiat({ status })) && rules.fiatMayBeClosed(fiat({ status }))) && !rules.fiatMayBeReturned(fiat({ method: 'MOBILE_MONEY' })));
+  const twice = (over) => fiat({ status: 'FAILED', reviewReason: 'paid-after-refund', ...over });
+  check('only a bank withdrawal we refunded and the bank then paid can be taken back, and that one is never closed', rules.fiatMayBeRecovered(twice()) && !rules.fiatMayBeClosed(twice()) && ![{ needsReview: false }, { reviewReason: 'no-record-refund-disabled' }, { status: 'COMPLETED' }, { status: 'PROCESSING' }, { status: 'CANCELLED' }, { type: 'SEND' }, { method: 'MOBILE_MONEY' }, { provider: 'other' }].some((over) => rules.fiatMayBeRecovered(twice(over))) && rules.fiatMayBeClosed(twice({ method: 'MOBILE_MONEY' })));
   const missing = (over) => ({ status: 'NEEDS_REVIEW', providerTransactionId: 'abc', ...over });
   check('a missing deposit is looked at again only while it needs review, has an id, and the check is on', rules.missingDepositMayBeLookedAtAgain(missing(), true) && !rules.missingDepositMayBeLookedAtAgain(missing(), false) && !rules.missingDepositMayBeLookedAtAgain(missing({ providerTransactionId: 'unreadable:ff' }), true) && ['OPEN', 'CREDITED', 'FAILED', 'PARKED', 'NOT_OURS'].every((status) => !rules.missingDepositMayBeLookedAtAgain(missing({ status }), true)));
   const { unapprovableReasons } = dist('services/dojah/held-verifications.service');
@@ -30,7 +34,7 @@ async function adminOperationsLogicChecks({ check, dist }) {
 }
 
 async function adminOperationsChecks(h) {
-  const { api, check, prisma, dist, Prisma, signUpAndIn, resetLimits, withPatched, addPayoutAccount, deposit, flw, oxs, stubCharge, deliverCharge, balanceOf, barrier, reconciler, kycRecord, kycWebhook, kycProfile, setDojahEntity, waitFor, notifyEvents, PIN } = h;
+  const { api, check, prisma, dist, Prisma, signUpAndIn, resetLimits, withPatched, addPayoutAccount, deposit, flw, oxs, stubCharge, deliverCharge, balanceOf, barrier, reconciler, kycRecord, kycWebhook, kycProfile, setDojahEntity, waitFor, notifyEvents, capturedLogs, PIN } = h;
   const { admin, get, call, is, said, lastLog, logs, makeAdmin, tokenOf, superRole } = await adminTools(h);
   const { PERMISSION_KEYS } = admin('access/permissions');
   const staff = async (...permissions) => { const who = await makeAdmin(permissions); return { ...who, token: await tokenOf(who) }; };
@@ -227,7 +231,7 @@ async function adminOperationsChecks(h) {
   const handed = await rowOf(odd);
   await reconciler.runOnce();
   check('looking again hands it to the reconciler, which completes it; the open proposal on it ends', looked.status === 200 && !handed.needsReview && handed.reconcileAttempts === 0 && (await rowOf(odd)).status === 'COMPLETED' && (await proposal(oddProposal.id)).status === 'STALE' && (await logs({ action: 'review.looked_again', resourceId: odd.id })) === 1, { looked: looked.body, handed });
-  await prisma.fiatTransaction.update({ where: { id: failed.id }, data: { needsReview: true, reviewReason: 'paid-after-refund' } });
+  await prisma.fiatTransaction.update({ where: { id: failed.id }, data: { needsReview: true, reviewReason: 'amount-or-currency-mismatch' } });
   const ended = dataOf(await see(`/reviews/FIAT/${failed.id}`));
   const hidden = await act(`/reviews/FIAT/${failed.id}/look-again`, { reason: REASON });
   const closing = dataOf(await act(`/reviews/FIAT/${failed.id}/proposals`, { action: 'CLOSE', reason: REASON }));
@@ -369,6 +373,53 @@ async function adminOperationsChecks(h) {
     const held = dataOf(await look(`/kyc/${kemi.userId}`));
     const list = dataOf(await look('/kyc?status=REVIEW&limit=100'));
     check('a held check is listed with our reasons, and opening it asks Dojah nothing', held.status === 'REVIEW' && same(held.reasons, ['name_mismatch']) && held.idType === 'bvn' && held.country === 'NG' && held.nameMatches === false && held.canApprove && held.whyNot === null && held.history.length === 1 && held.waitingSince !== null && list.some((r) => r.customer.id === kemi.userId) && asked.length === asksBefore && asksBefore > 0, held);
+    // D-040. These answers are not in `answers`: no other may have the name.
+    const nameOf = (id, who = pat) => call('POST', `/kyc/${id}/name-on-id`, { token: who.token });
+    const looked = async () => logs({ action: 'kyc.name_viewed' });
+    const linesFrom = capturedLogs.length;
+    setDojahEntity(kycRecord(kemi, { name: ['Zebulon', 'Quentin', 'Person'] }));
+    const named = await nameOf(kemi.userId);
+    const signedUp = await prisma.user.findUnique({ where: { id: kemi.userId } });
+    const lookLog = await lastLog({ action: 'kyc.name_viewed' });
+    check('D-040: the name on the ID beside the one signed up with, and not one field more', named.status === 200 && same(named.body, { success: true, data: { nameOnId: { first: 'Zebulon', middle: 'Quentin', last: 'Person' }, signedUpName: { first: signedUp.firstName, middle: signedUp.otherName, last: signedUp.lastName } } }) && named.headers.get('cache-control') === 'no-store', named.body);
+    check('the look is in the audit log: who, whose, when, never the name', (await looked()) === 1 && lookLog.adminId === pat.id && lookLog.resourceId === kemi.userId && !/Zebulon|Quentin/.test(JSON.stringify(lookLog)), lookLog);
+    setDojahEntity(kycRecord(kemi, { name: ['Changed', null, 'Since'] }));
+    check('it is Dojah\'s record of this moment, not one we kept', dataOf(await nameOf(kemi.userId)).nameOnId.first === 'Changed' && dataOf(await nameOf(kemi.userId)).nameOnId.middle === null);
+    const countBefore = await looked();
+    const { AdminAudit } = admin('audit/admin-audit.service');
+    const unlogged = await withPatched(get(AdminAudit), 'record', async () => { throw new Error('the log is full'); }, () => nameOf(kemi.userId));
+    check('no entry, no name', unlogged.status === 500 && !JSON.stringify(unlogged.body).includes('Changed') && (await looked()) === countBefore, unlogged.body);
+    setDojahEntity(kycRecord(kemi, { name: [null, null, null] }));
+    const without = await nameOf(kemi.userId);
+    setDojahEntity(kycRecord(kemi, { top: { reference_id: randomUUID() } }));
+    const somebodyElse = await nameOf(kemi.userId);
+    // The real client, with only its request answered here.
+    const axios = require('axios');
+    const asReal = (get) => withPatched(dojah, 'getVerification', DojahService.prototype.getVerification, () => withPatched(axios, 'get', get, () => nameOf(kemi.userId)));
+    const noAnswer = [await asReal(async () => { throw new Error('timeout of 10000ms exceeded'); }), await asReal(async () => ({ data: {} }))];
+    check('a record without a name, or of another customer, is a 409; no clear answer a 503; none of them is a look', [without, somebodyElse].every((r) => is(r, 409, 'NO_NAME_ON_RECORD') && /has no name/.test(r.body.message)) && noAnswer.every((r) => r.status === 503) && (await looked()) === countBefore, said([without, somebodyElse, ...noAnswer]));
+    const newest = await prisma.kycHistory.findFirst({ where: { userId: kemi.userId, provider: 'DOJAH' }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] });
+    await prisma.kycHistory.update({ where: { id: newest.id }, data: { metaData: {} } });
+    const unknown = await nameOf(kemi.userId);
+    await prisma.kycHistory.update({ where: { id: newest.id }, data: { metaData: newest.metaData } });
+    check('a check we hold no reference of has no name either', is(unknown, 409, 'NO_NAME_ON_RECORD') && (await looked()) === countBefore, said(unknown));
+    const mayNot = await staff('kyc:view', 'customers:view', 'customers:view_private');
+    const asksNow = asked.length;
+    const notHeld = [await nameOf(ola.userId), await nameOf(randomUUID()), await nameOf(kemi.userId, mayNot)];
+    check('only while the check is under review, only with kyc:manage, and Dojah is not even asked otherwise', same(notHeld.map((r) => r.status), [409, 404, 403]) && asked.length === asksNow, said(notHeld));
+    setDojahEntity(kycRecord(kemi));
+    const raced = await withPatched(dojah, 'getVerification', async (reference) => { await prisma.userProfile.update({ where: { userId: kemi.userId }, data: { isUnderReview: false } }); return stub.call(dojah, reference); }, () => nameOf(kemi.userId));
+    await prisma.userProfile.update({ where: { userId: kemi.userId }, data: { isUnderReview: true } });
+    check('decided while Dojah was answering: no name', is(raced, 409, 'CHECK_NOT_IN_REVIEW') && (await looked()) === countBefore, said(raced));
+    await prisma.adminAttemptWindow.deleteMany({ where: { key: { startsWith: 'names-on-ids:' } } });
+    const curious = await staff('kyc:manage');
+    const sixty = [];
+    for (let n = 0; n < 7; n += 1) sixty.push(...(await Promise.all(Array.from({ length: 9 }, () => nameOf(kemi.userId, curious)))));
+    check('sixty an hour for one admin, also when asked at once, and another admin has their own', sixty.filter((r) => r.status === 200).length === 60 && sixty.filter((r) => is(r, 429, 'LOCKED')).length === 3 && (await nameOf(kemi.userId, kycOnly)).status === 200, sixty.map((r) => r.status));
+    const wroteName = JSON.stringify([await prisma.kycHistory.findMany({ where: { userId: kemi.userId } }), await prisma.userProfile.findUnique({ where: { userId: kemi.userId } }), await prisma.adminAuditLog.findMany({ where: { resourceId: kemi.userId } })]);
+    check('the name is in no row and no log line', !/Zebulon|Quentin|Changed/.test(wroteName) && !/Zebulon|Quentin|Changed/.test(capturedLogs.slice(linesFrom).join('\n')));
+    setDojahEntity(kycRecord(kemi, { name: ['Zebulon', null, 'Person'] }));
+
     const approval = await act(`/kyc/${kemi.userId}/proposals`, { reason: REASON });
     const selfish = await approve(dataOf(approval).id, pat);
     check('its approval is proposed, and its proposer cannot give it', approval.status === 201 && is(selfish, 403, 'FORBIDDEN') && (await kycProfile(kemi)).isUnderReview, said([approval, selfish]));
@@ -376,6 +427,8 @@ async function adminOperationsChecks(h) {
     const given = await approve(dataOf(approval).id, kycOnly);
     const verified = await kycProfile(kemi);
     check('a second person approves: Dojah is asked again and the customer is verified as the webhook verifies one', given.status === 200 && asked.length === asksAtApproval + 1 && verified.identityVerified && verified.kycStatus === 'VERIFIED' && verified.kycLevel === 2 && !verified.isUnderReview && verified.identityNumberEnc !== null && verified.identityNumber === null && verified.identityVerifiedName !== null, { asks: asked.length - asksAtApproval, verified });
+    const asksOnceVerified = asked.length;
+    check('once they are verified nobody can ask for the name any more, and Dojah is not asked', is(await nameOf(kemi.userId), 409, 'CHECK_NOT_IN_REVIEW') && asked.length === asksOnceVerified);
     const approvedCheck = dataOf(await look(`/kyc/${kemi.userId}`));
     check('its history keeps what staff overruled', approvedCheck.status === 'VERIFIED' && approvedCheck.history[0].outcome === 'APPROVED' && same(approvedCheck.history[0].reasons, ['name_mismatch']) && !approvedCheck.canApprove, approvedCheck);
 

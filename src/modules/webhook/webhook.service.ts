@@ -22,7 +22,7 @@ import { CryptoBalanceRefreshProducer } from '../../queue/crypto-balance.produce
 import { WalletProviders } from '../crypto/wallets/wallet-providers.service';
 import { PayTxType } from '../pay/constants/pay.enums';
 import { applyVerifiedTransfer } from '../pay/ledger/fiat-withdrawal';
-import { flagFiatForReview } from '../reconciliation/review';
+import { flagPaidAfterRefund } from '../reconciliation/review';
 import {
   closePendingCharge,
   creditVerifiedCharge,
@@ -224,13 +224,13 @@ export class WebhookService {
         // B42: Flutterwave paid a withdrawal we had refunded. The customer has the money twice: a person must act.
         // L2: logged on every delivery, and the reason replaces any other the row was flagged with (review.ts).
         if (applied.paidAfterRefund) {
-          const flagged = await flagFiatForReview(
+          const flagged = await flagPaidAfterRefund(
             this.prisma,
             withdrawal.id,
-            'paid-after-refund',
+            verified.id,
           );
           this.logger.error(
-            `[FlutterWave Webhook] withdrawal=${withdrawal.id} paid after refund: ${flagged ? 'flagged for review' : 'already flagged paid-after-refund'}`,
+            `[FlutterWave Webhook] withdrawal=${withdrawal.id} paid after refund: ${flagged ? 'flagged for review' : 'already flagged paid-after-refund, or taken back since'}`,
           );
         }
         return { transactionId: withdrawal.id, alreadyProcessed: true };

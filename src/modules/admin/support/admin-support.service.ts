@@ -28,6 +28,7 @@ import {
   type HistoryStep,
 } from '../audit/admin-audit.reader';
 import { AdminAudit, type AuditChange } from '../audit/admin-audit.service';
+import { maySeeReferrals, REFERRED } from '../compliance/case-visibility';
 import { openCase } from '../compliance/open-case';
 import { customerSearch } from '../customers/customer-search';
 import { conflict } from '../shared/admin-errors';
@@ -48,6 +49,7 @@ import {
   inOrderOf,
 } from '../shared/cursor';
 import { allOf, anywhere } from '../shared/list.dto';
+import { changesInWords } from '../shared/words';
 import { AdminTransactionsService } from '../transactions/admin-transactions.service';
 import type {
   AdminTicketsQueryDto,
@@ -175,7 +177,7 @@ export class AdminSupportService {
 
   /**
    * The newest messages, oldest first; `messagesBefore` asks for the ones before them. Nothing here comes from a compliance
-   * case: `referredAt` is the ticket's own, set when support referred it.
+   * case: `referredAt` is the ticket's own, set when support referred it, and null for who may not be told (maySeeReferrals).
    */
   async get({ permissions }: AdminActor, id: string, before?: number) {
     const ticket = await this.prisma.supportTicket.findUnique({
@@ -205,7 +207,7 @@ export class AdminSupportService {
     if (!ticket) throw notFound();
     const [transaction, staffSteps] = await Promise.all([
       holds(permissions, 'transactions:view') ? this.linked(ticket) : null,
-      this.history.historyOf(TICKET, id),
+      this.history.historyOf(permissions, TICKET, id),
     ]);
     const messages = ticket.messages.reverse();
     const first = messages.at(0)?.sequence ?? 1;
@@ -221,7 +223,7 @@ export class AdminSupportService {
       },
       transaction,
       messageCount: ticket.messageCount,
-      referredAt: iso(ticket.referredAt),
+      referredAt: maySeeReferrals(permissions) ? iso(ticket.referredAt) : null,
       firstReplyAt: iso(ticket.firstReplyAt),
       resolvedAt: iso(ticket.resolvedAt),
       closedAt: iso(ticket.closedAt),
@@ -383,7 +385,7 @@ export class AdminSupportService {
         action: 'support_ticket.updated',
         resource: TICKET,
         resourceId: id,
-        description: `Changed ${ticket.number}: ${changes.map(({ field, before, after }) => `${field} from ${String(before)} to ${String(after)}`).join(', ')}`,
+        description: `Changed ${ticket.number}: ${changesInWords(changes)}`,
         reason,
         changes,
       });
@@ -431,7 +433,7 @@ export class AdminSupportService {
       }
       await this.touch(tx, id, { referredAt: new Date() });
       await this.audit.record(tx, context, {
-        action: 'support_ticket.referred',
+        action: REFERRED,
         resource: TICKET,
         resourceId: id,
         description: `Referred ${ticket.number} to compliance`,

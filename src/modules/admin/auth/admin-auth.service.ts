@@ -743,8 +743,9 @@ export class AdminAuthService implements OnModuleInit {
     return this.audit.recordRefusal(context, {
       action: 'auth.locked',
       resource: 'session',
-      description: `Refused: too many attempts (${what}, ${limit.name})`,
+      description: `Refused: too many attempts (${what})`,
       result: 'denied',
+      changes: [{ field: 'limit', before: null, after: limit.name }],
     });
   }
 

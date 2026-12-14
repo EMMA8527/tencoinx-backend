@@ -84,6 +84,8 @@ type Detail = {
   networkFee: string | null;
   /** What networkFee is in (B313). */
   networkFeeCurrency: string | null;
+  /** What was taken back of a withdrawal the bank paid after we had refunded it (B318); null on anything but a bank transaction. */
+  recoveredAmount: string | null;
   counterparty: string | null;
   txHash: string | null;
   explorerUrl: string | null;
@@ -160,7 +162,10 @@ export class AdminTransactionsService {
     return { byKind: await this.totals({ from, before }) };
   }
 
-  /** What was created in a period, per kind and currency, from one pass over each table's created_at index. */
+  /**
+   * What was created in a period, per kind and currency, from one pass over each table's created_at index. `total` is the
+   * principal that moved: of what is COMPLETED, and of a FAILED withdrawal what was taken back since (B318).
+   */
   async totals(period: { from: Date; before: Date }) {
     const created = allOf(within(TIME, period));
     const rows = await this.prisma.$queryRaw<
@@ -174,21 +179,21 @@ export class AdminTransactionsService {
       }[]
     >`
       SELECT kind, currency, count(*)::int AS count,
-        coalesce(sum(amount) FILTER (WHERE status = 'COMPLETED'), 0) AS total,
+        coalesce(sum(CASE status WHEN 'COMPLETED' THEN amount ELSE recovered END), 0) AS total,
         count(*) FILTER (WHERE status IN ('PENDING', 'PROCESSING'))::int AS pending,
         count(*) FILTER (WHERE status IN ('FAILED', 'CANCELLED'))::int AS failed
       FROM (
-        SELECT 'FIAT' AS kind, t.currency, t.amount, t.status::text AS status
+        SELECT 'FIAT' AS kind, t.currency, t.amount, t.status::text AS status, LEAST(t.recovered_amount, t.amount) AS recovered
         FROM fiat_transactions t WHERE ${created}
         UNION ALL
         SELECT 'CRYPTO', t.token_symbol, t.amount,
-          CASE t.status WHEN 'success' THEN 'COMPLETED' WHEN 'failed' THEN 'FAILED' WHEN 'pending' THEN 'PENDING' END
+          CASE t.status WHEN 'success' THEN 'COMPLETED' WHEN 'failed' THEN 'FAILED' WHEN 'pending' THEN 'PENDING' END, 0
         FROM crypto_transactions t WHERE ${created}
         UNION ALL
         SELECT 'TRADE',
           CASE t.type WHEN 'SELL_CRYPTO' THEN t.crypto_currency ELSE t.fiat_currency END,
           CASE t.type WHEN 'SELL_CRYPTO' THEN t.crypto_amount ELSE t.fiat_amount END,
-          t.status::text
+          t.status::text, 0
         FROM crypto_trade_transactions t WHERE ${created}
       ) all_kinds
       GROUP BY kind, currency ORDER BY kind, currency`;
@@ -284,6 +289,7 @@ export class AdminTransactionsService {
     return {
       networkFee: null,
       networkFeeCurrency: null,
+      recoveredAmount: decimalString(row.recoveredAmount, 2),
       counterparty: row.counterparty
         ? (row.counterparty.username ?? row.counterparty.fullName)
         : row.counterpartyLabel
@@ -326,6 +332,7 @@ export class AdminTransactionsService {
     return {
       networkFee: row.networkFee && decimalString(row.networkFee),
       networkFeeCurrency: row.networkFee && row.tokenSymbol,
+      recoveredAmount: null,
       counterparty: maskAddress(
         row.type === TransactionType.DEPOSIT ? row.fromAddress : row.toAddress,
       ),
@@ -379,6 +386,7 @@ export class AdminTransactionsService {
     return {
       networkFee: decimalString(row.networkFee),
       networkFeeCurrency: row.cryptoCurrency,
+      recoveredAmount: null,
       counterparty: row.payoutAccount
         ? `${row.payoutAccount.bankName} ${maskAccount(row.payoutAccount.accountNumber)}`
         : maskAddress(row.walletAddress),

@@ -59,8 +59,8 @@ export const RequireAnyPermission = (
 /** The call needs an authenticator code given in the last five minutes. */
 export const RequireStepUp = () => SetMetadata(ADMIN_STEP_UP, true);
 /**
- * A write that the design says needs no fresh code: daily work on tickets and cases (docs-admin-design.md, section 8). Never
- * for money, accounts, staff or settings. The app does not start with a write that says neither.
+ * A write that the design says needs no fresh code: daily work on tickets and cases (docs-admin-design.md, section 8), and a
+ * look that writes only its own audit entry (section 9). Never for money, accounts, staff or settings. The app does not start with a write that says neither.
  */
 export const WithoutStepUp = () => SetMetadata(ADMIN_STEP_UP, false);
 

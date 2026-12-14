@@ -1,24 +1,27 @@
 import {
   CanActivate,
   ExecutionContext,
+  ForbiddenException,
   Injectable,
   SetMetadata,
   ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
-import { SessionStatus } from '@prisma/client';
+import { SessionScope, SessionStatus } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { PlatformSettingsService } from '../../services/platform-settings/platform-settings.service';
 import { API_MESSAGES } from '../constants/api-messages';
 import { hashSessionToken } from '../../utils/crypto.util';
 import { bearerToken } from '../../utils/request-context.util';
 import {
+  ACCOUNT_STATUS_FOR,
   isEligibleForExtendedExpiry,
   isSignInSessionIdle,
   signInSessionExpiry,
 } from '../../utils/session.util';
 import { AuthRequest } from '../types/guards.types';
+import { allowsSupportSession } from './support-session.decorator';
 
 const ALLOW_EXPIRED_SESSION = 'allow_expired_session';
 
@@ -80,13 +83,21 @@ export class AuthGuard implements CanActivate {
     if (
       !session ||
       session.user.deletedAt !== null ||
-      session.user.accountStatus !== 'ACTIVE'
+      session.user.accountStatus !== ACCOUNT_STATUS_FOR[session.scope]
     ) {
       throw new UnauthorizedException();
     }
 
+    const isSupportOnly = session.scope === SessionScope.SUPPORT;
+    // D-039. A 403, not a 401: the session is good, and the app must not throw it away.
+    if (isSupportOnly && !allowsSupportSession(context.getHandler())) {
+      throw new ForbiddenException(API_MESSAGES.SUPPORT_SESSION_ONLY);
+    }
+    // A support-only session has one end, set when it was made: no idle time brings it nearer and no use moves it.
+    const hasMovingEnd = !allowExpired && !isSupportOnly;
+
     if (
-      !allowExpired &&
+      hasMovingEnd &&
       isSignInSessionIdle(session.lastActiveAt, session.createdAt)
     ) {
       await this.prisma.userSession.update({
@@ -97,7 +108,7 @@ export class AuthGuard implements CanActivate {
     }
 
     /* Update last active at and extends expiry date once every 30 minutes */
-    if (!allowExpired && isEligibleForExtendedExpiry(session.lastActiveAt)) {
+    if (hasMovingEnd && isEligibleForExtendedExpiry(session.lastActiveAt)) {
       const now = new Date();
       const extended = {
         lastActiveAt: now,

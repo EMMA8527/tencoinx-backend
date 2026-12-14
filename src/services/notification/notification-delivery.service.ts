@@ -1,19 +1,23 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { AccountStatus, type Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import {
   cryptoNotificationContent,
   fiatNotificationContent,
+  recoveryContent,
   securityNotificationContent,
   supportReplyContent,
   tradeNotificationContent,
   type NotificationContent,
 } from './notification-content';
 import {
+  isRecoveryEvent,
   isSecurityEvent,
   isSupportEvent,
   notificationDedupeKey,
   type SecurityNotificationEvent,
   type SecurityNotificationKind,
+  type SupportNotificationEvent,
   type UserNotificationEvent,
 } from './notification.event';
 import { PushService } from './push.service';
@@ -25,7 +29,7 @@ const SECURITY_AUDIT_ACTION: Record<SecurityNotificationKind, string> = {
   'security.pin_reset': 'PIN_RESET_COMPLETED',
 };
 
-export type EmailOutcome = { status: 'sent' | 'record-missing' };
+export type EmailOutcome = { status: 'sent' | 'record-missing' | 'not-due' };
 
 export type DeliveryOutcome =
   | { status: 'skipped'; reason: 'record-missing' | 'disabled-in-preferences' }
@@ -97,6 +101,7 @@ export class NotificationDeliveryService {
     if (
       !alwaysSent &&
       !isSupportEvent(event) &&
+      !isRecoveryEvent(event) &&
       preferences?.transactionNotificationEnable === false
     ) {
       this.logger.debug(
@@ -182,6 +187,61 @@ export class NotificationDeliveryService {
     return { status: 'sent' };
   }
 
+  /**
+   * D-039: the email that staff answered, its own job. A frozen customer gets no push, so only they are sent one. Once for each
+   * answer: the row says when, because a finished job is gone from the queue and the same answer can be asked to be sent
+   * again. A failed send throws and Bull retries it.
+   */
+  async emailSupportAnswer(
+    event: SupportNotificationEvent,
+    { attempt }: DeliveryAttempt,
+  ): Promise<EmailOutcome> {
+    const answer = await this.prisma.supportMessage.findFirst({
+      where: staffAnswer(event),
+      select: {
+        emailedAt: true,
+        ticket: {
+          select: {
+            number: true,
+            customer: {
+              select: {
+                email: true,
+                firstName: true,
+                otherName: true,
+                lastName: true,
+                accountStatus: true,
+                deletedAt: true,
+              },
+            },
+          },
+        },
+      },
+    });
+    if (!answer) {
+      this.recordMissing(event, attempt);
+      return { status: 'record-missing' };
+    }
+    const { number, customer } = answer.ticket;
+    if (
+      answer.emailedAt !== null ||
+      customer.deletedAt !== null ||
+      customer.accountStatus !== AccountStatus.FROZEN
+    ) {
+      return { status: 'not-due' };
+    }
+    const isSent = await this.mail.sendSupportAnswerNotice(
+      customer.email,
+      formatUserName(customer),
+      number,
+    );
+    if (!isSent) return { status: 'not-due' };
+    await this.prisma.supportMessage.update({
+      where: { id: event.supportMessageId },
+      data: { emailedAt: new Date() },
+    });
+    return { status: 'sent' };
+  }
+
   /** Throws while the job has tries left for a missing record; on the last one, logs that the alert is dropped. */
   private recordMissing(event: UserNotificationEvent, attempt: number): void {
     const dedupeKey = notificationDedupeKey(event);
@@ -258,14 +318,24 @@ export class NotificationDeliveryService {
 
     if (isSupportEvent(event)) {
       const message = await this.prisma.supportMessage.findFirst({
-        where: {
-          id: event.supportMessageId,
-          adminId: { not: null },
-          ticket: { customerId: event.userId },
-        },
+        where: staffAnswer(event),
         select: { ticket: { select: { id: true, number: true } } },
       });
       return message && supportReplyContent(message.ticket);
+    }
+
+    if (isRecoveryEvent(event)) {
+      const entry = await this.prisma.fiatBalanceHistory.findFirst({
+        where: { id: event.ledgerEntryId, userId: event.userId },
+        select: {
+          amount: true,
+          currency: true,
+          transaction: { select: { reference: true } },
+        },
+      });
+      return entry?.transaction
+        ? recoveryContent(entry, entry.transaction.reference)
+        : null;
     }
 
     const trade = await this.prisma.cryptoTradeTransaction.findFirst({
@@ -274,3 +344,11 @@ export class NotificationDeliveryService {
     return trade && tradeNotificationContent(event.kind, trade);
   }
 }
+
+/** The answer an event names, only if staff wrote it and it is this customer's. */
+const staffAnswer = ({ supportMessageId, userId }: SupportNotificationEvent) =>
+  ({
+    id: supportMessageId,
+    adminId: { not: null },
+    ticket: { customerId: userId },
+  }) satisfies Prisma.SupportMessageWhereInput;

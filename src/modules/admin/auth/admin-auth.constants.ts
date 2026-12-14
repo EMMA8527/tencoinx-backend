@@ -62,4 +62,6 @@ export const LIMITS = {
     attempts: 20,
     windowMs: HOUR_MS,
   },
+  // D-040. Per admin, and counted whatever the answer: each one asks Dojah.
+  namesOnIds: { name: 'names-on-ids', attempts: 60, windowMs: HOUR_MS },
 } as const satisfies Record<string, AttemptLimit>;

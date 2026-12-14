@@ -20,6 +20,7 @@ import { AdminAuditReader } from '../audit/admin-audit.reader';
 import { AdminAudit, type AuditChange } from '../audit/admin-audit.service';
 import { customerSearch } from '../customers/customer-search';
 import { AdminProposals } from '../proposals/admin-proposals.service';
+import { changesInWords } from '../shared/words';
 import { conflict, forbidden, stepUpRequired } from '../shared/admin-errors';
 import { holdActor } from '../shared/admin-locks';
 import {
@@ -166,7 +167,7 @@ export class AdminComplianceService {
     if (!found) throw caseNotFound();
     const [links, history, open] = await Promise.all([
       this.links.of(permissions, id),
-      this.history.historyOf(CASE_AUDIT, id),
+      this.history.historyOf(permissions, CASE_AUDIT, id),
       this.proposals.openFor([id]),
     ]);
     const { reportAuthority, reportReference, reportedAt, recordedAt } = found;
@@ -368,7 +369,7 @@ export class AdminComplianceService {
       }
       await this.record(tx, context, found, {
         action: 'updated',
-        description: `Changed ${found.number}: ${changes.map(({ field, before, after }) => `${field} from ${String(before ?? 'none')} to ${String(after ?? 'none')}`).join(', ')}${unassign ? '. Taken from its assignee, who may not see it' : ''}`,
+        description: `Changed ${found.number}: ${changesInWords(changes)}${unassign ? '. Taken from its assignee, who may not see it' : ''}`,
         reason,
         changes,
       });

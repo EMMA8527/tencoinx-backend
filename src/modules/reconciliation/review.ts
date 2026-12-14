@@ -1,4 +1,4 @@
-import type { Prisma } from '@prisma/client';
+import { type Prisma, TransactionStatus } from '@prisma/client';
 import { CRYPTO_TX_STATUS } from '../crypto/lib/crypto-wallet-lock';
 
 /**
@@ -93,8 +93,49 @@ export async function flagFiatForReview(
   reviewReason: ReviewReason,
 ): Promise<boolean> {
   const { count } = await db.fiatTransaction.updateMany({
-    where: { id, ...flaggableWhere(reviewReason) },
+    where: {
+      id,
+      ...stillRefunded(reviewReason),
+      ...flaggableWhere(reviewReason),
+    },
     data: { needsReview: true, reviewReason },
+  });
+  return count === 1;
+}
+
+/**
+ * `paid-after-refund` is about a row that is FAILED, checked in the same UPDATE: what saw it so a moment ago must not flag a
+ * withdrawal whose money was taken back meanwhile (B318), which is COMPLETED.
+ */
+function stillRefunded(reviewReason: ReviewReason) {
+  return reviewReason === 'paid-after-refund'
+    ? { status: TransactionStatus.FAILED }
+    : {};
+}
+
+/**
+ * Flags a withdrawal we refunded and Flutterwave then paid (B42), and notes the transfer it paid: that one proves what is
+ * owed (admin/reviews/recover-payment.ts), and may be another try than the one that failed. True when this call changed the
+ * row.
+ */
+export async function flagPaidAfterRefund(
+  db: Pick<Prisma.TransactionClient, 'fiatTransaction'>,
+  id: string,
+  transferId: number,
+): Promise<boolean> {
+  const reviewReason = 'paid-after-refund' satisfies ReviewReason;
+  const providerTransactionId = String(transferId);
+  const { count } = await db.fiatTransaction.updateMany({
+    where: {
+      id,
+      ...stillRefunded(reviewReason),
+      OR: [
+        flaggableWhere(reviewReason),
+        { providerTransactionId: null },
+        { providerTransactionId: { not: providerTransactionId } },
+      ],
+    },
+    data: { needsReview: true, reviewReason, providerTransactionId },
   });
   return count === 1;
 }

@@ -4,6 +4,7 @@ import { OnEvent } from '@nestjs/event-emitter';
 import type { Queue } from 'bull';
 import { ensureQueueJob, JOBS, QUEUES } from '../../queue/bull-job';
 import {
+  isRecoveryEvent,
   isSecurityEvent,
   isSupportEvent,
   notificationDedupeKey,
@@ -30,8 +31,9 @@ export class NotificationListener {
     const jobs = [
       ensureQueueJob(this.queue, JOBS.NOTIFICATION_DELIVER, payload, dedupeKey),
     ];
-    // Its own job, so a push that is retried never sends the email again, nor the other way round.
-    if (isSecurityEvent(payload)) {
+    // Its own job, so a push that is retried never sends the email again, nor the other way round. Whether an answer from
+    // support is emailed at all is decided when the job runs.
+    if (isSecurityEvent(payload) || isSupportEvent(payload)) {
       jobs.push(
         ensureQueueJob(
           this.queue,
@@ -63,6 +65,10 @@ function idsOnly(event: UserNotificationEvent): UserNotificationEvent {
   if (isSupportEvent(event)) {
     const { kind, supportMessageId } = event;
     return { kind, userId, supportMessageId };
+  }
+  if (isRecoveryEvent(event)) {
+    const { kind, ledgerEntryId } = event;
+    return { kind, userId, ledgerEntryId };
   }
   const { kind, tradeId } = event;
   return { kind, userId, tradeId };

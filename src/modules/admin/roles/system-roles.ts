@@ -79,7 +79,7 @@ export const SYSTEM_ROLES: readonly SystemRole[] = [
     key: 'auditor',
     name: 'Auditor',
     description:
-      'Sees everything but private contact details and suspicious-activity cases. Changes nothing.',
+      'Sees everything but private contact details and confidential cases. Changes nothing.',
     permissions: PERMISSION_KEYS.filter((key) => key.endsWith(':view')),
   },
 ];
