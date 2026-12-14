@@ -7,6 +7,7 @@ import {
 } from '@prisma/client';
 import { decimalString } from '../../../utils/decimal.util';
 import { getBlockExplorerUrl } from '../../crypto/utils/crypto-transaction-history.util';
+import { walletCompany } from '../shared/wallet-company';
 import type { TransactionKind } from './admin-transactions.dto';
 
 /** Three tables in one shape. Pure: what each stored column means is said here and nowhere else. */
@@ -66,10 +67,14 @@ const FROM_CRYPTO_STATUS = new Map(
 );
 const NOT_STORED = 'UNKNOWN';
 
-const PROVIDER_NAMES: Record<string, string> = {
-  flutterwave: 'Flutterwave',
-  tencoinx: 'TenCoinX',
-};
+const PROVIDER_NAMES: ReadonlyMap<string, string> = new Map([
+  ['flutterwave', 'Flutterwave'],
+  ['openxswitch', 'OpenXSwitch'],
+  ['tencoinx', 'TenCoinX'],
+]);
+/** A stored provider as people write it. */
+export const providerName = (stored: string): string =>
+  PROVIDER_NAMES.get(stored.toLowerCase()) ?? stored;
 const TRADE_PROVIDER_NAMES: Record<TradeProviderId, string> = {
   QUIDAX: 'Quidax',
   YELLOW_CARD: 'Yellow Card',
@@ -98,7 +103,7 @@ export function fiatRow(row: FiatRow): TransactionRow {
     counterCurrency: null,
     fee: fiat(row.fee),
     feeCurrency: row.currency,
-    provider: PROVIDER_NAMES[row.provider.toLowerCase()] ?? row.provider,
+    provider: providerName(row.provider),
     needsReview: row.needsReview,
     createdAt: row.createdAt.toISOString(),
   };
@@ -119,7 +124,7 @@ export function cryptoRow(row: CryptoRow): TransactionRow {
     counterCurrency: null,
     fee: row.platformFee && decimalString(row.platformFee),
     feeCurrency: row.platformFee && row.tokenSymbol,
-    provider: 'OpenXSwitch',
+    provider: walletCompany(),
     needsReview: row.needsReview,
     createdAt: row.createdAt.toISOString(),
   };

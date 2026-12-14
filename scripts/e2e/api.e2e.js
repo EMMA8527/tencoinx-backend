@@ -332,6 +332,7 @@ const { yellowCardReplayChecks } = require('./yellowcard-replay-checks');
 const { yellowCardCustomerChecks } = require('./yellowcard-customer-checks');
 const { quidaxGhanaChecks } = require('./quidax-ghana-checks');
 const { adminLogicChecks, adminChecks } = require('./admin-checks');
+const { adminOperationsLogicChecks, adminOperationsChecks } = require('./admin-operations-checks');
 const { identityChecks, holdChecks, pushChecks, pushReachChecks, pinAlertChecks } = require('./identity-hold-push-checks');
 const { unlockChecks, replacedSessionChecks } = require('./unlock-checks');
 
@@ -8260,6 +8261,9 @@ async function main() {
 
   await section('D-034 admin logic: codes, secrets, permissions, cursors, masks, configuration', () => adminLogicChecks({ check, dist, prisma, app }));
   await section('D-034 admin API: the gate, signing in, roles, staff, audit, customers, transactions, freezing', () => adminChecks({ ...d030, SECRETS, MailService, waitFor, blockedAttempts, baseUrl, originalFetch, deleteRedisKeys }));
+
+  await section('D-034 operations logic: what may be proposed, looked at again, closed and approved', () => adminOperationsLogicChecks({ check, dist }));
+  await section('D-034 operations: proposals, the review queue, identity checks, wallets, the dashboard', () => adminOperationsChecks({ ...d030, SECRETS, baseUrl, originalFetch, Prisma, flw, stubCharge, deliverCharge, balanceOf, barrier, kycRecord, kycWebhook, kycProfile, setDojahEntity: (entity) => { dojahEntity = entity; }, reconciler: app.get(WithdrawalReconcilerService, { strict: false }) }));
 
   await section('Database errors never reach the client', async () => {
     const original = prisma.beneficiary.findMany;
