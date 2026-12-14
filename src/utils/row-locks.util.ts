@@ -23,10 +23,12 @@ import { isTransientTransactionConflict } from './prisma-error.util';
  *     change, FOR UPDATE on its own row: `username` is in a unique index, so its UPDATE takes that lock whatever was
  *     asked for first. It takes nothing in 2, 3, 5, 6 or 8.
  *  5. `user_sessions` rows, in ascending id (lockActiveSessions: both device sign-outs, password reset and change,
- *     account deletion).
- *  6. `user_devices` rows, in ascending id: all of the customer's (lockUserDevices: sign-in, after the user row; sign-out
- *     of all devices, after the sessions), one (sign-out of a device, after its sessions), or the holders of a push token
- *     (lockPushTokenRows, after the profiles; FOR UPDATE, because `push_token` is in a unique index).
+ *     account deletion), the one a PIN sign-in replaces (openSession, after the user row), or the one a push token is
+ *     registered from (lockPushTokenRows, FOR SHARE).
+ *  6. `user_devices` rows, in ascending id: all of the customer's (lockUserDevices: sign-in, after the user
+ *     row), the ones whose pushes end with their sessions (endDevicePush: every sign-out, password reset and change,
+ *     account deletion; after the sessions), or the holders of a push token (lockPushTokenRows, after the profiles and the
+ *     session). The last two FOR UPDATE, because `push_token` is in a unique index.
  *  7. Name and identity advisory locks: `username:<name>` in sorted order (username-hold.util.ts, after the user row in
  *     the username change; sign-up holds no existing row), `kyc-identity:<keyed hash>` (Dojah, after the profile row;
  *     identity-vault.service.ts).
@@ -126,6 +128,33 @@ export async function lockUserDevices(
   return locked.length;
 }
 
+/**
+ * Step 6: ends pushes to the customer's devices (all; `only` one; or all `except` one) by clearing their tokens, whatever
+ * state their sessions are in: a token outlives a session that ran out, so revoking the active sessions is not enough.
+ * Call it in the transaction that revokes the sessions, after lockActiveSessions. A registration still under way then
+ * either committed first, and is cleared here, or finds its session revoked (lockPushTokenRows). O(k log k) for k devices.
+ */
+export async function endDevicePush(
+  tx: Prisma.TransactionClient,
+  userId: string,
+  {
+    only = null,
+    except = null,
+  }: { only?: string | null; except?: string | null } = {},
+): Promise<void> {
+  const locked = await tx.$queryRaw<{ id: string }[]>`
+    SELECT id FROM user_devices
+    WHERE user_id = ${userId}::uuid
+      AND (${only}::uuid IS NULL OR id = ${only}::uuid)
+      AND (${except}::uuid IS NULL OR id <> ${except}::uuid)
+    ORDER BY id
+    FOR UPDATE`;
+  await tx.userDevice.updateMany({
+    where: { id: { in: locked.map(({ id }) => id) }, pushToken: { not: null } },
+    data: { pushToken: null, pushTokenUpdatedAt: new Date() },
+  });
+}
+
 /** The rows lockPushTokenRows locked. Write only these: a row outside the sets would be locked out of order. */
 export type LockedPushTokenRows = {
   profileIds: string[];
@@ -137,12 +166,18 @@ export type LockedPushTokenRows = {
  * `registering` a token, each set in ascending id in one statement before anything is written. Two phones swapping
  * accounts then take turns instead of each clearing the row the other is writing. Devices are FOR UPDATE, the lock a
  * change of `push_token` (unique index) takes anyway, so it is never upgraded halfway.
+ * Between them (step 5) the session that registers is locked FOR SHARE and must still be active, else a 401: it may have
+ * been revoked after AuthGuard let the request in, and its token would then outlive the sign-out or password reset.
  * O(profiles): `push_notification_token` has no index, as for the UPDATE that follows; devices by unique index.
  */
 export async function lockPushTokenRows(
   tx: Prisma.TransactionClient,
   tokens: readonly string[],
-  registering: { userId: string; deviceId: string | null } | null = null,
+  registering: {
+    userId: string;
+    sessionId: string;
+    deviceId: string | null;
+  } | null = null,
 ): Promise<LockedPushTokenRows> {
   const userId = registering?.userId ?? null;
   const deviceId = registering?.deviceId ?? null;
@@ -151,6 +186,13 @@ export async function lockPushTokenRows(
     WHERE push_notification_token = ANY(${[...tokens]}::text[]) OR user_id = ${userId}::uuid
     ORDER BY id
     FOR NO KEY UPDATE`;
+  if (registering) {
+    const [session] = await tx.$queryRaw<{ active: boolean }[]>`
+      SELECT status = 'ACTIVE' AS active FROM user_sessions
+      WHERE id = ${registering.sessionId}::uuid
+      FOR SHARE`;
+    if (!session?.active) throw new UnauthorizedException();
+  }
   const devices = await tx.$queryRaw<{ id: string }[]>`
     SELECT id FROM user_devices
     WHERE push_token = ANY(${[...tokens]}::text[])

@@ -8,6 +8,9 @@ import {
 import { PinAttemptService } from '../security/pin-attempts.service';
 import { AuthRequest } from '../types/guards.types';
 
+/** A wrong PIN, on money actions and on unlocking the app alike (401). */
+export const INCORRECT_PIN_MESSAGE = 'Incorrect transaction PIN';
+
 @Injectable()
 export class UserPinGuard implements CanActivate {
   constructor(private readonly pinAttempts: PinAttemptService) {}
@@ -43,7 +46,7 @@ export class UserPinGuard implements CanActivate {
       user.pinHash,
     );
     if (!valid) {
-      throw new UnauthorizedException('Incorrect transaction PIN');
+      throw new UnauthorizedException(INCORRECT_PIN_MESSAGE);
     }
 
     return true;

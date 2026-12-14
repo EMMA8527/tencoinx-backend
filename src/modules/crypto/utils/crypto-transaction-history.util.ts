@@ -236,14 +236,23 @@ function formatCryptoSignedAmount(
   return `${prefix}${formatted} ${symbol}`;
 }
 
-/** `blockchainName`: the chain's display name (CryptoService.chainDisplayNames); defaults to the stored text. */
+/**
+ * `blockchainName`: the chain's display name (CryptoService.chainDisplayNames); defaults to the stored text.
+ * `hideOwnAddress` (D-030): the customer's own wallet address, the receiving side of money in and the sending side of money
+ * out, is null. The other party's address stays.
+ */
 export function formatCryptoTransactionHistoryItem(
   tx: CryptoTransaction,
   blockchainName: string = tx.blockchain,
+  { hideOwnAddress = false }: { hideOwnAddress?: boolean } = {},
 ): FormattedCryptoTransactionItem {
   const createdAt =
     tx.createdAt instanceof Date ? tx.createdAt : new Date(tx.createdAt);
   const { direction, txType } = resolveCryptoDirection(tx.type);
+  const fromAddress =
+    hideOwnAddress && direction === 'debit' ? null : tx.fromAddress;
+  const toAddress =
+    hideOwnAddress && direction === 'credit' ? null : tx.toAddress;
   const { status, statusLabel } = resolveCryptoStatus(tx.status);
   const amount = decimalString(tx.amount);
   const totalFee = tx.totalFee && decimalString(tx.totalFee);
@@ -282,11 +291,11 @@ export function formatCryptoTransactionHistoryItem(
     isNative: tx.isNative ?? null,
     decimals: tx.decimals ?? null,
     contractAddress: tx.contractAddress,
-    fromAddress: tx.fromAddress,
-    toAddress: tx.toAddress,
-    toAddresss: tx.toAddress,
-    senderAddress: tx.fromAddress,
-    receiverAddress: tx.toAddress,
+    fromAddress,
+    toAddress,
+    toAddresss: toAddress,
+    senderAddress: fromAddress,
+    receiverAddress: toAddress,
     txHash: tx.hash,
     hash: tx.hash,
     explorerUrl,

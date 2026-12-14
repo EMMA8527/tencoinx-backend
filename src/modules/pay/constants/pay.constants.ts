@@ -66,3 +66,6 @@ export const SEND_PLATFORM_FEE_PERCENT = 0;
 
 /** Hours a newly registered device must wait before initiating a withdrawal. */
 export const NEW_DEVICE_WITHDRAW_LOCK_HOURS = 12;
+
+/** D-030: hours money may not leave the account after a forgotten PIN is reset. */
+export const PIN_RESET_WITHDRAW_LOCK_HOURS = 12;

@@ -68,14 +68,15 @@ return { 1, 0, 0 }
 /**
  * Ends a reserved check: frees the in-flight slot, then on success clears the short window, on failure counts it in the
  * short window and (when kept) the day window. Success never clears the day count: a customer's own sign-ins must not
- * refill an attacker's budget.
- * KEYS: fail, inflight, day. ARGV: succeeded (1|0), windowMs, dayWindowMs (0: no day count).
+ * refill an attacker's budget. A released check changes no count at all.
+ * KEYS: fail, inflight, day. ARGV: outcome (1 correct | 0 wrong | 2 released), windowMs, dayWindowMs (0: no day count).
  * Returns the day count after this check (0 when none is kept).
  */
 const FINISH_LUA = `
 if tonumber(redis.call('GET', KEYS[2]) or '0') > 0 then
   redis.call('DECR', KEYS[2])
 end
+if ARGV[1] == '2' then return 0 end
 local dayWindow = tonumber(ARGV[3])
 if ARGV[1] == '1' then
   redis.call('DEL', KEYS[1])
@@ -99,8 +100,18 @@ return 0
  *    only they can lock it: 5 wrong in 15 minutes locks it for the rest of the window.
  *  - `signin`: unauthenticated PIN sign-in, which needs only a userId. The same short lockout, plus a day count that
  *    hard-locks PIN sign-in in Postgres (User.pinSignInLockedAt) so the lock outlives any Redis expiry or flush.
+ *
+ * Unlocking the app (D-031) has no counter of its own: it spends both (verifyForUnlock).
  */
 type PinCheck = 'money' | 'signin';
+
+/** `released`: the slot is given back and no count changes. */
+type PinOutcome = 'correct' | 'wrong' | 'released';
+const OUTCOME_ARG: Record<PinOutcome, string> = {
+  correct: '1',
+  wrong: '0',
+  released: '2',
+};
 
 type PinKeys = { fail: string; inFlight: string; day: string };
 
@@ -140,7 +151,7 @@ export class PinAttemptService {
     try {
       valid = await verifySecret(pin, pinHash);
     } finally {
-      await this.finish(keys, valid, 0);
+      await this.finish(keys, valid ? 'correct' : 'wrong', 0);
     }
     return valid;
   }
@@ -161,7 +172,53 @@ export class PinAttemptService {
     try {
       valid = await verifySecret(pin, user.pinHash);
     } finally {
-      dayFailures = await this.finish(keys, valid, PIN_SIGNIN_DAY_WINDOW_MS);
+      dayFailures = await this.finish(
+        keys,
+        valid ? 'correct' : 'wrong',
+        PIN_SIGNIN_DAY_WINDOW_MS,
+      );
+    }
+    if (!valid && dayFailures >= PIN_SIGNIN_HARD_LOCK_FAILURES) {
+      await this.hardLockSignIn(user.id, dayFailures);
+      throw new ForbiddenException(PIN_SIGNIN_LOCKED_MESSAGE);
+    }
+    return valid;
+  }
+
+  /**
+   * The PIN check that unlocks the app (D-031). It needs room in BOTH budgets and a wrong PIN is counted in both, so it
+   * adds no guess to either: in one window unlock + money actions stay within the money lockout, unlock + PIN sign-in
+   * within the sign-in one, and unlock + PIN sign-in within the 10 a day that hard-lock both. A correct PIN clears
+   * neither count: a customer unlocks many times a day, and each would hand a fresh budget to whoever is guessing.
+   *
+   * Sign-in failures still never reach the money check (B20): they need only a userId. They can therefore refuse an
+   * unlock, as they already refuse the PIN sign-in it replaces; password + email code gets the customer in.
+   * Throws as verifyForSignIn does.
+   */
+  async verifyForUnlock(user: PinSignInUser, pin: string): Promise<boolean> {
+    if (user.pinSignInLockedAt) {
+      throw new ForbiddenException(PIN_SIGNIN_LOCKED_MESSAGE);
+    }
+    const signIn = this.keys('signin', user.id);
+    const money = this.keys('money', user.id);
+    await this.reserve(signIn, PIN_SIGNIN_HARD_LOCK_FAILURES);
+    try {
+      await this.reserve(money, 0);
+    } catch (refusal) {
+      await this.finish(signIn, 'released', 0);
+      throw refusal;
+    }
+
+    let valid = false;
+    let dayFailures = 0;
+    try {
+      valid = await verifySecret(pin, user.pinHash);
+    } finally {
+      const outcome = valid ? 'released' : 'wrong';
+      [dayFailures] = await Promise.all([
+        this.finish(signIn, outcome, PIN_SIGNIN_DAY_WINDOW_MS),
+        this.finish(money, outcome, 0),
+      ]);
     }
     if (!valid && dayFailures >= PIN_SIGNIN_HARD_LOCK_FAILURES) {
       await this.hardLockSignIn(user.id, dayFailures);
@@ -257,7 +314,7 @@ export class PinAttemptService {
   /** Returns the day count (0 when none is kept, or when Redis could not record the result). */
   private async finish(
     keys: PinKeys,
-    succeeded: boolean,
+    outcome: PinOutcome,
     dayWindowMs: number,
   ): Promise<number> {
     try {
@@ -267,7 +324,7 @@ export class PinAttemptService {
         keys.fail,
         keys.inFlight,
         keys.day,
-        succeeded ? '1' : '0',
+        OUTCOME_ARG[outcome],
         String(PIN_FAILURE_WINDOW_MS),
         String(dayWindowMs),
       );

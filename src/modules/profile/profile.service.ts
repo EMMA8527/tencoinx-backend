@@ -22,6 +22,7 @@ import { API_MESSAGES } from '../../common/constants/api-messages';
 import { PrismaService } from '../../prisma/prisma.service';
 import { FlutterWaveService } from '../../services/flutterwave/flutterwave.service';
 import { IdentityVault } from '../../services/identity-vault/identity-vault.service';
+import { ApnsTokenService } from '../../services/notification/apns-token.service';
 import { OtpService } from '../../services/otp/otp.service';
 import { TermiiService } from '../../services/termii/termii.service';
 import {
@@ -149,6 +150,7 @@ export class ProfileService {
     private readonly termii: TermiiService,
     private readonly otpService: OtpService,
     private readonly identityVault: IdentityVault,
+    private readonly apnsTokens: ApnsTokenService,
   ) {}
 
   async setupPayment(req: AuthRequest) {
@@ -1030,17 +1032,23 @@ export class ProfileService {
    * app install, so it is taken off any other device row first (a phone handed to another account, a reinstall): nobody
    * gets pushes meant for the account now signed in on it.
    *
+   * The token then means "send here" until the customer ends it (PushService.sendToUser), so it is saved only while the
+   * session that registers it is still active (lockPushTokenRows): the exchange below leaves time for a sign-out.
+   *
+   * D-030: an iPhone sends Apple's token (tokenType APNS); only the FCM token Google exchanges it for is stored. That call
+   * comes before the transaction, and when it fails (503) nothing is saved.
+   *
    * Also written to UserProfile.pushNotificationToken (expand step, AGENTS.md section 8): nothing in this repo reads it any
    * more, but the admin's copy of the schema does, and dropping it is a contract step for the CTO. The other profile's
    * copy is cleared for the same reason as the device's.
    */
   async upsertPushNotificationToken(
     userId: string,
-    deviceId: string | null,
+    { id: sessionId, deviceId }: { id: string; deviceId: string | null },
     dto: UpdatePushNotificationTokenDto,
   ): Promise<Record<string, never>> {
-    const token = dto.token.trim();
-    if (!token) {
+    const sent = dto.token.trim();
+    if (!sent) {
       throw new BadRequestException('Push notification token is required');
     }
 
@@ -1052,6 +1060,11 @@ export class ProfileService {
       throw new NotFoundException('User profile not found');
     }
 
+    const token =
+      dto.tokenType === 'APNS'
+        ? await this.apnsTokens.toFcmToken(sent, dto.apnsSandbox === true)
+        : sent;
+
     const save = () =>
       this.prisma.$transaction(async (tx) => {
         const now = new Date();
@@ -1059,6 +1072,7 @@ export class ProfileService {
         // gains the token after this is another save's device, so the unique index below sends us round again.
         const { profileIds, deviceIds } = await lockPushTokenRows(tx, [token], {
           userId,
+          sessionId,
           deviceId,
         });
         await tx.userProfile.updateMany({

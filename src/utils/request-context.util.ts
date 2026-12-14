@@ -33,3 +33,9 @@ export function clientContextFromRequest(req: Request): ClientContext {
 function resolveIp(req: Request): string | undefined {
   return req.ip || undefined;
 }
+
+/** The session token of an `Authorization: Bearer <token>` header; null when there is none. */
+export function bearerToken(header: string | undefined): string | null {
+  if (!header?.startsWith('Bearer ')) return null;
+  return header.slice(7).trim() || null;
+}

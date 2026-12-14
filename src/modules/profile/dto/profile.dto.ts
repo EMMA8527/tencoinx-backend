@@ -1,5 +1,6 @@
 import {
   IsBoolean,
+  IsIn,
   IsNotEmpty,
   IsOptional,
   IsString,
@@ -113,11 +114,24 @@ export class DeclareAddressDto {
   state: string;
 }
 
+const PUSH_TOKEN_TYPES = ['FCM', 'APNS'] as const;
+type PushTokenType = (typeof PUSH_TOKEN_TYPES)[number];
+
 export class UpdatePushNotificationTokenDto {
   @IsString()
   @IsNotEmpty()
   @MaxLength(512)
   token: string;
+
+  /** Whose token it is (D-030). Absent, as in older apps: FCM. An APNS one is exchanged for an FCM one before it is saved. */
+  @IsOptional()
+  @IsIn(PUSH_TOKEN_TYPES)
+  tokenType?: PushTokenType;
+
+  /** True for an iPhone development build, whose tokens come from Apple's sandbox. Read only with tokenType APNS. */
+  @IsOptional()
+  @IsBoolean()
+  apnsSandbox?: boolean;
 }
 
 export class UpdateNotificationSettingsDto {

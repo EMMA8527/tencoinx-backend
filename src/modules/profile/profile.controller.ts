@@ -162,7 +162,9 @@ export class ProfileController {
   @Put('push-notification-token')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
-    summary: 'Register the FCM push token of the device this session runs on',
+    summary: 'Register the push token of the device this session runs on',
+    description:
+      'tokenType FCM (the default) or APNS, an iPhone token exchanged for an FCM one here; apnsSandbox: true for a development build. 503, with nothing saved, when the exchange is not possible: send it again at the next launch.',
   })
   @ApiOkResponse({ type: ApiSuccessResponseDto })
   @ApiNotFoundResponse({ type: ApiErrorResponseDto })
@@ -173,7 +175,7 @@ export class ProfileController {
   ) {
     return this.profileService.upsertPushNotificationToken(
       req.user.id,
-      req.session?.device?.id ?? null,
+      req.session,
       dto,
     );
   }
@@ -181,7 +183,9 @@ export class ProfileController {
   @Post('push-notification-token')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
-    summary: 'Register the FCM push token of the device this session runs on',
+    summary: 'Register the push token of the device this session runs on',
+    description:
+      'tokenType FCM (the default) or APNS, an iPhone token exchanged for an FCM one here; apnsSandbox: true for a development build. 503, with nothing saved, when the exchange is not possible: send it again at the next launch.',
   })
   @ApiOkResponse({ type: ApiSuccessResponseDto })
   @ApiNotFoundResponse({ type: ApiErrorResponseDto })

@@ -3,14 +3,27 @@ import { PrismaService } from '../../prisma/prisma.service';
 import {
   cryptoNotificationContent,
   fiatNotificationContent,
+  securityNotificationContent,
   tradeNotificationContent,
   type NotificationContent,
 } from './notification-content';
 import {
+  isSecurityEvent,
   notificationDedupeKey,
+  type SecurityNotificationEvent,
+  type SecurityNotificationKind,
   type UserNotificationEvent,
 } from './notification.event';
 import { PushService } from './push.service';
+import { MailService } from '../mail/mail.service';
+import { formatUserName } from '../../utils/user-name.util';
+
+/** The audit row each security alert is about. */
+const SECURITY_AUDIT_ACTION: Record<SecurityNotificationKind, string> = {
+  'security.pin_reset': 'PIN_RESET_COMPLETED',
+};
+
+export type EmailOutcome = { status: 'sent' | 'record-missing' };
 
 export type DeliveryOutcome =
   | { status: 'skipped'; reason: 'record-missing' | 'disabled-in-preferences' }
@@ -60,6 +73,7 @@ export class NotificationDeliveryService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly push: PushService,
+    private readonly mail: MailService,
   ) {}
 
   async deliver(
@@ -75,8 +89,10 @@ export class NotificationDeliveryService {
         pushNotificationEnable: true,
       },
     });
-    // Same rule as NotificationService.dispatch: transaction notifications follow the customer's switch (default on).
-    if (preferences?.transactionNotificationEnable === false) {
+    // Same rule as NotificationService.dispatch: transaction notifications follow the customer's switch (default on);
+    // a security alert is always sent, whatever the switches say, push included.
+    const alwaysSent = isSecurityEvent(event);
+    if (!alwaysSent && preferences?.transactionNotificationEnable === false) {
       this.logger.debug(
         `Skipped ${event.kind} for user ${event.userId} (disabled in preferences)`,
       );
@@ -85,13 +101,7 @@ export class NotificationDeliveryService {
 
     const content = await this.buildContent(event);
     if (!content) {
-      if (attempt < RECORD_MISSING_MAX_TRIES) {
-        throw new NotificationRecordMissingError(dedupeKey, attempt);
-      }
-      // Logged loudly: after the retries, an emit for a row that does not exist is a bug.
-      this.logger.error(
-        `Notification ${dedupeKey} dropped: its record does not exist for user ${event.userId}`,
-      );
+      this.recordMissing(event, attempt);
       return { status: 'skipped', reason: 'record-missing' };
     }
 
@@ -109,7 +119,7 @@ export class NotificationDeliveryService {
       skipDuplicates: true,
     });
 
-    if (!preferences?.pushNotificationEnable) {
+    if (!alwaysSent && !preferences?.pushNotificationEnable) {
       return {
         status: 'delivered',
         inAppCreated: count === 1,
@@ -132,6 +142,65 @@ export class NotificationDeliveryService {
       pushSent: result.sent,
       pushCleared: result.cleared,
     };
+  }
+
+  /**
+   * The email of a security alert, its own job. It goes to the account's address whatever has become of the account
+   * since: a thief who deletes it right after must not silence the alert. A failed send throws and Bull retries it.
+   */
+  async emailSecurityAlert(
+    event: SecurityNotificationEvent,
+    { attempt }: DeliveryAttempt,
+  ): Promise<EmailOutcome> {
+    const record = await this.securityRecord(event);
+    if (!record) {
+      this.recordMissing(event, attempt);
+      return { status: 'record-missing' };
+    }
+    const { title, body } = securityNotificationContent(
+      event.kind,
+      record.createdAt,
+    );
+    await this.mail.sendSecurityAlert(
+      record.user.email,
+      formatUserName(record.user),
+      title,
+      body,
+    );
+    return { status: 'sent' };
+  }
+
+  /** Throws while the job has tries left for a missing record; on the last one, logs that the alert is dropped. */
+  private recordMissing(event: UserNotificationEvent, attempt: number): void {
+    const dedupeKey = notificationDedupeKey(event);
+    if (attempt < RECORD_MISSING_MAX_TRIES) {
+      throw new NotificationRecordMissingError(dedupeKey, attempt);
+    }
+    // Logged loudly: after the retries, an emit for a row that does not exist is a bug.
+    this.logger.error(
+      `Notification ${dedupeKey} dropped: its record does not exist for user ${event.userId}`,
+    );
+  }
+
+  private securityRecord(event: SecurityNotificationEvent) {
+    return this.prisma.userAuditLog.findFirst({
+      where: {
+        id: event.auditLogId,
+        userId: event.userId,
+        action: SECURITY_AUDIT_ACTION[event.kind],
+      },
+      select: {
+        createdAt: true,
+        user: {
+          select: {
+            email: true,
+            firstName: true,
+            otherName: true,
+            lastName: true,
+          },
+        },
+      },
+    });
   }
 
   /**
@@ -166,6 +235,13 @@ export class NotificationDeliveryService {
         where: { id: event.cryptoTransactionId, userId: event.userId },
       });
       return tx && cryptoNotificationContent(event.kind, tx);
+    }
+
+    if (isSecurityEvent(event)) {
+      const record = await this.securityRecord(event);
+      return (
+        record && securityNotificationContent(event.kind, record.createdAt)
+      );
     }
 
     const trade = await this.prisma.cryptoTradeTransaction.findFirst({

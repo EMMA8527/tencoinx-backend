@@ -65,7 +65,7 @@ export const VERIFIED_IDENTITY_SELECT = {
 /**
  * D-019 (B28.1 F4): the customer's verified identity, for every call that names them to a provider or opens a money rail
  * in their name: crypto buys and the buy quotes that place a Quidax order, naira virtual accounts, mobile money accounts
- * and mobile money payouts. Fail closed, with no fallback to the typed name:
+ * and mobile money payouts; and (D-030) for sending crypto and giving out an address to receive it. Fail closed, with no fallback to the typed name:
  * - the identity must be verified (identityVerified) AND its name parts readable. A profile with kycStatus VERIFIED but
  *   no name (B118) or with the flag but no parts is refused, never named by what the customer typed;
  * - not verified: a 400 with `notVerifiedMessage` ("Verify your identity before ..."), the wording bank withdrawals use;
@@ -91,5 +91,7 @@ export const VERIFY_BEFORE = {
   buy: 'Verify your identity before buying crypto',
   virtualAccount: 'Verify your identity before creating a virtual account',
   mobileMoneyLink: 'Verify your identity before linking a mobile money account',
+  cryptoSend: 'Verify your identity before sending crypto',
+  cryptoReceive: 'Verify your identity before receiving crypto',
   mobileMoneyPayout: 'Verify your identity before withdrawing to mobile money',
 } as const;

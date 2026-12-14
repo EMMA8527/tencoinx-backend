@@ -4,6 +4,7 @@ import { OnEvent } from '@nestjs/event-emitter';
 import type { Queue } from 'bull';
 import { ensureQueueJob, JOBS, QUEUES } from '../../queue/bull-job';
 import {
+  isSecurityEvent,
   notificationDedupeKey,
   USER_NOTIFICATION_EVENT,
   type UserNotificationEvent,
@@ -23,27 +24,41 @@ export class NotificationListener {
   // promisify + no suppressErrors: emitAsync in NotificationService.notify awaits this and sees a Redis failure.
   @OnEvent(USER_NOTIFICATION_EVENT, { promisify: true, suppressErrors: false })
   async onUserNotification(event: UserNotificationEvent): Promise<void> {
-    // Copy the known fields only: whatever else rides on the object never reaches Redis.
-    const payload: UserNotificationEvent =
-      'fiatTransactionId' in event
-        ? {
-            kind: event.kind,
-            userId: event.userId,
-            fiatTransactionId: event.fiatTransactionId,
-          }
-        : 'cryptoTransactionId' in event
-          ? {
-              kind: event.kind,
-              userId: event.userId,
-              cryptoTransactionId: event.cryptoTransactionId,
-            }
-          : { kind: event.kind, userId: event.userId, tradeId: event.tradeId };
-
-    await ensureQueueJob(
-      this.queue,
-      JOBS.NOTIFICATION_DELIVER,
-      payload,
-      notificationDedupeKey(payload),
-    );
+    const payload = idsOnly(event);
+    const dedupeKey = notificationDedupeKey(payload);
+    const jobs = [
+      ensureQueueJob(this.queue, JOBS.NOTIFICATION_DELIVER, payload, dedupeKey),
+    ];
+    // Its own job, so a push that is retried never sends the email again, nor the other way round.
+    if (isSecurityEvent(payload)) {
+      jobs.push(
+        ensureQueueJob(
+          this.queue,
+          JOBS.NOTIFICATION_EMAIL,
+          payload,
+          `${dedupeKey}:email`,
+        ),
+      );
+    }
+    await Promise.all(jobs);
   }
+}
+
+/** The known fields only: whatever else rides on the object never reaches Redis. */
+function idsOnly(event: UserNotificationEvent): UserNotificationEvent {
+  const { userId } = event;
+  if ('fiatTransactionId' in event) {
+    const { kind, fiatTransactionId } = event;
+    return { kind, userId, fiatTransactionId };
+  }
+  if ('cryptoTransactionId' in event) {
+    const { kind, cryptoTransactionId } = event;
+    return { kind, userId, cryptoTransactionId };
+  }
+  if (isSecurityEvent(event)) {
+    const { kind, auditLogId } = event;
+    return { kind, userId, auditLogId };
+  }
+  const { kind, tradeId } = event;
+  return { kind, userId, tradeId };
 }

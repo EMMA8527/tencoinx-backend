@@ -10,6 +10,7 @@ export const QUEUES = {
 
 export const JOBS = {
   NOTIFICATION_DELIVER: 'notification.deliver',
+  NOTIFICATION_EMAIL: 'notification.email',
   RECONCILE_WITHDRAWALS: 'withdrawals.reconcile',
   CRYPTO_DEPOSIT_BALANCE_REFRESH: 'crypto.deposit-balance.refresh',
   YELLOW_CARD_CATALOG_SYNC: 'yellowcard.catalog.sync',

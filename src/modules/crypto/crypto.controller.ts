@@ -30,7 +30,7 @@ import {
 import { CryptoTransactionHistoryQueryDto } from './dto/crypto-transaction.dto';
 import { type AuthRequest } from 'src/common/types/guards.types';
 import { UserPinGuard } from 'src/common/guards/pin.guard';
-import { NewDeviceGuard } from 'src/common/guards/new-device.guard';
+import { WithdrawalHoldGuard } from 'src/common/guards/withdrawal-hold.guard';
 import { UserPhoneVerificationGuard } from 'src/common/guards/phone-verification.guard';
 import { RequirePlatformFeature } from 'src/common/guards/platform-feature.guard';
 import { AuthThrottle } from 'src/common/throttle/auth-throttle.decorator';
@@ -101,7 +101,11 @@ export class CryptoController {
   @Get('wallets')
   @HttpCode(HttpStatus.CREATED)
   @RequirePlatformFeature('cryptoDepositsEnabled')
-  @ApiOperation({ summary: 'Get user wallets' })
+  @ApiOperation({
+    summary: "The caller's deposit wallet on a chain, created on first use",
+    description:
+      'Needs a verified identity (400 "Verify your identity before receiving crypto" otherwise).',
+  })
   getWallets(@Req() req: AuthRequest, @Query() dto: GetWalletsDto) {
     return this.cryptoService.getWallets(req, dto);
   }
@@ -125,10 +129,14 @@ export class CryptoController {
 
   @Post('withdraw')
   @HttpCode(HttpStatus.CREATED)
-  @UseGuards(UserPhoneVerificationGuard, UserPinGuard, NewDeviceGuard)
+  @UseGuards(UserPhoneVerificationGuard, UserPinGuard, WithdrawalHoldGuard)
   @RequirePlatformFeature('cryptoWithdrawalsEnabled')
   @WithdrawalRateLimit('crypto')
-  @ApiOperation({ summary: 'Withdraw user assets' })
+  @ApiOperation({
+    summary: 'Withdraw user assets',
+    description:
+      'Needs a verified identity (400 "Verify your identity before sending crypto" otherwise); the key of a withdrawal already recorded still answers as it did.',
+  })
   withdrawAssets(@Req() req: AuthRequest, @Body() dto: GetWithdrawAssetsDto) {
     return this.cryptoService.withdrawAssets(req, dto);
   }
@@ -221,11 +229,11 @@ export class CryptoController {
 
   /**
    * B26 (D-011): the customer's crypto leaves through the locked withdrawal path, so a sale takes every gate a crypto
-   * withdrawal takes: phone, PIN, new device, the crypto-withdrawal switches and the 2-minute withdrawal slot.
+   * withdrawal takes: phone, PIN, the 12-hour holds, the crypto-withdrawal switches and the 2-minute withdrawal slot.
    */
   @Post('sell')
   @HttpCode(HttpStatus.CREATED)
-  @UseGuards(UserPhoneVerificationGuard, UserPinGuard, NewDeviceGuard)
+  @UseGuards(UserPhoneVerificationGuard, UserPinGuard, WithdrawalHoldGuard)
   @RequirePlatformFeature('tradingEnabled', 'cryptoWithdrawalsEnabled')
   @WithdrawalRateLimit('crypto')
   @ApiOperation({
