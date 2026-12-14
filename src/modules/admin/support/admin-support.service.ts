@@ -606,8 +606,10 @@ function filtersFor(query: AdminTicketsQueryDto, me: string): Prisma.Sql[] {
     ...(search === undefined
       ? []
       : [
-          Prisma.sql`(t.number = ${search.toUpperCase()} OR t.subject ILIKE ${anywhere(search)}
-            OR t.customer_id IN (SELECT u.id FROM users u WHERE ${customerSearch(search)}))`,
+          // A UNION, not an OR over two tables: each part then has its own index.
+          Prisma.sql`t.id IN (SELECT id FROM support_tickets WHERE number = ${search.toUpperCase()}
+            UNION SELECT id FROM support_tickets WHERE subject ILIKE ${anywhere(search)}
+            UNION SELECT found.id FROM support_tickets found JOIN users u ON u.id = found.customer_id WHERE ${customerSearch(search)})`,
         ]),
   ];
 }

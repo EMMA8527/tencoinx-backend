@@ -99,6 +99,10 @@ export class AdminComplianceService {
 
   async list({ id: me, permissions }: AdminActor, query: AdminCasesQueryDto) {
     const { limit } = query;
+    // Nothing to look for, and how long looking took would depend on cases they may not know of.
+    if (query.type === SUSPICIOUS_ACTIVITY && !maySeeRestricted(permissions)) {
+      return { data: [], nextCursor: null };
+    }
     const where = allOf([
       visibleCases(permissions),
       afterCursor(decodeCursor(query.cursor), TIME, Prisma.sql`c.id`),
@@ -643,8 +647,10 @@ function filtersFor(query: AdminCasesQueryDto, me: string): Prisma.Sql[] {
     ...(search === undefined
       ? []
       : [
-          Prisma.sql`(c.number = ${search.toUpperCase()} OR c.title ILIKE ${anywhere(search)}
-            OR c.customer_id IN (SELECT u.id FROM users u WHERE ${customerSearch(search)}))`,
+          // A UNION, not an OR over two tables: each part then has its own index.
+          Prisma.sql`c.id IN (SELECT id FROM compliance_cases WHERE number = ${search.toUpperCase()}
+            UNION SELECT id FROM compliance_cases WHERE title ILIKE ${anywhere(search)}
+            UNION SELECT found.id FROM compliance_cases found JOIN users u ON u.id = found.customer_id WHERE ${customerSearch(search)})`,
         ]),
   ];
 }

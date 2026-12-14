@@ -4,7 +4,8 @@
  *
  *   npx nest build && DATABASE_URL=postgresql://tcx@127.0.0.1:55432/tencoinx_admin node scripts/measure-admin-queries.js [--keep]
  *
- * It empties the database before it fills it and, without --keep, again at the end.
+ * It empties the database before it fills it and, without --keep, again at the end. The made-up staff and audit entries stay
+ * (that log cannot be emptied); the end-to-end checks remove them when they start.
  */
 const path = require('node:path');
 const { Client } = require('pg');
@@ -65,8 +66,8 @@ const FILL = [
      CASE WHEN n % 3 = 0 THEN ${id('s', '(n % 20) + 1')} END, ${id('s', '1')}, at + interval '30 days', CASE WHEN NOT o THEN 'NO_ACTION'::"ComplianceCaseOutcome" END, CASE WHEN NOT o THEN 'x' END, CASE WHEN NOT o THEN ${id('s', '2')} END, CASE WHEN NOT o THEN at END, at, 'm' || n
    FROM (SELECT n, now() - n * interval '5 minutes' AS at, n % 20 IN (0, 1) AS o FROM generate_series(1, 100000) n) t`,
   `INSERT INTO compliance_case_links (id, case_id, kind, record_id, transaction_kind, added_by_id) SELECT ${id('l', 'n')}, ${id('i', 'n')}, 'TRANSACTION', ${id('f', 'n')}, 'FIAT', ${id('s', '1')} FROM generate_series(1, 100000) n`,
-  `INSERT INTO admin_audit_logs (id, admin_name, action, resource, resource_id, description, created_at)
-   SELECT ${id('j', 'n')}, 'Staff 1', 'measure', CASE WHEN n % 3 = 0 THEN 'compliance_case' ELSE 'customer' END, CASE WHEN n % 3 = 0 THEN ${id('i', '(n % 100000) + 1')} ELSE ${id('u', `(n % ${USERS}) + 1`)} END::text, 'Entry', now() - n * interval '1 minute' FROM generate_series(1, 500000) n ON CONFLICT DO NOTHING`,
+  `INSERT INTO admin_audit_logs (id, admin_name, action, resource, resource_id, description, result, created_at)
+   SELECT ${id('j', 'n')}, 'Staff 1', 'measure', CASE WHEN n % 3 = 0 THEN 'compliance_case' ELSE 'customer' END, CASE WHEN n % 3 = 0 THEN ${id('i', '(n % 100000) + 1')} ELSE ${id('u', `(n % ${USERS}) + 1`)} END::text, 'Entry', 'success', now() - n * interval '1 minute' FROM generate_series(1, 500000) n ON CONFLICT DO NOTHING`,
 ];
 
 async function main() {
