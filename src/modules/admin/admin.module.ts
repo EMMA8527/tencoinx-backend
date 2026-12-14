@@ -12,8 +12,25 @@ import { AdminAuthService } from './auth/admin-auth.service';
 import { AdminLimits } from './auth/admin-limits.service';
 import { AdminLinks } from './auth/admin-links.service';
 import { AdminSessions } from './auth/admin-sessions.service';
+import { DojahModule } from '../../services/dojah/dojah.module';
+import { FlutterWaveModule } from '../../services/flutterwave/flutterwave.module';
 import { AdminCustomersController } from './customers/admin-customers.controller';
 import { AdminCustomersService } from './customers/admin-customers.service';
+import { AdminDashboardController } from './dashboard/admin-dashboard.controller';
+import { AdminDashboardService } from './dashboard/admin-dashboard.service';
+import { AdminKycController } from './kyc/admin-kyc.controller';
+import { AdminKycService } from './kyc/admin-kyc.service';
+import { ApproveKyc } from './kyc/kyc-proposal';
+import { AdminProposalsController } from './proposals/admin-proposals.controller';
+import { AdminProposals } from './proposals/admin-proposals.service';
+import { ProposalHandlers } from './proposals/proposal-handlers.service';
+import { AdminReviewsController } from './reviews/admin-reviews.controller';
+import { AdminReviewsService } from './reviews/admin-reviews.service';
+import {
+  CloseReview,
+  CreditDeposit,
+  ReturnWithdrawal,
+} from './reviews/review-proposals';
 import {
   AdminPermissionsController,
   AdminRolesController,
@@ -23,12 +40,15 @@ import { AdminStaffController } from './staff/admin-staff.controller';
 import { AdminStaffService } from './staff/admin-staff.service';
 import { AdminTransactionsController } from './transactions/admin-transactions.controller';
 import { AdminTransactionsService } from './transactions/admin-transactions.service';
+import { AdminWalletsController } from './wallets/admin-wallets.controller';
+import { AdminWalletsService } from './wallets/admin-wallets.service';
 
 /**
  * The API of the admin (D-003, D-034; docs-admin-design.md): everything under /api/admin. It shares the database with the
  * customers' API and nothing of its sign-in: its own accounts, sessions and guard.
  */
 @Module({
+  imports: [DojahModule, FlutterWaveModule],
   controllers: [
     AdminAuthController,
     AdminStaffController,
@@ -37,6 +57,11 @@ import { AdminTransactionsService } from './transactions/admin-transactions.serv
     AdminAuditController,
     AdminCustomersController,
     AdminTransactionsController,
+    AdminProposalsController,
+    AdminReviewsController,
+    AdminKycController,
+    AdminWalletsController,
+    AdminDashboardController,
   ],
   providers: [
     {
@@ -56,6 +81,16 @@ import { AdminTransactionsService } from './transactions/admin-transactions.serv
     AdminStaffService,
     AdminCustomersService,
     AdminTransactionsService,
+    CreditDeposit,
+    ReturnWithdrawal,
+    CloseReview,
+    ApproveKyc,
+    ProposalHandlers,
+    AdminProposals,
+    AdminReviewsService,
+    AdminKycService,
+    AdminWalletsService,
+    AdminDashboardService,
   ],
 })
 export class AdminModule {}

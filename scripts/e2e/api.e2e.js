@@ -342,6 +342,7 @@ const { yellowCardReplayChecks } = require('./yellowcard-replay-checks');
 const { yellowCardCustomerChecks } = require('./yellowcard-customer-checks');
 const { quidaxGhanaChecks } = require('./quidax-ghana-checks');
 const { adminLogicChecks, adminChecks } = require('./admin-checks');
+const { adminOperationsLogicChecks, adminOperationsChecks } = require('./admin-operations-checks');
 const { identityChecks, holdChecks, pushChecks, pushReachChecks, pinAlertChecks } = require('./identity-hold-push-checks');
 const { unlockChecks, replacedSessionChecks } = require('./unlock-checks');
 
@@ -878,7 +879,8 @@ async function addPayoutAccount(userId, currency = 'NGN') {
   });
 }
 
-let chargeCounter = 900_000;
+// Seven digits: a six-digit id in a log line reads as a one-time code to the privacy checks.
+let chargeCounter = 9_000_000;
 /** `settled`: Flutterwave's amount_settled (default: the whole amount, no fee); 'omit' leaves it out. */
 /** Puts a charge in the Flutterwave stub, as verify will answer it; returns its id. */
 function stubCharge(email, amount, { status = 'successful', currency = 'NGN', settled = amount, paymentType = 'bank_transfer' } = {}) {
@@ -5841,9 +5843,11 @@ async function main() {
     });
     const MB = 1_000_000;
     const fast = (r) => typeof r.ms === 'number' && r.ms < 100;
-    const masked = await timeInWorker('utils/text.util', 'maskPersonalText', 'a', MB);
+    // The best of three: a busy machine slows one run, a pattern that is not linear slows them all.
+    const best = async (...args) => { const runs = [await timeInWorker(...args), await timeInWorker(...args), await timeInWorker(...args)]; return runs.find((r) => typeof r.ms !== 'number') ?? runs.reduce((a, b) => (b.ms < a.ms ? b : a)); };
+    const masked = await best('utils/text.util', 'maskPersonalText', 'a', MB);
     check('B27.1: maskPersonalText of 1 MB with no whitespace and no "@" finishes in under 100 ms (it was O(n²): 2.5 s at 40 KB)', fast(masked) && masked.outLength === MB, masked);
-    const maskedDigits = await timeInWorker('utils/text.util', 'maskPersonalText', 'ab1@', MB / 4);
+    const maskedDigits = await best('utils/text.util', 'maskPersonalText', 'ab1@', MB / 4);
     check('B27.1: maskPersonalText of 1 MB of "ab1@" runs finishes in under 100 ms', fast(maskedDigits), maskedDigits);
     // 10 MB of "a@a " is ~400 ms to mask even with linear patterns, so these two only pass if the input is bounded first.
     const redacted = await timeInWorker('utils/text.util', 'redactForLog', 'a', MB);
@@ -8320,6 +8324,9 @@ async function main() {
 
   await section('D-034 admin logic: codes, secrets, permissions, cursors, masks, configuration', () => adminLogicChecks({ check, dist, prisma, app }));
   await section('D-034 admin API: the gate, signing in, roles, staff, audit, customers, transactions, freezing', () => adminChecks({ ...d030, SECRETS, MailService, waitFor, blockedAttempts, baseUrl, originalFetch, deleteRedisKeys }));
+
+  await section('D-034 operations logic: what may be proposed, looked at again, closed and approved', () => adminOperationsLogicChecks({ check, dist }));
+  await section('D-034 operations: proposals, the review queue, identity checks, wallets, the dashboard', () => adminOperationsChecks({ ...d030, SECRETS, baseUrl, originalFetch, Prisma, flw, stubCharge, deliverCharge, balanceOf, barrier, kycRecord, kycWebhook, kycProfile, setDojahEntity: (entity) => { dojahEntity = entity; }, reconciler: app.get(WithdrawalReconcilerService, { strict: false }) }));
 
   await section('Database errors never reach the client', async () => {
     const original = prisma.beneficiary.findMany;

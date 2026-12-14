@@ -9,7 +9,8 @@ import { forbidden, sessionEnded } from './admin-errors';
  *  1. the `admin-access` advisory lock (who works here and what they may do: staff and roles);
  *  2. `admin_users` rows in ascending id, in one statement;
  *  3. `admin_roles` rows;
- *  4. `admin_sessions` rows.
+ *  4. `admin_sessions` rows;
+ *  5. the `admin-proposal:<record>` advisory lock, then the `admin_proposals` row (proposals/admin-proposals.service.ts).
  * No customer path takes any of them.
  */
 
@@ -52,4 +53,36 @@ export async function holdActor(
   if (!session || session.revoked_at !== null) throw sessionEnded();
   if (!role || !holds(role.permissions, permission)) throw forbidden();
   return role.permissions;
+}
+
+/**
+ * Steps 2 and 3 for several admins at once, before holdActor on one of them: their rows, then their roles, each set in
+ * ascending id, held as they are until the transaction ends. An id without a row is left out.
+ */
+export async function holdAdmins(
+  tx: Prisma.TransactionClient,
+  ids: readonly string[],
+): Promise<
+  ReadonlyMap<
+    string,
+    { status: AdminStatus; roleId: string; permissions: readonly string[] }
+  >
+> {
+  const admins = await tx.$queryRaw<
+    { id: string; status: AdminStatus; role_id: string }[]
+  >`
+    SELECT id, status, role_id FROM admin_users WHERE id = ANY(${[...ids]}::uuid[])
+    ORDER BY id FOR SHARE`;
+  const roles = await tx.$queryRaw<{ id: string; permissions: string[] }[]>`
+    SELECT id, permissions FROM admin_roles WHERE id = ANY(${admins.map((admin) => admin.role_id)}::uuid[])
+    ORDER BY id FOR SHARE`;
+  const permissionsOf = new Map(
+    roles.map((role) => [role.id, role.permissions]),
+  );
+  return new Map(
+    admins.map(({ id, status, role_id: roleId }) => [
+      id,
+      { status, roleId, permissions: permissionsOf.get(roleId) ?? [] },
+    ]),
+  );
 }

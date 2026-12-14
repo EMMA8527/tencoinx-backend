@@ -13,7 +13,11 @@ export type AdminAccess =
   | { readonly kind: 'public' }
   /** Any signed-in admin, about themselves only. */
   | { readonly kind: 'self' }
-  | { readonly kind: 'permission'; readonly permission: Permission };
+  /** Any one of `permissions` opens it. A route with several says in its service which of them the call itself needs. */
+  | {
+      readonly kind: 'permission';
+      readonly permissions: readonly [Permission, ...Permission[]];
+    };
 
 export const ADMIN_ACCESS = 'tencoinx:admin-access';
 export const ADMIN_STEP_UP = 'tencoinx:admin-step-up';
@@ -46,7 +50,11 @@ const access = (value: AdminAccess) => SetMetadata(ADMIN_ACCESS, value);
 export const PublicAdminRoute = () => access({ kind: 'public' });
 export const AnyAdmin = () => access({ kind: 'self' });
 export const RequirePermission = (permission: Permission) =>
-  access({ kind: 'permission', permission });
+  access({ kind: 'permission', permissions: [permission] });
+/** For a route over several kinds of record. Its service must check the permission of the kind it is asked about. */
+export const RequireAnyPermission = (
+  ...permissions: readonly [Permission, ...Permission[]]
+) => access({ kind: 'permission', permissions });
 
 /** The call needs an authenticator code given in the last five minutes. */
 export const RequireStepUp = () => SetMetadata(ADMIN_STEP_UP, true);

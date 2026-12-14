@@ -102,6 +102,11 @@ export class IdentityVault implements OnModuleInit {
     };
   }
 
+  /** A keyed hash that says whether two records name the same ID, and nothing else about it. Null: the text names none. */
+  fingerprint(type: string, number: string): string | null {
+    return this.plainHash(type, number);
+  }
+
   /**
    * The customer's ID number, or null when none is stored. One that does not open is a 503, logged with the reason and the
    * user id: the caller must never go on as if there were none.

@@ -6,12 +6,12 @@
 const { execFile } = require('node:child_process');
 const { randomBytes, randomUUID } = require('node:crypto');
 const path = require('node:path');
+const { adminTools } = require('./admin-tools');
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const threw = (run) => { try { run(); return null; } catch (error) { return error; } };
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-const pick = (list) => list[Math.floor(Math.random() * list.length)];
 
 // ---------------------------------------------------------------------------------------------------------------------
 async function adminLogicChecks({ check, dist, prisma, app }) {
@@ -162,69 +162,10 @@ async function adminLogicChecks({ check, dist, prisma, app }) {
 
 // ---------------------------------------------------------------------------------------------------------------------
 async function adminChecks(h) {
-  const { app, check, prisma, dist, capturedLogs, signUpAndIn, signIn, resetLimits, withPatched, addPayoutAccount, deposit, oxs, waitFor, baseUrl, originalFetch, SECRETS, MailService, PIN } = h;
-  const admin = (file) => dist(`modules/admin/${file}`);
-  const get = (type) => app.get(type, { strict: false });
-  const SERVER_KEY = SECRETS.adminServerKey;
-  const PASSWORD = 'plum-Orbit-kettle-93';
-  const secrets = [PASSWORD]; // nothing in here may be found in a log line or a stored row
-  const keep = (text) => { secrets.push(text); return text; };
+  const { app, check, prisma, dist, capturedLogs, signUpAndIn, signIn, resetLimits, withPatched, addPayoutAccount, deposit, oxs, waitFor, baseUrl, originalFetch, MailService, PIN } = h;
+  const tools = await adminTools(h);
+  const { admin, get, SERVER_KEY, PASSWORD, secrets, keep, newIp, HOME, call, is, said, lastLog, changed, logs, clearAttempts, keys, sessions, superRole, roleByKey, makeAdmin, codeOf, freshCode, sessionOf, tokenOf, seedSystemRoles } = tools;
 
-  // --- Tools ----------------------------------------------------------------------------------------------------------
-  let lastIp = 0;
-  const newIp = () => { lastIp += 1; return `198.18.${Math.floor(lastIp / 250)}.${(lastIp % 250) + 1}`; };
-  const HOME = newIp();
-  /** One call as the admin's server makes it. `key` null: without one. */
-  const call = async (method, route, { token, body, ip = HOME, key = SERVER_KEY, headers = {} } = {}) => {
-    const response = await originalFetch(`${baseUrl}/admin${route}`, {
-      method,
-      headers: {
-        ...(key === null ? {} : { 'x-admin-server-key': key }), ...(ip === null ? {} : { 'x-admin-client-ip': ip }), 'user-agent': 'e2e-admin',
-        ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...(token ? { authorization: `Bearer ${token}` } : {}), ...headers,
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    const text = await response.text();
-    let json;
-    try { json = JSON.parse(text); } catch { json = text; }
-    return { status: response.status, body: json, headers: response.headers };
-  };
-  const is = (response, status, code) => response.status === status && (code === undefined || response.body.code === code);
-  const said = (responses) => [responses].flat().map((r) => [r.status, r.body.code, r.body.message]);
-  const lastLog = (where = {}) => prisma.adminAuditLog.findFirst({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] });
-  /** One change of one field in a log row. jsonb does not keep the order of keys. `before` may be the start of a name. */
-  const changed = ({ metadata: { changes } }, field, before, after) => changes.length === 1 && changes[0].field === field && same(changes[0].after, after) && (typeof before === 'string' ? changes[0].before.startsWith(before) : same(changes[0].before, before));
-  const logs = (where) => prisma.adminAuditLog.count({ where });
-  const clearAttempts = () => prisma.adminAttemptWindow.deleteMany();
-
-  const { hotp, totpStep, newTotpSecret } = admin('auth/totp');
-  const { sealTotpSecret, totpKeysFrom } = admin('auth/totp-seal');
-  const keys = totpKeysFrom(dist('config/env.config').identityKeysFromEnv());
-  const { AdminSessions } = admin('auth/admin-sessions.service');
-  const sessions = get(AdminSessions);
-  const { seedSystemRoles } = admin('roles/admin-roles.seed');
-  const passwordHash = await dist('utils/crypto.util').createPasswordHash(PASSWORD);
-  await prisma.$transaction((tx) => seedSystemRoles(tx));
-  const roleByKey = (systemKey) => prisma.adminRole.findUniqueOrThrow({ where: { systemKey } });
-  const superRole = await roleByKey('super-admin');
-
-  let made = 0;
-  /** An admin with a password and an authenticator: a role of its own with `permissions`, or the given one. */
-  const makeAdmin = async (permissions, data = {}) => {
-    made += 1;
-    const id = randomUUID();
-    const secret = newTotpSecret();
-    const roleId = data.roleId ?? (await prisma.adminRole.create({ data: { name: `E2E role ${made}`, permissions } })).id;
-    const row = await prisma.adminUser.create({ data: { id, email: `staff${made}@staff.tencoinx.test`, name: `Staff ${made}`, status: 'ACTIVE', passwordHash, totpSecretEnc: sealTotpSecret(keys, secret, id), ...data, roleId } });
-    return { id, email: row.email, name: row.name, roleId, secret };
-  };
-  const codeOf = (who, stepsAway = 0) => hotp(who.secret, totpStep(new Date()) + stepsAway);
-  /** Forgets the last code, so the one of this half minute works again. */
-  const freshCode = async (who) => { await prisma.adminUser.update({ where: { id: who.id }, data: { totpLastStep: null } }); return codeOf(who); };
-  const clientAt = (ip = HOME) => ({ ipAddress: ip, userAgent: 'e2e-admin', requestId: null });
-  /** A session without going through the sign-in, stepped up unless told. */
-  const sessionOf = async (who, { steppedUp = true, ip = HOME } = {}) => { const { token, sessionId } = await prisma.$transaction((tx) => sessions.open(tx, who.id, clientAt(ip), new Date(), steppedUp)); return { token: keep(token), sessionId }; };
-  const tokenOf = async (who, options) => (await sessionOf(who, options)).token;
   const login = (who, options = {}) => call('POST', '/auth/login', { ...options, body: { email: who.email, password: options.password ?? PASSWORD } });
   const verify = (challenge, code, options = {}) => call('POST', '/auth/login/verify', { ...options, body: { challenge, code } });
   const me = (token, options) => call('GET', '/auth/me', { ...options, token });
@@ -258,12 +199,12 @@ async function adminChecks(h) {
     // --- Every route --------------------------------------------------------------------------------------------------
     const { AdminRoutes } = admin('access/admin-routes.service');
     const routes = get(AdminRoutes).list();
-    const pathOf = (route) => route.path.replace(/^admin/, '').replace(':kind', 'FIAT').replace(':token', 'x'.repeat(43)).replace(/:\w+/g, () => randomUUID());
+    const pathOf = (route) => route.path.replace(/^admin/, '').replace(':kind', 'FIAT').replace(':source', 'FIAT').replace(':token', 'x'.repeat(43)).replace(/:\w+/g, () => randomUUID());
     const bodyFor = (route) => (route.method === 'GET' || route.method === 'DELETE' ? undefined : {});
     const onEvery = (which, options) => Promise.all(routes.filter(which).map(async (route) => ({ route, r: await call(route.method, pathOf(route), { body: bodyFor(route), ...(await options(route)) }) })));
     const misses = (answers, status, code) => answers.filter(({ r }) => !is(r, status, code)).map(({ route, r }) => [route.handler, r.status, r.body.code]);
     const guarded = (route) => route.access.kind !== 'public';
-    check(`the app declares its ${routes.length} admin routes, 6 of them before a session`, routes.length === 35 && routes.filter((r) => !guarded(r)).length === 6, routes.map((r) => `${r.method} ${r.path} ${r.access.permission ?? r.access.kind}`));
+    check(`the app declares its ${routes.length} admin routes, 6 of them before a session`, routes.length === 53 && routes.filter((r) => !guarded(r)).length === 6, routes.map((r) => `${r.method} ${r.path} ${r.access.permissions?.join('|') ?? r.access.kind}`));
     const noKey = await onEvery(() => true, async () => ({ key: null }));
     check('every admin route is a 404 without the server key', misses(noKey, 404).length === 0, misses(noKey, 404));
     const noSession = await onEvery(guarded, async () => ({}));
@@ -272,18 +213,19 @@ async function adminChecks(h) {
     const asCustomer = await onEvery(guarded, async () => ({ token: customer.token }));
     check('every guarded route is SESSION_ENDED with a customer\'s token', misses(asCustomer, 401, 'SESSION_ENDED').length === 0, misses(asCustomer, 401, 'SESSION_ENDED'));
     const { PERMISSION_KEYS } = admin('access/permissions');
-    const lacking = new Map();
-    for (const permission of new Set(routes.flatMap((r) => r.access.permission ?? []))) lacking.set(permission, await tokenOf(await makeAdmin(PERMISSION_KEYS.filter((p) => p !== permission))));
     const needsPermission = (route) => route.access.kind === 'permission';
+    const lacking = new Map();
+    const askedBy = (route) => route.access.permissions.join('|');
+    for (const route of routes.filter(needsPermission)) if (!lacking.has(askedBy(route))) lacking.set(askedBy(route), await tokenOf(await makeAdmin(PERMISSION_KEYS.filter((p) => !route.access.permissions.includes(p)))));
     const denials = await logs({ action: 'access.denied' });
-    const without = await onEvery(needsPermission, async (route) => ({ token: lacking.get(route.access.permission) }));
+    const without = await onEvery(needsPermission, async (route) => ({ token: lacking.get(askedBy(route)) }));
     check('every route is FORBIDDEN to an admin with every permission but its own, and each refusal is logged',
       misses(without, 403, 'FORBIDDEN').length === 0 && (await logs({ action: 'access.denied' })) === denials + without.length, misses(without, 403, 'FORBIDDEN'));
     const root = await makeAdmin(null, { roleId: superRole.id });
     const notSteppedUp = await tokenOf(root, { steppedUp: false });
     const steps = await onEvery((route) => route.stepUp, async () => ({ token: notSteppedUp }));
-    check(`every sensitive route (${steps.length}) is STEP_UP_REQUIRED without a fresh code`, steps.length === 13 && misses(steps, 403, 'STEP_UP_REQUIRED').length === 0, misses(steps, 403, 'STEP_UP_REQUIRED'));
-    const unknownFields = await onEvery((route) => guarded(route) && route.method !== 'DELETE' && route.method !== 'GET' && !/logout|recovery|enable|resend|reset-auth/.test(route.path), async () => ({ token: await tokenOf(root), body: { surprise: 1 } }));
+    check(`every sensitive route (${steps.length}) is STEP_UP_REQUIRED without a fresh code`, steps.length === 20 && misses(steps, 403, 'STEP_UP_REQUIRED').length === 0, misses(steps, 403, 'STEP_UP_REQUIRED'));
+    const unknownFields = await onEvery((route) => guarded(route) && route.method !== 'DELETE' && route.method !== 'GET' && !/logout|recovery|enable|resend|reset-auth|withdraw$/.test(route.path), async () => ({ token: await tokenOf(root), body: { surprise: 1 } }));
     check('a body with an unknown field is refused', misses(unknownFields, 422).length === 0 && unknownFields.every(({ r }) => r.body.message.some((m) => /surprise should not exist/.test(m))), misses(unknownFields, 422));
     const rootToken = await tokenOf(root);
     const customerRoutes = ['/user/me', '/user/overview', '/pay/beneficiaries', '/crypto/assets', '/profile/settings'];

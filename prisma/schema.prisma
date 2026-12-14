@@ -886,6 +886,7 @@ model CryptoTransaction {
   @@index([hash])
   @@index([type, createdAt])
   @@index([createdAt])
+  // B311: the review queue reads a hand-written partial index, <table>_needs_review_idx (created_at, id) WHERE needs_review.
   // The reconciliation job's scan of open withdrawals that are due (B35).
   @@index([type, status, needsReview, nextReconcileAt, id])
   @@map("crypto_transactions")
@@ -984,6 +985,7 @@ model FiatTransaction {
   @@index([type, createdAt])
   @@index([status, createdAt])
   @@index([createdAt])
+  // B311: the review queue reads a hand-written partial index, <table>_needs_review_idx (created_at, id) WHERE needs_review.
   // The reconciliation job's scan of open withdrawals that are due (B35).
   @@index([type, status, needsReview, nextReconcileAt, id])
   @@map("fiat_transactions")
@@ -1426,6 +1428,8 @@ model AdminUser {
   role   AdminRole @relation(fields: [roleId], references: [id], onDelete: Restrict)
 
   auditLogs                AdminAuditLog[]
+  proposed                 AdminProposal[]       @relation("AdminProposer")
+  decided                  AdminProposal[]       @relation("AdminDecider")
   approvedFiatTransactions FiatTransaction[]
   sessions                 AdminSession[]
   linkTokens               AdminLinkToken[]
@@ -1462,6 +1466,53 @@ model AdminAuditLog {
   @@index([resource, resourceId, createdAt])
   @@index([createdAt])
   @@map("admin_audit_logs")
+}
+
+enum AdminProposalStatus {
+  OPEN
+  APPROVED
+  REFUSED
+  WITHDRAWN
+  /// What the proposer saw was no longer so when somebody came to approve it, or the proposer may no longer propose.
+  STALE
+  EXPIRED
+}
+
+/// D-034. What one admin asks for and another decides (modules/admin/proposals). `kind` is text: the closed list is in code
+/// (proposal-kinds.ts), and grows with each tool. `input` and `snapshot` hold ids, codes and amounts, never personal data.
+/// Two hand-written rules in migration 20261221090000 that Prisma cannot express: the partial unique index
+/// admin_proposals_one_open_key, one OPEN row per (kind, resource, resource_id); and the CHECK that who decided is not who
+/// proposed.
+model AdminProposal {
+  id         String              @id @default(uuid(7)) @db.Uuid
+  kind       String
+  status     AdminProposalStatus @default(OPEN)
+  resource   String
+  resourceId String              @map("resource_id")
+  input      Json
+  snapshot   Json
+  summary    String
+  // [{ field, before, after }]
+  changes    Json
+  reason     String
+
+  proposedById   String    @map("proposed_by_id") @db.Uuid
+  proposedBy     AdminUser @relation("AdminProposer", fields: [proposedById], references: [id], onDelete: Restrict)
+  // The proposer's role at the time: a proposal does not outlive a change of role.
+  proposedRoleId String    @map("proposed_role_id") @db.Uuid
+  proposedAt     DateTime  @default(now()) @map("proposed_at") @db.Timestamptz
+  expiresAt      DateTime  @map("expires_at") @db.Timestamptz
+
+  decidedById  String?    @map("decided_by_id") @db.Uuid
+  decidedBy    AdminUser? @relation("AdminDecider", fields: [decidedById], references: [id], onDelete: Restrict)
+  decidedAt    DateTime?  @map("decided_at") @db.Timestamptz
+  decisionNote String?    @map("decision_note")
+
+  @@index([proposedAt, id])
+  @@index([resource, resourceId])
+  @@index([proposedById])
+  @@index([decidedById])
+  @@map("admin_proposals")
 }
 
 /// D-034. A signed-in admin. Only the token's hash is stored. Ended rows are kept and never become active again: a new
@@ -1732,6 +1783,7 @@ model CryptoTradeTransaction {
   @@index([type, createdAt])
   @@index([status, createdAt])
   @@index([createdAt])
+  // B311: the review queue reads a hand-written partial index, <table>_needs_review_idx (created_at, id) WHERE needs_review.
   // The requery's scan of open buys that are due (B70).
   @@index([type, status, needsReview, nextReconcileAt, id])
   @@index([payoutAccountId])

@@ -1,13 +1,4 @@
-import {
-  Body,
-  Get,
-  HttpCode,
-  Param,
-  ParseUUIDPipe,
-  Patch,
-  Post,
-  Query,
-} from '@nestjs/common';
+import { Body, Get, HttpCode, Param, Patch, Post, Query } from '@nestjs/common';
 import {
   CurrentAdmin,
   RequirePermission,
@@ -22,6 +13,7 @@ import {
   InviteStaffDto,
 } from './admin-staff.dto';
 import { AdminStaffService } from './admin-staff.service';
+import { IdPipe } from '../shared/id.pipe';
 
 @AdminController('staff')
 export class AdminStaffController {
@@ -35,7 +27,7 @@ export class AdminStaffController {
 
   @Get(':id')
   @RequirePermission('team:view')
-  async get(@Param('id', ParseUUIDPipe) id: string) {
+  async get(@Param('id', IdPipe) id: string) {
     return { data: await this.staff.get(id) };
   }
 
@@ -55,7 +47,7 @@ export class AdminStaffController {
   @RequirePermission('team:invite')
   @RequireStepUp()
   async resend(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', IdPipe) id: string,
     @CurrentAdmin() admin: SignedInContext,
   ) {
     return { data: await this.staff.resendInvitation(admin, id) };
@@ -65,7 +57,7 @@ export class AdminStaffController {
   @RequirePermission('team:manage')
   @RequireStepUp()
   async changeRole(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', IdPipe) id: string,
     @Body() { roleId }: ChangeStaffRoleDto,
     @CurrentAdmin() admin: SignedInContext,
   ) {
@@ -77,7 +69,7 @@ export class AdminStaffController {
   @RequirePermission('team:manage')
   @RequireStepUp()
   async disable(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', IdPipe) id: string,
     @Body() { reason }: AdminReasonDto,
     @CurrentAdmin() admin: SignedInContext,
   ) {
@@ -89,7 +81,7 @@ export class AdminStaffController {
   @RequirePermission('team:manage')
   @RequireStepUp()
   async enable(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', IdPipe) id: string,
     @CurrentAdmin() admin: SignedInContext,
   ) {
     return { data: await this.staff.enable(admin, id) };
@@ -100,7 +92,7 @@ export class AdminStaffController {
   @RequirePermission('team:manage')
   @RequireStepUp()
   async resetAuthenticator(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', IdPipe) id: string,
     @CurrentAdmin() admin: SignedInContext,
   ) {
     return { data: await this.staff.resetAuthenticator(admin, id) };

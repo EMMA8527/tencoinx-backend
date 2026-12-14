@@ -1,12 +1,4 @@
-import {
-  Body,
-  Get,
-  HttpCode,
-  Param,
-  ParseUUIDPipe,
-  Post,
-  Query,
-} from '@nestjs/common';
+import { Body, Get, HttpCode, Param, Post, Query } from '@nestjs/common';
 import {
   CurrentAdmin,
   RequirePermission,
@@ -20,6 +12,7 @@ import {
   ChangeCustomerStatusDto,
 } from './admin-customers.dto';
 import { AdminCustomersService } from './admin-customers.service';
+import { IdPipe } from '../shared/id.pipe';
 
 @AdminController('customers')
 export class AdminCustomersController {
@@ -39,14 +32,14 @@ export class AdminCustomersController {
 
   @Get(':id')
   @RequirePermission('customers:view')
-  async get(@Param('id', ParseUUIDPipe) id: string) {
+  async get(@Param('id', IdPipe) id: string) {
     return { data: await this.customers.get(id) };
   }
 
   @Get(':id/private')
   @RequirePermission('customers:view_private')
   async contact(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', IdPipe) id: string,
     @CurrentAdmin() admin: SignedInContext,
   ) {
     return { data: await this.customers.contact(admin, id) };
@@ -54,10 +47,7 @@ export class AdminCustomersController {
 
   @Get(':id/activity')
   @RequirePermission('customers:view')
-  activity(
-    @Param('id', ParseUUIDPipe) id: string,
-    @Query() query: AdminPageDto,
-  ) {
+  activity(@Param('id', IdPipe) id: string, @Query() query: AdminPageDto) {
     return this.customers.activity(id, query);
   }
 
@@ -66,7 +56,7 @@ export class AdminCustomersController {
   @RequirePermission('customers:manage')
   @RequireStepUp()
   async changeStatus(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', IdPipe) id: string,
     @Body() dto: ChangeCustomerStatusDto,
     @CurrentAdmin() admin: SignedInContext,
   ) {
@@ -78,7 +68,7 @@ export class AdminCustomersController {
   @RequirePermission('customers:manage')
   @RequireStepUp()
   async signOutAll(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', IdPipe) id: string,
     @Body() { reason }: AdminReasonDto,
     @CurrentAdmin() admin: SignedInContext,
   ) {

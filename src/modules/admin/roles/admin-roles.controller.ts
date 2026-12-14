@@ -4,7 +4,6 @@ import {
   Get,
   HttpCode,
   Param,
-  ParseUUIDPipe,
   Patch,
   Post,
 } from '@nestjs/common';
@@ -17,6 +16,7 @@ import {
 import { AdminController } from '../access/admin-controller.decorator';
 import { CreateRoleDto, UpdateRoleDto } from './admin-roles.dto';
 import { AdminRolesService } from './admin-roles.service';
+import { IdPipe } from '../shared/id.pipe';
 
 @AdminController('roles')
 export class AdminRolesController {
@@ -43,7 +43,7 @@ export class AdminRolesController {
   @RequirePermission('team:manage')
   @RequireStepUp()
   async update(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', IdPipe) id: string,
     @Body() dto: UpdateRoleDto,
     @CurrentAdmin() admin: SignedInContext,
   ) {
@@ -54,7 +54,7 @@ export class AdminRolesController {
   @RequirePermission('team:manage')
   @RequireStepUp()
   async remove(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', IdPipe) id: string,
     @CurrentAdmin() admin: SignedInContext,
   ) {
     await this.roles.remove(admin, id);

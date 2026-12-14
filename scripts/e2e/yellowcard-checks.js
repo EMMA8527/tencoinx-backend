@@ -175,7 +175,11 @@ async function yellowCardChecks({ app, api, check, prisma, dist, Prisma, capture
     check('YC2 environment: with both words the same, the client resolves to that host and the stored keys', live.origin === 'https://api.yellowcard.io' && sandbox.origin === 'https://sandbox.api.yellowcard.io' && sandbox.apiKey === API_KEY && blockedAttempts.length === blocked);
 
     service.connect = async () => ({ ...(await connect.call(service)), origin: stub.origin });
-    service.timing = { readTimeoutMs: 200, orderTimeoutMs: 200, readRetryDelaysMs: [5, 10] };
+    // Short only where the stub is told never to finish: on a busy machine an answer can take longer than that, and the
+    // client then rightly asks again, which the checks that count requests read as a fault.
+    const stalls = () => [stub.always, ...stub.next].some((answer) => answer === 'hang' || answer === 'drip' || answer?.stalls);
+    const limit = () => (stalls() ? 200 : 5_000);
+    service.timing = { get readTimeoutMs() { return limit(); }, get orderTimeoutMs() { return limit(); }, readRetryDelaysMs: [5, 10] };
 
     // ---- Reads.
     const channelRow = { id: 'ch-1', rampType: 'deposit', channelType: 'momo', country: 'UG', currency: 'UGX', status: 'active', apiStatus: 'active', min: 15000, max: 0, settlementType: 'instant', estimatedSettlementTime: 300 };
@@ -202,7 +206,7 @@ async function yellowCardChecks({ app, api, check, prisma, dist, Prisma, capture
         expect: (v) => v[0].available.equals('-5230.75') && v[0].currency === 'USD' },
     };
     const readProblems = [];
-    const expectRead = (name, what, ok, detail) => { if (!ok) readProblems.push([name, what, brief(detail ?? null)]); };
+    const expectRead = (name, what, ok, detail) => { if (!ok) readProblems.push([name, what, brief(detail ?? null), stub.requests.map((r) => `${r.method} ${r.url}`)]); };
     for (const [name, spec] of Object.entries(reads)) {
       stub.reset();
       stub.next = [{ body: spec.good }];
@@ -306,6 +310,7 @@ async function yellowCardChecks({ app, api, check, prisma, dist, Prisma, capture
     // The server took the order, and the answer was lost.
     const taken = new Map();
     const keep = (request) => { taken.set(request.body.sequenceId, orderText({ sequenceId: request.body.sequenceId, status: 'process' })); return 'hang'; };
+    keep.stalls = true;
     const lost = [];
     for (const [submit, input, find] of [['submitReceive', receiveInput(), 'getReceiveBySequenceId'], ['submitSend', sendInput(), 'getSendBySequenceId']]) {
       const placed = await once(() => service[submit](input), keep);
