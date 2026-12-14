@@ -4,10 +4,10 @@ import {
   type TradeProviderId,
   TransactionStatus,
   TransactionType,
-  type WalletProviderId,
 } from '@prisma/client';
 import { decimalString } from '../../../utils/decimal.util';
 import { getBlockExplorerUrl } from '../../crypto/utils/crypto-transaction-history.util';
+import { WALLET_PROVIDER_NAMES } from '../../crypto/lib/wallet-provider-keys';
 import type { TransactionKind } from './admin-transactions.dto';
 
 /** Three tables in one shape. Pure: what each stored column means is said here and nowhere else. */
@@ -70,9 +70,6 @@ const NOT_STORED = 'UNKNOWN';
 const PROVIDER_NAMES: Record<string, string> = {
   flutterwave: 'Flutterwave',
   tencoinx: 'TenCoinX',
-};
-const WALLET_PROVIDER_NAMES: Record<WalletProviderId, string> = {
-  OPENXSWITCH: 'OpenXSwitch',
 };
 const TRADE_PROVIDER_NAMES: Record<TradeProviderId, string> = {
   QUIDAX: 'Quidax',

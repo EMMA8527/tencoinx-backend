@@ -1079,7 +1079,7 @@ enum UnmatchedDepositStatus {
 /// Resolver contract for OpenXSwitch rows (B2.3 I6, B2.4 F-C/F-D/F-E), for the admin tool that will resolve them. In ONE
 /// transaction:
 /// 1. take the deposit lock first: `SELECT pg_advisory_xact_lock(hashtextextended('oxs-deposit:' || provider_transaction_id, 0))`
-///    (openxswitch-webhook.ts lockOpenXSwitchDeposit), before reading the row or the crypto transaction;
+///    (wallet-events.ts lockWalletDeposit), before reading the row or the crypto transaction;
 /// 2. change the row only with a status guard: `UPDATE ... WHERE id = $1 AND status = 'NEEDS_REVIEW'`;
 /// 3. check the count: exactly 1, or roll back (someone else decided first). Any credit made for the decision goes in
 ///    the same transaction, after this check.
@@ -1225,6 +1225,10 @@ model PlatformSetting {
   // platform_settings_agreement_versions_check: 1 to 32 of [A-Za-z0-9._:+-], starting alphanumeric (SignupDto).
   termsVersion   String @default("2026-12-01") @map("terms_version")
   privacyVersion String @default("2026-12-01") @map("privacy_version")
+
+  // D-036: the wallet company a customer's next new wallet is made at, and whose chains and tokens the app is offered.
+  // Wallets that exist keep the company stored on them. A company this build does not have is refused (503), not guessed.
+  newWalletProvider WalletProviderId @default(OPENXSWITCH) @map("new_wallet_provider")
 
   // Transaction limits — buy, deposit, withdraw, send and card fund are in the
   // user's local currency; sell, crypto send, convert and card withdraw are in USD.

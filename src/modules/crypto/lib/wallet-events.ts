@@ -13,8 +13,8 @@ import {
   WalletProviderId,
 } from '@prisma/client';
 import { isUUID } from 'class-validator';
-import { PrismaService } from '../../../prisma/prisma.service';
-import { NotificationService } from '../../../services/notification/notification.service';
+import type { PrismaService } from '../../../prisma/prisma.service';
+import type { NotificationService } from '../../../services/notification/notification.service';
 import type { CryptoNotificationKind } from '../../../services/notification/notification.event';
 import { bestEffort } from '../../../utils/best-effort.util';
 import { decimalString } from '../../../utils/decimal.util';
@@ -23,10 +23,6 @@ import {
   logUserActivity,
   USER_ACTIVITY,
 } from '../../../utils/user-activity.util';
-import {
-  parseApiTransaction,
-  type ApiTransaction,
-} from '../../reconciliation/openxswitch-transaction';
 import {
   flagCryptoForReview,
   flagUnsettledCryptoForReview,
@@ -39,13 +35,17 @@ import {
   isCryptoTxStatus,
   lockCryptoWallet,
 } from './crypto-wallet-lock';
+import type {
+  WalletProvider,
+  WalletTransaction,
+} from '../wallets/wallet-provider';
+import { hasKnownStatus, verifiedWalletEvent } from './verified-wallet-event';
+import { walletForChain } from './wallet-chain';
 import {
-  isKnownApiTransaction,
-  walletEventFromApi,
-} from './openxswitch-verified';
-import type { OpenXSwitchLib } from './openxswitchlib';
-import { walletForChain, type ChainDirectory } from './wallet-chain';
-import { depositLockKey, suspenseProvider } from './wallet-provider-keys';
+  depositLockKey,
+  suspenseProvider,
+  WALLET_PROVIDER_NAMES,
+} from './wallet-provider-keys';
 import {
   applySaleSendOutcome,
   notifySaleSendOutcome,
@@ -63,27 +63,26 @@ export type DepositBalanceRefresher = {
   request(cryptoTransactionId: string): Promise<void>;
 };
 
-export type OpenXSwitchWebhookDeps = WebhookDeps & {
-  openXSwitch: Pick<
-    OpenXSwitchLib,
-    'getTransaction' | 'getWalletTokenBalances'
+export type WalletWebhookDeps = WebhookDeps & {
+  /** The company whose webhook this is: it alone is asked, and only its wallets and transactions are touched. */
+  provider: Pick<
+    WalletProvider,
+    | 'id'
+    | 'name'
+    | 'chains'
+    | 'readWebhook'
+    | 'fetchTransaction'
+    | 'tokenBalances'
   >;
   balanceRefresh: DepositBalanceRefresher;
-  /** B81: the canonical chain identity, to match the event's chain to the wallet's. */
-  chains: ChainDirectory;
 };
 
-/** At most this many of our wallets can share one OpenXSwitch wallet id (one per EVM chain); more is a data problem. */
+/** At most this many of our wallets can share one provider wallet id (one per EVM chain); more is a data problem. */
 const MAX_WALLETS_PER_PROVIDER_WALLET = 50;
 
-const PROVIDER = WalletProviderId.OPENXSWITCH;
-/** UnmatchedDeposit.provider for OpenXSwitch crypto deposits (M-1); Flutterwave's is FLUTTERWAVE in charge-deposit.ts. */
-const SUSPENSE_PROVIDER = suspenseProvider(PROVIDER);
-
-type Json = Record<string, unknown>;
-
-/** A deposit or withdrawal event with every field we rely on checked. Built from OpenXSwitch's API, never a body. */
+/** A deposit or withdrawal event with every field we rely on checked. Built from the company's API, never a body. */
 export type WalletEvent = {
+  /** The company's transaction id. */
   providerId: string;
   reference: string;
   idempotencyKey: string | null;
@@ -95,7 +94,7 @@ export type WalletEvent = {
   hash: string | null;
   confirmation: string | null;
   confirmedAt: Date | null;
-  /** When OpenXSwitch last changed the transaction; the balance in the event belongs to this moment. */
+  /** When the company last changed the transaction; the balance in the event belongs to this moment. */
   occurredAt: Date;
   providerWalletId: string;
   token: {
@@ -105,10 +104,21 @@ export type WalletEvent = {
     contractAddress: string | null;
     isNative: boolean;
     decimals: number;
-    /** OpenXSwitch's balance at `occurredAt`; null when the source carries none, and then the balance is left as is. */
+    /** The company's balance at `occurredAt`; null when the source carries none, and then the balance is left as is. */
     balance: Prisma.Decimal | null;
   };
-  params: Json;
+  /** What only a new row is written with, as the company gave it. */
+  details: Pick<
+    WalletTransaction,
+    | 'tokenTicker'
+    | 'protocol'
+    | 'fromAddress'
+    | 'toAddress'
+    | 'note'
+    | 'environment'
+    | 'network'
+  >;
+  raw: Record<string, unknown>;
 };
 
 /** The token fields a balance line is stored with (CryptoWalletAsset). */
@@ -121,23 +131,23 @@ const STATUS_RANK: Record<CryptoTxStatus, number> = {
   success: 2,
 };
 
-/** Answered with a 502 so OpenXSwitch delivers the event again (every 5 minutes, for up to 12 hours). */
-function retryLater(reason: string): never {
+/** Answered with a 502 so the company delivers the event again (OpenXSwitch: every 5 minutes, for up to 12 hours). */
+function retryLater(name: string, reason: string): never {
   throw new BadGatewayException(
-    `OpenXSwitch could not confirm this transaction yet (${reason}); please retry`,
+    `${name} could not confirm this transaction yet (${reason}); please retry`,
   );
 }
 
 /**
- * Records an OpenXSwitch deposit or withdrawal event (B36). Call it only for a request whose signature was checked; even
+ * Records a wallet company's deposit or withdrawal event (B36). Call it only for a request whose signature was checked; even
  * so, the signed body is used for one thing only, the transaction id. Amount, status, token, wallet and balance are
- * fetched from OpenXSwitch's API (GET /v2/transactions, then /v2/wallets/balances for a success), as AGENTS.md §4 requires.
+ * fetched from the company's API (the transaction, then the balances for a success), as AGENTS.md §4 requires.
  *
- * B81 / M-1: the wallet is found by OpenXSwitch's wallet id alone, then the transaction's chain must be the wallet's
+ * B81 / M-1: the wallet is found by the company and its wallet id alone, then the transaction's chain must be the wallet's
  * chain under the canonical identity (wallet-chain.ts): a display name and a slug for one chain agree. Rows sharing one
  * wallet id (one EVM address on several chains) are told apart the same way. What cannot be matched to exactly one
  * wallet is never applied to any wallet and never shown to the customer:
- * - a chain text the list does not know (`unknown`) asks for a fresh list and answers 502, so OpenXSwitch delivers it
+ * - a chain text the list does not know (`unknown`) asks for a fresh list and answers 502, so the company delivers it
  *   again; a successful deposit is also parked in suspense (CHAIN_UNRESOLVED) so it is on record even if the retries
  *   run out. The delivery that matches settles it and resolves the suspense row.
  * - a chain that resolves elsewhere (`different`) or to more than one wallet or chain (`ambiguous`) is final: a deposit is
@@ -154,51 +164,47 @@ function retryLater(reason: string): never {
  * Answers: 200 once the event is recorded, already recorded (I1: also when the chain is unknown but the transaction is
  * already settled), not ours, or parked or flagged for a person; 502 whenever the re-fetch is unclear (timeout, 5xx, 404,
  * an unreadable or different transaction, a balance lookup that failed, a successful withdrawal with no balance line
- * yet, a chain the list does not know, or a chain list we needed and could not get), so OpenXSwitch retries; 400 only
+ * yet, a chain the list does not know, or a chain list we needed and could not get), so the company retries; 400 only
  * for a body without an id, or a withdrawal event that names a withdrawal of ours on another wallet or token.
  *
  * A successful deposit with no balance line yet (M4) is recorded and answered 200: retrying could lose it after 12 hours.
  * Its balance is left as it was and refreshed by a queued job, or by the token's next event.
  */
-export async function handleOpenXSwitchWebhook(
-  deps: OpenXSwitchWebhookDeps,
-  { method, params }: { method: string; params: Json },
+export async function handleWalletWebhook(
+  deps: WalletWebhookDeps,
+  body: unknown,
 ) {
-  const { prisma, logger, openXSwitch } = deps;
-  if (!/^wallets:(deposit|withdraw)\./.test(method)) {
-    logger.log(`[OpenXSwitch Webhook] ignored method=${method}`);
+  const { prisma, logger, provider } = deps;
+  const { name } = provider;
+  const notice = provider.readWebhook(body);
+  if (notice.kind === 'ignored') {
+    logger.log(`[${name} Webhook] ignored method=${notice.event}`);
     return { message: 'Event ignored' };
   }
 
-  const providerId =
-    optionalText(params.id) ??
-    (() => {
-      throw new BadRequestException('Invalid webhook payload: id');
-    })();
-
-  let fetched: unknown;
+  const providerId = notice.transactionId;
+  let tx: WalletTransaction | null;
   try {
-    fetched = await openXSwitch.getTransaction(providerId);
+    tx = await provider.fetchTransaction(providerId);
   } catch (error) {
     logger.warn(
-      `[OpenXSwitch Webhook] re-fetch of ${providerId} failed: ${redactForLog(error)}`,
+      `[${name} Webhook] re-fetch of ${providerId} failed: ${redactForLog(error)}`,
     );
-    retryLater('lookup failed');
+    retryLater(name, 'lookup failed');
   }
 
-  const tx = parseApiTransaction(fetched);
-  if (!tx) retryLater('unreadable transaction');
+  if (!tx) retryLater(name, 'unreadable transaction');
   if (tx.id !== providerId) {
     logger.error(
-      `[OpenXSwitch Webhook] asked for ${providerId}, OpenXSwitch returned ${tx.id}`,
+      `[${name} Webhook] asked for ${providerId}, ${name} returned ${tx.id}`,
     );
-    retryLater('a different transaction came back');
+    retryLater(name, 'a different transaction came back');
   }
-  if (!tx.walletId || !tx.blockchain)
-    retryLater('no wallet on the transaction');
+  if (!tx.walletId || !tx.chain)
+    retryLater(name, 'no wallet on the transaction');
 
   const candidates = await prisma.cryptoWallet.findMany({
-    where: { provider: PROVIDER, walletId: tx.walletId },
+    where: { provider: provider.id, walletId: tx.walletId },
     orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     take: MAX_WALLETS_PER_PROVIDER_WALLET,
   });
@@ -206,17 +212,17 @@ export async function handleOpenXSwitchWebhook(
   // Normal for wallets that are not a customer's, such as our settlement wallet.
   if (candidates.length === 0) {
     logger.warn(
-      `[OpenXSwitch Webhook] transaction ${tx.id} ignored: no customer wallet ${tx.walletId}`,
+      `[${name} Webhook] transaction ${tx.id} ignored: no customer wallet ${tx.walletId}`,
     );
     return { message: 'Event ignored' };
   }
 
-  const eventChain = tx.blockchain;
-  const index = await deps.chains.snapshot().catch((error: unknown) => {
+  const eventChain = tx.chain;
+  const index = await provider.chains.snapshot().catch((error: unknown) => {
     logger.warn(
-      `[OpenXSwitch Webhook] chain list unavailable for ${tx.id}: ${redactForLog(error)}`,
+      `[${name} Webhook] chain list unavailable for ${tx.id}: ${redactForLog(error)}`,
     );
-    return retryLater('chain list unavailable');
+    return retryLater(name, 'chain list unavailable');
   });
   const match = walletForChain(index, candidates, eventChain);
   switch (match.kind) {
@@ -247,23 +253,23 @@ export async function handleOpenXSwitchWebhook(
   }
   const { wallet } = match;
 
-  if (!isKnownApiTransaction(tx)) {
+  if (!hasKnownStatus(tx)) {
     return flagUnknownStatus(deps, wallet, tx);
   }
 
   // B2.4 F-B: the snapshot the wallet was matched under; the delivery never reads the list again.
-  const event = await walletEventFromApi(openXSwitch, index, tx, {
+  const event = await verifiedWalletEvent(provider, index, tx, {
     walletId: tx.walletId,
     walletChain: wallet.chain,
     queryChain: eventChain,
     ownReference: tx.id,
   }).catch((error: unknown) => {
     logger.warn(
-      `[OpenXSwitch Webhook] balance re-fetch for ${tx.id} failed: ${redactForLog(error)}`,
+      `[${name} Webhook] balance re-fetch for ${tx.id} failed: ${redactForLog(error)}`,
     );
-    return retryLater('balance lookup failed');
+    return retryLater(name, 'balance lookup failed');
   });
-  if (!event) retryLater('no balance for the token yet');
+  if (!event) retryLater(name, 'no balance for the token yet');
 
   const outcome = await applyWalletEvent(deps, wallet, event);
   switch (outcome.kind) {
@@ -272,7 +278,7 @@ export async function handleOpenXSwitchWebhook(
       break;
     case 'record-conflict':
       logger.error(
-        `[OpenXSwitch Webhook] deposit ${event.providerId} matches crypto wallet=${wallet.id} (${event.token.symbol}), but crypto transaction=${outcome.existingId} is recorded on another wallet or token: ` +
+        `[${name} Webhook] deposit ${event.providerId} matches crypto wallet=${wallet.id} (${event.token.symbol}), but crypto transaction=${outcome.existingId} is recorded on another wallet or token: ` +
           [
             outcome.flagged
               ? 'that transaction is flagged for review (record-conflict)'
@@ -286,7 +292,7 @@ export async function handleOpenXSwitchWebhook(
       return { message: 'Event flagged for review' };
     case 'held-for-review':
       logger.error(
-        `[OpenXSwitch Webhook] deposit ${event.providerId} matches crypto wallet=${wallet.id}, but ${describeHold(outcome.hold)}, which only a person settles: nothing applied`,
+        `[${name} Webhook] deposit ${event.providerId} matches crypto wallet=${wallet.id}, but ${describeHold(outcome.hold)}, which only a person settles: nothing applied`,
       );
       return { message: 'Event flagged for review' };
     default: {
@@ -309,7 +315,7 @@ export async function handleOpenXSwitchWebhook(
       (await prisma.cryptoTransaction.findUnique({
         where: {
           provider_providerTransactionId: {
-            provider: PROVIDER,
+            provider: provider.id,
             providerTransactionId: event.providerId,
           },
         },
@@ -317,7 +323,7 @@ export async function handleOpenXSwitchWebhook(
       }));
     if (deposit) {
       logger.warn(
-        `[OpenXSwitch Webhook] deposit ${event.providerId} recorded without a balance line for ${event.token.symbol} on ${event.token.blockchain}: balance refresh queued`,
+        `[${name} Webhook] deposit ${event.providerId} recorded without a balance line for ${event.token.symbol} on ${event.token.blockchain}: balance refresh queued`,
       );
       await deps.balanceRefresh.request(deposit.id);
     }
@@ -341,22 +347,23 @@ function describeHold(hold: DepositHold): string {
   }
 }
 
-/** OpenXSwitch's idempotencyKey when it is one of our row ids (a uuid); anything else can name no row of ours. */
+/** The company's idempotencyKey when it is one of our row ids (a uuid); anything else can name no row of ours. */
 function ourRowId(idempotencyKey: string | null): string | null {
   return idempotencyKey !== null && isUUID(idempotencyKey)
     ? idempotencyKey
     : null;
 }
 
-/** The row we already hold for this transaction among `candidates`: by OpenXSwitch's id, or, for an outgoing one, our key. */
+/** The row we already hold for this transaction among `candidates`: by the company's id, or, for an outgoing one, our key. */
 function recordedAmong(
   db: Prisma.TransactionClient,
+  provider: WalletProviderId,
   candidates: readonly CryptoWallet[],
-  tx: ApiTransaction,
+  tx: WalletTransaction,
 ) {
   const rowId = tx.outgoing ? ourRowId(tx.idempotencyKey) : null;
   const ids: Prisma.CryptoTransactionWhereInput[] = [
-    { provider: PROVIDER, providerTransactionId: tx.id },
+    { provider, providerTransactionId: tx.id },
     ...(rowId ? [{ id: rowId }] : []),
   ];
   return db.cryptoTransaction.findFirst({
@@ -369,33 +376,33 @@ function recordedAmong(
 }
 
 /**
- * M-1(a): the event's chain is not in OpenXSwitch's list (as we have it), so no wallet can be vouched for or ruled out.
+ * M-1(a): the event's chain is not in the company's list (as we have it), so no wallet can be vouched for or ruled out.
  * Asks for a fresh list, parks a successful deposit not settled yet as CHAIN_UNRESOLVED (no balance change, nothing the
- * customer sees; parkCryptoDeposit skips a settled one), and answers 502 so OpenXSwitch delivers it again against the
+ * customer sees; parkCryptoDeposit skips a settled one), and answers 502 so the company delivers it again against the
  * fresher list. I1: a transaction we already settled (success can never move again, STATUS_RANK) is answered 200 at
  * once instead, so a late redelivery is not retried for 12 hours. Both are decided under the deposit lock, so a
  * settlement racing this delivery is seen. Logs carry provider ids and chain names only.
  */
 async function deferUnknownChain(
-  deps: OpenXSwitchWebhookDeps,
+  deps: WalletWebhookDeps,
   candidates: CryptoWallet[],
-  tx: ApiTransaction,
+  tx: WalletTransaction,
   eventChain: string,
 ): Promise<{ message: string }> {
-  deps.chains.requestRefresh();
+  deps.provider.chains.requestRefresh();
   const { settledId, parkedId } = await deps.prisma.$transaction(async (db) => {
-    await lockOpenXSwitchDeposit(db, tx.id);
-    const recorded = await recordedAmong(db, candidates, tx);
+    await lockWalletDeposit(db, deps.provider.id, tx.id);
+    const recorded = await recordedAmong(db, deps.provider.id, candidates, tx);
     if (recorded?.status === CRYPTO_TX_STATUS.SUCCESS) {
       return { settledId: recorded.id, parkedId: null };
     }
     const parked =
       !tx.outgoing &&
-      isKnownApiTransaction(tx) &&
+      hasKnownStatus(tx) &&
       tx.status === CRYPTO_TX_STATUS.SUCCESS
         ? await parkCryptoDeposit(
             db,
-            suspenseFromApi(candidates, tx),
+            suspenseFromTransaction(deps.provider.id, candidates, tx),
             'CHAIN_UNRESOLVED',
           )
         : null;
@@ -403,22 +410,22 @@ async function deferUnknownChain(
   });
   if (settledId) {
     deps.logger.warn(
-      `[OpenXSwitch Webhook] transaction ${tx.id} is on chain ${eventChain}, which the chain list does not know, and is already settled as crypto transaction=${settledId}: chain list refresh requested, nothing to retry`,
+      `[${deps.provider.name} Webhook] transaction ${tx.id} is on chain ${eventChain}, which the chain list does not know, and is already settled as crypto transaction=${settledId}: chain list refresh requested, nothing to retry`,
     );
     return { message: 'Webhook already processed' };
   }
   deps.logger.warn(
-    `[OpenXSwitch Webhook] transaction ${tx.id} is on chain ${eventChain}, which the chain list does not know (wallet ${tx.walletId} is on ${candidates.map((wallet) => wallet.chain).join(',')}): ` +
+    `[${deps.provider.name} Webhook] transaction ${tx.id} is on chain ${eventChain}, which the chain list does not know (wallet ${tx.walletId} is on ${candidates.map((wallet) => wallet.chain).join(',')}): ` +
       `chain list refresh requested, retry asked${parkedId ? `, unmatched deposit=${parkedId} (CHAIN_UNRESOLVED)` : ''}`,
   );
-  return retryLater('chain not in the chain list yet');
+  return retryLater(deps.provider.name, 'chain not in the chain list yet');
 }
 
 /**
- * M-1(b): OpenXSwitch's transaction names one of our customers' wallet ids but a chain none of those wallets is on, or
+ * M-1(b): the company's transaction names one of our customers' wallet ids but a chain none of those wallets is on, or
  * one that more than one wallet or chain answers to. Nothing is applied, nothing is attached to a guessed wallet, nothing
  * is dropped:
- * - our own withdrawal (found by OpenXSwitch's id or the key we sent) is flagged; its hold stays until a person decides;
+ * - our own withdrawal (found by the company's id or the key we sent) is flagged; its hold stays until a person decides;
  * - a successful deposit is parked in suspense (UnmatchedDeposit, `reason`), once, with no balance change and no
  *   notification; a row we already hold for it that is not settled is flagged too, which takes it out of the
  *   customer's history (crypto.service.ts, CUSTOMER_VISIBLE_CRYPTO);
@@ -435,21 +442,29 @@ async function deferUnknownChain(
  * itself stays as it is and stays in the customer's history.
  */
 async function flagChainMismatch(
-  deps: OpenXSwitchWebhookDeps,
+  deps: WalletWebhookDeps,
   candidates: CryptoWallet[],
-  tx: ApiTransaction,
+  tx: WalletTransaction,
   eventChain: string,
   reason: Extract<UnmatchedDepositReason, 'CHAIN_MISMATCH' | 'CHAIN_AMBIGUOUS'>,
 ) {
   const { prisma, logger } = deps;
   const { settledId, settledConflictId, flaggedId, parkedId } =
     await prisma.$transaction(async (db) => {
-      await lockOpenXSwitchDeposit(db, tx.id);
-      const recorded = await recordedAmong(db, candidates, tx);
+      await lockWalletDeposit(db, deps.provider.id, tx.id);
+      const recorded = await recordedAmong(
+        db,
+        deps.provider.id,
+        candidates,
+        tx,
+      );
       if (recorded?.status === CRYPTO_TX_STATUS.SUCCESS) {
         const settledConflictId =
           !tx.outgoing && recorded.type === TransactionType.DEPOSIT
-            ? await recordSettledConflict(db, suspenseFromApi(candidates, tx))
+            ? await recordSettledConflict(
+                db,
+                suspenseFromTransaction(deps.provider.id, candidates, tx),
+              )
             : null;
         return {
           settledId: recorded.id,
@@ -465,9 +480,13 @@ async function flagChainMismatch(
           : null;
       const parked =
         !tx.outgoing &&
-        isKnownApiTransaction(tx) &&
+        hasKnownStatus(tx) &&
         tx.status === CRYPTO_TX_STATUS.SUCCESS
-          ? await parkCryptoDeposit(db, suspenseFromApi(candidates, tx), reason)
+          ? await parkCryptoDeposit(
+              db,
+              suspenseFromTransaction(deps.provider.id, candidates, tx),
+              reason,
+            )
           : null;
       return {
         settledId: null,
@@ -487,7 +506,7 @@ async function flagChainMismatch(
       `unmatched deposit=${settledConflictId} (SETTLED_CONFLICT, review only)`,
   ].filter(Boolean);
   logger.error(
-    `[OpenXSwitch Webhook] transaction ${tx.id} is on chain ${eventChain}, wallet ${tx.walletId} is on ${candidates.map((wallet) => wallet.chain).join(',')}: ` +
+    `[${deps.provider.name} Webhook] transaction ${tx.id} is on chain ${eventChain}, wallet ${tx.walletId} is on ${candidates.map((wallet) => wallet.chain).join(',')}: ` +
       (outcome.length
         ? outcome.join('; ')
         : 'nothing of ours to flag; needs a person'),
@@ -496,26 +515,28 @@ async function flagChainMismatch(
 }
 
 /**
- * Serializes everything that settles, parks or flags one OpenXSwitch transaction (applyWalletEvent for a deposit,
+ * Serializes everything that settles, parks or flags one provider transaction (applyWalletEvent for a deposit,
  * flagChainMismatch, deferUnknownChain), so a delivery that parks or flags and one that settles cannot both win. Keyed by
- * OpenXSwitch's transaction id (not personal). Lock order: crypto wallet row (when held) -> this key; the paths that take
+ * the company's transaction id (not personal). Lock order: crypto wallet row (when held) -> this key; the paths that take
  * only this key cannot deadlock with it.
  *
- * I6: a person resolving an OpenXSwitch suspense row (a future admin tool) must take this lock and update the row only
+ * I6: a person resolving a crypto suspense row (a future admin tool) must take this lock and update the row only
  * while it is NEEDS_REVIEW, in one transaction. applyWalletEvent then sees the decision and never settles that deposit.
  */
-export async function lockOpenXSwitchDeposit(
+export async function lockWalletDeposit(
   db: Prisma.TransactionClient,
+  provider: WalletProviderId,
   providerTransactionId: string,
 ): Promise<void> {
-  const key = depositLockKey(PROVIDER, providerTransactionId);
+  const key = depositLockKey(provider, providerTransactionId);
   await db.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
 }
 
-/** What a parked OpenXSwitch deposit is recorded with, all from the verified re-fetch. */
+/** What a parked crypto deposit is recorded with, all from the verified re-fetch. */
 type CryptoSuspense = {
+  provider: WalletProviderId;
   providerTransactionId: string;
-  /** The chain hash, or OpenXSwitch's id without one. */
+  /** The chain hash, or the company's id without one. */
   providerReference: string;
   amount: Prisma.Decimal;
   tokenSymbol: string;
@@ -525,10 +546,12 @@ type CryptoSuspense = {
 
 /** The suspense record for a verified deposit event; `userId` only when the deposit is surely that customer's. */
 function suspenseFromEvent(
+  provider: WalletProviderId,
   event: WalletEvent,
   userId: string | null,
 ): CryptoSuspense {
   return {
+    provider,
     providerTransactionId: event.providerId,
     providerReference: event.hash ?? event.providerId,
     amount: event.amount,
@@ -537,12 +560,14 @@ function suspenseFromEvent(
   };
 }
 
-function suspenseFromApi(
+function suspenseFromTransaction(
+  provider: WalletProviderId,
   candidates: readonly CryptoWallet[],
-  tx: ApiTransaction,
+  tx: WalletTransaction,
 ): CryptoSuspense {
   const owners = new Set(candidates.map((wallet) => wallet.userId));
   return {
+    provider,
     providerTransactionId: tx.id,
     providerReference: tx.txHash ?? tx.id,
     amount: tx.amount,
@@ -551,7 +576,7 @@ function suspenseFromApi(
   };
 }
 
-/** The reasons an unsettled OpenXSwitch deposit is parked with (parkCryptoDeposit). */
+/** The reasons an unsettled crypto deposit is parked with (parkCryptoDeposit). */
 type CryptoSuspenseReason = Extract<
   UnmatchedDepositReason,
   'CHAIN_MISMATCH' | 'CHAIN_AMBIGUOUS' | 'CHAIN_UNRESOLVED' | 'RECORD_CONFLICT'
@@ -560,8 +585,8 @@ type CryptoSuspenseReason = Extract<
 /**
  * B2.4 F-E: the suspense reasons a later delivery may settle, resolving the row as "system" (applyWalletEvent). They
  * are the chain reasons: the deposit was parked because of how its chain text read under the list we had then, and a
- * delivery that now matches exactly one wallet under the canonical identity (a fresher list, or OpenXSwitch's corrected
- * text) is the answer the row was waiting for. Never RECORD_CONFLICT (our own record disagrees with OpenXSwitch) or
+ * delivery that now matches exactly one wallet under the canonical identity (a fresher list, or the company's corrected
+ * text) is the answer the row was waiting for. Never RECORD_CONFLICT (our own record disagrees with the company) or
  * SETTLED_CONFLICT (review only, the deposit is already credited): no list settles those, and an open row with either
  * holds the deposit for a person (held-for-review).
  */
@@ -600,9 +625,9 @@ function suspenseReasonsReplacedBy(
 
 /**
  * M-1: a successful deposit we cannot settle, recorded once in suspense from the verified re-fetch: the token symbol,
- * amount, chain hash and OpenXSwitch's id; the customer when known. A firmer reason replaces a weaker one on a row
+ * amount, chain hash and the company's id; the customer when known. A firmer reason replaces a weaker one on a row
  * still open (suspenseReasonsReplacedBy). Nothing is parked when the deposit is already settled.
- * Call inside a transaction holding lockOpenXSwitchDeposit for this transaction (B2.3 F2: the caller's lookup, flag and
+ * Call inside a transaction holding lockWalletDeposit for this transaction (B2.3 F2: the caller's lookup, flag and
  * this parking are one locked unit). Returns the suspense row's id, or null when nothing was parked. Idempotent: the
  * unique (provider, provider transaction id) index plus ON CONFLICT DO NOTHING.
  */
@@ -612,9 +637,10 @@ async function parkCryptoDeposit(
   reason: CryptoSuspenseReason,
 ): Promise<string | null> {
   const { providerTransactionId } = deposit;
+  const provider = suspenseProvider(deposit.provider);
   const settled = await db.cryptoTransaction.findFirst({
     where: {
-      provider: PROVIDER,
+      provider: deposit.provider,
       providerTransactionId,
       status: CRYPTO_TX_STATUS.SUCCESS,
     },
@@ -624,7 +650,7 @@ async function parkCryptoDeposit(
   await db.unmatchedDeposit.createMany({
     data: [
       {
-        provider: SUSPENSE_PROVIDER,
+        provider,
         providerTransactionId,
         providerReference: deposit.providerReference,
         amount: deposit.amount,
@@ -639,7 +665,7 @@ async function parkCryptoDeposit(
   if (replaced.length > 0) {
     await db.unmatchedDeposit.updateMany({
       where: {
-        provider: SUSPENSE_PROVIDER,
+        provider,
         providerTransactionId,
         status: UnmatchedDepositStatus.NEEDS_REVIEW,
         reason: { in: [...replaced] },
@@ -650,7 +676,7 @@ async function parkCryptoDeposit(
   const row = await db.unmatchedDeposit.findUniqueOrThrow({
     where: {
       provider_providerTransactionId: {
-        provider: SUSPENSE_PROVIDER,
+        provider,
         providerTransactionId,
       },
     },
@@ -672,13 +698,14 @@ async function parkCryptoDeposit(
  * The suspense table holds one row per OpenXSwitch transaction, so a row parked before the deposit settled (resolved by
  * that settlement, or by a person) is reopened as SETTLED_CONFLICT, and its earlier reason and resolution are kept in the
  * note. A row already SETTLED_CONFLICT is left alone, whatever its status: replays add nothing and a person's decision
- * on it stands. Call inside a transaction holding lockOpenXSwitchDeposit. Returns the row's id. O(1) queries.
+ * on it stands. Call inside a transaction holding lockWalletDeposit. Returns the row's id. O(1) queries.
  */
 async function recordSettledConflict(
   db: Prisma.TransactionClient,
   deposit: CryptoSuspense,
 ): Promise<string> {
   const { providerTransactionId } = deposit;
+  const provider = suspenseProvider(deposit.provider);
   const facts = {
     providerReference: deposit.providerReference,
     amount: deposit.amount,
@@ -690,7 +717,7 @@ async function recordSettledConflict(
   const prior = await db.unmatchedDeposit.findUnique({
     where: {
       provider_providerTransactionId: {
-        provider: SUSPENSE_PROVIDER,
+        provider,
         providerTransactionId,
       },
     },
@@ -705,7 +732,7 @@ async function recordSettledConflict(
   });
   if (!prior) {
     const created = await db.unmatchedDeposit.create({
-      data: { provider: SUSPENSE_PROVIDER, providerTransactionId, ...facts },
+      data: { provider, providerTransactionId, ...facts },
       select: { id: true },
     });
     return created.id;
@@ -724,7 +751,7 @@ async function recordSettledConflict(
       ...facts,
       resolvedAt: null,
       resolvedBy: null,
-      resolutionNote: `Reopened: the deposit is settled, and OpenXSwitch now places it on another chain, wallet or token. Earlier: ${earlier}${prior.resolutionNote ? ` (${prior.resolutionNote})` : ''}`,
+      resolutionNote: `Reopened: the deposit is settled, and ${WALLET_PROVIDER_NAMES[deposit.provider]} now places it on another chain, wallet or token. Earlier: ${earlier}${prior.resolutionNote ? ` (${prior.resolutionNote})` : ''}`,
     },
   });
   return prior.id;
@@ -736,13 +763,13 @@ async function recordSettledConflict(
  * unknown status for 12 hours would change nothing.
  */
 async function flagUnknownStatus(
-  { prisma, logger }: OpenXSwitchWebhookDeps,
+  { prisma, logger, provider }: WalletWebhookDeps,
   wallet: CryptoWallet,
-  tx: ApiTransaction,
+  tx: WalletTransaction,
 ) {
   const status = tx.rawStatus ?? 'none';
   const ids: Prisma.CryptoTransactionWhereInput[] = [
-    { provider: PROVIDER, providerTransactionId: tx.id },
+    { provider: provider.id, providerTransactionId: tx.id },
   ];
   const rowId = tx.outgoing ? ourRowId(tx.idempotencyKey) : null;
   if (rowId) ids.push({ id: rowId });
@@ -758,7 +785,7 @@ async function flagUnknownStatus(
 
   if (!ours) {
     logger.warn(
-      `[OpenXSwitch Webhook] transaction ${tx.id} has unknown status=${status}; nothing of ours is open for it`,
+      `[${provider.name} Webhook] transaction ${tx.id} has unknown status=${status}; nothing of ours is open for it`,
     );
     return { message: 'Event ignored: unknown status' };
   }
@@ -770,7 +797,7 @@ async function flagUnknownStatus(
   );
   if (flagged) {
     logger.error(
-      `[OpenXSwitch Webhook] crypto withdrawal=${ours.id} transaction=${tx.id} unknown status=${status}: flagged for review`,
+      `[${provider.name} Webhook] crypto withdrawal=${ours.id} transaction=${tx.id} unknown status=${status}: flagged for review`,
     );
   }
   return { message: 'Event flagged for review' };
@@ -829,7 +856,7 @@ export type DepositHold =
 
 /**
  * Records one wallet event under the wallet lock (and, for a deposit, the deposit lock): moves the transaction forward
- * (never back) and saves OpenXSwitch's balance. The one path for the webhook and the reconciliation job. Notifies only
+ * (never back) and saves the company's balance. The one path for the webhook and the reconciliation job. Notifies only
  * after the commit, and only on a move.
  *
  * For a deposit (B2.3), before anything is written:
@@ -854,10 +881,11 @@ export async function applyWalletEvent(
   event: WalletEvent,
 ): Promise<WalletEventOutcome> {
   const { token } = event;
+  const name = WALLET_PROVIDER_NAMES[wallet.provider];
   const result = await prisma.$transaction(async (tx) => {
     await lockCryptoWallet(tx, wallet.id);
     if (event.type === TransactionType.DEPOSIT) {
-      await lockOpenXSwitchDeposit(tx, event.providerId);
+      await lockWalletDeposit(tx, wallet.provider, event.providerId);
     }
 
     const found = await findTransaction(tx, wallet, event);
@@ -881,7 +909,7 @@ export async function applyWalletEvent(
         event.status === CRYPTO_TX_STATUS.SUCCESS
           ? await parkCryptoDeposit(
               tx,
-              suspenseFromEvent(event, wallet.userId),
+              suspenseFromEvent(wallet.provider, event, wallet.userId),
               'RECORD_CONFLICT',
             )
           : null;
@@ -902,7 +930,7 @@ export async function applyWalletEvent(
       const parked = await tx.unmatchedDeposit.findUnique({
         where: {
           provider_providerTransactionId: {
-            provider: SUSPENSE_PROVIDER,
+            provider: suspenseProvider(wallet.provider),
             providerTransactionId: event.providerId,
           },
         },
@@ -947,7 +975,7 @@ export async function applyWalletEvent(
       // row still NEEDS_REVIEW with a chain reason (checked above under the deposit lock; the WHERE repeats it).
       const resolved = await tx.unmatchedDeposit.updateMany({
         where: {
-          provider: SUSPENSE_PROVIDER,
+          provider: suspenseProvider(wallet.provider),
           providerTransactionId: event.providerId,
           status: UnmatchedDepositStatus.NEEDS_REVIEW,
           reason: { in: [...SETTLED_BY_A_MATCHING_DELIVERY] },
@@ -962,9 +990,9 @@ export async function applyWalletEvent(
       // F-C: the row seen open must be the row resolved, or this credit would sit beside a decision made in review.
       if (openParkedId !== null && resolved.count !== 1) {
         logger.error(
-          `[OpenXSwitch Webhook] deposit ${event.providerId}: unmatched deposit=${openParkedId} changed between the read and the resolve (resolved ${resolved.count}); a writer skipped the deposit lock. Rolled back, nothing credited`,
+          `[${name} Webhook] deposit ${event.providerId}: unmatched deposit=${openParkedId} changed between the read and the resolve (resolved ${resolved.count}); a writer skipped the deposit lock. Rolled back, nothing credited`,
         );
-        retryLater('the parked deposit changed in review');
+        retryLater(name, 'the parked deposit changed in review');
       }
       await logUserActivity(tx, {
         userId: wallet.userId,
@@ -976,7 +1004,7 @@ export async function applyWalletEvent(
 
     if (!existing && event.type === TransactionType.WITHDRAW) {
       logger.warn(
-        `[OpenXSwitch Webhook] withdrawal ${event.providerId} was not started by this API`,
+        `[${name} Webhook] withdrawal ${event.providerId} was not started by this API`,
       );
     }
 
@@ -1029,7 +1057,7 @@ export async function applyWalletEvent(
 }
 
 /**
- * F3: a deposit event that matched `wallet`, while the transaction we hold for it (`existing`, found by OpenXSwitch's
+ * F3: a deposit event that matched `wallet`, while the transaction we hold for it (`existing`, found by the company's
  * id) is on another wallet or in another token. Runs inside applyWalletEvent's transaction, under the deposit lock.
  * Flags `existing` unless it is settled, parks a successful deposit we have not settled, applies nothing. B2.4 F-D: when
  * `existing` is settled, the disagreement is recorded as a review-only SETTLED_CONFLICT row instead (whatever this
@@ -1043,6 +1071,7 @@ async function recordDepositConflict(
   existing: CryptoTransaction,
 ): Promise<Extract<WalletEventOutcome, { kind: 'record-conflict' }>> {
   const deposit = suspenseFromEvent(
+    wallet.provider,
     event,
     existing.userId === wallet.userId ? wallet.userId : null,
   );
@@ -1108,7 +1137,7 @@ type RecordedTransaction =
   | { kind: 'conflict'; transaction: CryptoTransaction };
 
 /**
- * Our own withdrawals are found by the key we sent, which is the row's id: the row exists before OpenXSwitch is called.
+ * Our own withdrawals are found by the key we sent, which is the row's id: the row exists before the company is called.
  * Never match on the hash. It can be missing, and a transfer between two customers has one hash for both sides.
  */
 async function findTransaction(
@@ -1164,7 +1193,7 @@ function progressFields(event: WalletEvent) {
     ...(event.hash ? { hash: event.hash } : {}),
     ...(event.confirmation ? { confirmation: event.confirmation } : {}),
     ...(event.totalFee ? { totalFee: event.totalFee } : {}),
-    webhookMetaData: event.params as Prisma.InputJsonObject,
+    webhookMetaData: event.raw as Prisma.InputJsonObject,
   };
 }
 
@@ -1195,28 +1224,26 @@ function createTransaction(
   wallet: CryptoWallet,
   event: WalletEvent,
 ) {
-  const { params, token } = event;
+  const { details, token } = event;
   return tx.cryptoTransaction.create({
     data: {
       provider: wallet.provider,
       reference: event.reference,
       tokenName: token.name,
       tokenSymbol: token.symbol,
-      tokenTicker:
-        optionalText(params.tokenTicker) ??
-        `${token.symbol}_${token.blockchain}`,
+      tokenTicker: details.tokenTicker ?? `${token.symbol}_${token.blockchain}`,
       blockchain: token.blockchain,
-      protocol: optionalText(params.protocol) ?? wallet.protocol,
+      protocol: details.protocol ?? wallet.protocol,
       contractAddress: token.contractAddress,
       isNative: token.isNative,
       decimals: token.decimals,
-      fromAddress: optionalText(params.fromAddress),
-      toAddress: optionalText(params.toAddress),
+      fromAddress: details.fromAddress,
+      toAddress: details.toAddress,
       amount: event.amount,
       totalAmount: event.totalAmount ?? event.amount,
-      note: optionalText(params.note),
-      environment: optionalText(params.environment),
-      network: optionalText(params.network),
+      note: details.note,
+      environment: details.environment,
+      network: details.network,
       type: event.type,
       userId: wallet.userId,
       cryptoWalletId: wallet.id,
@@ -1226,7 +1253,7 @@ function createTransaction(
 }
 
 /**
- * Overwrites the balance with OpenXSwitch's own figure, as its docs require, unless a newer one is already stored.
+ * Overwrites the balance with the company's own figure, unless a newer one is already stored.
  * Call under lockCryptoWallet. Returns false when the stored balance was newer and kept.
  *
  * M-2: the line is keyed by (wallet, canonical token symbol, the wallet's canonical chain), never by the event's chain
@@ -1279,9 +1306,4 @@ export async function saveTokenBalance(
     data: { balance, balanceAsOf: occurredAt },
   });
   return true;
-}
-
-function optionalText(value: unknown): string | null {
-  if (typeof value === 'number') return String(value);
-  return (typeof value === 'string' && value.trim()) || null;
 }

@@ -8,14 +8,12 @@ import {
 } from '@prisma/client';
 import { yellowCardServerEnvironment } from '../../../config/env.config';
 import { PrismaService } from '../../../prisma/prisma.service';
-import {
-  lookupChain,
-  OpenXSwitchChains,
-} from '../../../services/openxswitch/openxswitch-chains';
 import { yellowCardNetwork } from '../../../services/yellowcard/yellowcard-networks';
 import { CRYPTO_COINS } from '../../../services/yellowcard/yellowcard.types';
 import { redactForLog } from '../../../utils/text.util';
 import { canonicalChain, canonicalTokenSymbol } from '../lib/chains';
+import { type ChainIndex, lookupChain } from '../wallets/chain-index';
+import { WalletProviders } from '../wallets/wallet-providers.service';
 import {
   type ReadinessFacts,
   readinessFailures,
@@ -63,7 +61,7 @@ export class CountryReadinessService {
 
   constructor(
     private readonly prisma: PrismaService,
-    private readonly chains: OpenXSwitchChains,
+    private readonly walletProviders: WalletProviders,
   ) {}
 
   /** Everything that still stands between this country and trading, worked out now. Empty: ready. */
@@ -253,8 +251,8 @@ export class CountryReadinessService {
 
   /**
    * Item 9: the coins Yellow Card has on, on a network one of our chains maps to, that our asset list has on for this
-   * direction on that chain, and that OpenXSwitch lists there. An address that may need a memo does not count (only a
-   * plain "no" does). Null when OpenXSwitch's list cannot be read. O(assets + tokens).
+   * direction on that chain, and that the company of new wallets lists there. An address that may need a memo does not count (only a
+   * plain "no" does). Null when that list cannot be read. O(assets + tokens).
    */
   private async sharedCoins(
     direction: TradeDirection,
@@ -284,14 +282,15 @@ export class CountryReadinessService {
       }),
     ]);
 
-    let index: Awaited<ReturnType<OpenXSwitchChains['snapshot']>>;
+    let index: ChainIndex;
     let tokens: unknown[];
     try {
-      index = await this.chains.snapshot();
-      tokens = await this.chains.supportedTokens();
+      const { chains } = await this.walletProviders.forNewWallets();
+      index = await chains.snapshot();
+      tokens = await chains.supportedTokens();
     } catch (error) {
       this.logger.warn(
-        `Readiness: OpenXSwitch's coin list is unavailable: ${redactForLog(error)}`,
+        `Readiness: the wallet company's coin list is unavailable: ${redactForLog(error)}`,
       );
       return null;
     }
@@ -303,7 +302,7 @@ export class CountryReadinessService {
       for (const { blockchain } of asset.blockchains) {
         const found = lookupChain(index, blockchain);
         if (found.kind !== 'found') continue;
-        const chain = canonicalChain(found.chain.slug);
+        const { chain } = found.chain;
         const network = yellowCardNetwork(chain);
         if (network && listed.has(`${coin}/${chain}`)) {
           usable.add(`${coin}/${network}`);
@@ -316,7 +315,7 @@ export class CountryReadinessService {
   }
 }
 
-/** "COIN/chain-slug" for every coin OpenXSwitch lists. Entries of another shape are skipped, as buildChainIndex does. */
+/** "COIN/chain-slug" for every coin in GET /crypto/tokens-with-chains. Entries of another shape are skipped. */
 function listedCoins(tokens: readonly unknown[]): Set<string> {
   const listed = new Set<string>();
   for (const token of tokens) {

@@ -31,4 +31,27 @@ export default tseslint.config(
       "prettier/prettier": ["error", { endOfLine: "auto" }],
     },
   },
+  {
+    // D-036: a wallet company is known only to its own folder. Everything else asks WalletProviders or PRICE_FEED, so
+    // the company can be replaced. The module that registers the companies is the one exception.
+    files: ['src/**/*.ts'],
+    ignores: [
+      'src/modules/crypto/wallets/openxswitch/**',
+      'src/modules/crypto/wallets/wallets.module.ts',
+    ],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: ['**/openxswitch', '**/openxswitch/**', '**/openxswitch-*', '**/openxswitch.*'],
+              message:
+                'OpenXSwitch code is imported by its adapter only. Use WalletProviders, or PRICE_FEED for prices.',
+            },
+          ],
+        },
+      ],
+    },
+  },
 );

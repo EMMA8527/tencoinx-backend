@@ -9,7 +9,7 @@ import { TradeRoutes } from './trade-routes.service';
 import { YellowCardCustomers } from './yellowcard-customers.service';
 
 /** The trade providers and the routes that pick one (YC1). PrismaService, IdentityVault,
- * NotificationService and OpenXSwitchChains are global. */
+ * NotificationService and WalletProviders are global. */
 @Module({
   imports: [QuidaxModule],
   providers: [

@@ -21,7 +21,7 @@ async function yellowCardCatalogChecks(h) {
   const { effectiveTradeLimits } = dist('modules/crypto/trading/trade-limits');
   const { TradeProviders } = dist('modules/crypto/trading/trade-providers.service');
   const { yellowCardNetwork } = dist('services/yellowcard/yellowcard-networks');
-  const { OpenXSwitchChains } = dist('services/openxswitch/openxswitch-chains');
+  const { OpenXSwitchChains } = dist('modules/crypto/wallets/openxswitch/openxswitch-chains');
   const { yellowCardSyncConfig } = dist('config/env.config');
   const get = (type) => app.get(type, { strict: false });
   const [client, catalog, rates, readiness, registry, chains] = [YellowCardService, YellowCardCatalogService, ExchangeRateSyncService, CountryReadinessService, TradeProviders, OpenXSwitchChains].map(get);
@@ -224,8 +224,10 @@ async function yellowCardCatalogChecks(h) {
     await catalog.sync();
     check('YC3 catalog: a failed sync with a copy over an hour old is an error in the log', logsFrom(from, /^ERROR Yellow Card catalog is too old to trade on: last synced \d{4}-/).length === 1);
 
-    // Through the real queue.
+    // Through the real queue, emptied first: when the clock has passed a ten-minute mark the rates job is due too, and
+    // this stub serves the catalog only.
     serveLists();
+    await queue.empty();
     await queue.add('yellowcard.catalog.sync', {});
     await queue.resume();
     const viaQueue = await waitFor(async () => (Date.now() - +(await syncedAt()) < MINUTE), 8_000);

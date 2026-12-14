@@ -11,7 +11,7 @@ import { isTransientTransactionConflict } from './prisma-error.util';
  * 40P01).
  *
  *  1. Event locks, always first and only on their own path: `flw-charge:<id>` (charge-deposit.ts) and
- *     `oxs-deposit:<id>` (openxswitch-webhook.ts) advisory locks.
+ *     a crypto deposit's (wallet-events.ts; names in wallet-provider-keys.ts) advisory locks.
  *  2. `user_profiles` rows: the customer's own, FOR UPDATE (lockProfileRow: phone verification, the name edit, account
  *     deletion; the Dojah webhook locks the same row itself), or several in ascending id, in one statement
  *     (lockPushTokenRows: the push-token save and the clearing of dead tokens).

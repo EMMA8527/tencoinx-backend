@@ -2,6 +2,11 @@ import { createHash } from 'node:crypto';
 import { WalletProviderId } from '@prisma/client';
 import { canonicalChain } from './chains';
 
+/** Each company's name for logs, stored notes and the admin. */
+export const WALLET_PROVIDER_NAMES: Record<WalletProviderId, string> = {
+  OPENXSWITCH: 'OpenXSwitch',
+};
+
 /**
  * The names we give a wallet company's work in places that outlive a deploy: its idempotency keys, its locks and its rows
  * in unmatched_deposits. OpenXSwitch's were chosen when it was the only one and may never change: another key would make

@@ -56,7 +56,7 @@ export type ReadinessFailure =
     }
   | { item: 8; code: 'exchange-rate-stale'; syncedAt: Date | null }
   | { item: 9; code: 'no-shared-coin' }
-  /** OpenXSwitch's list could not be read, so nothing can be said about item 9. */
+  /** The wallet company's list could not be read, so nothing can be said about item 9. */
   | { item: 9; code: 'coin-list-unavailable' }
   | { item: 10; code: 'refund-route-not-confirmed' }
   | { item: 11; code: 'live-trade-not-confirmed' };
@@ -97,7 +97,7 @@ export interface ReadinessFacts {
   } | null;
   /** When each currency's stored rate was synced. */
   readonly ratesSyncedAt: ReadonlyMap<string, Date>;
-  /** Coins that Yellow Card, OpenXSwitch and our asset list all support; null when that could not be worked out. */
+  /** Coins that Yellow Card, the wallet company and our asset list all support; null when that could not be worked out. */
   readonly sharedCoins: readonly { limits: Prisma.JsonValue }[] | null;
   /** What Yellow Card requires and this build cannot take from a verified customer's record in this country. */
   readonly missingCustomerFields: readonly (keyof OrderCustomer)[];

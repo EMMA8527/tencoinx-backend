@@ -54,7 +54,7 @@ async function identityChecks(h) {
   await prisma.cryptoTransaction.updateMany({ where: { userId: una.userId, type: 'DEPOSIT' }, data: { fromAddress: 'TExternalSender', toAddress: OWN } });
 
   // Refused before the chain list, a hold or a send. A cold chain cache: asking OpenXSwitch anything would show.
-  const { OpenXSwitchChains } = dist('services/openxswitch/openxswitch-chains');
+  const { OpenXSwitchChains } = dist('modules/crypto/wallets/openxswitch/openxswitch-chains');
   app.get(OpenXSwitchChains, { strict: false }).cache = null;
   const before = { lists: oxs.tokenListCalls.length, sends: oxs.withdrawCalls.length };
   await resetLimits();

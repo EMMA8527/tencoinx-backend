@@ -1,7 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bull';
 import type { Queue } from 'bull';
-import type { DepositBalanceRefresher } from '../modules/crypto/lib/openxswitch-webhook';
+import type { DepositBalanceRefresher } from '../modules/crypto/lib/wallet-events';
 import { redactForLog } from '../utils/text.util';
 import { settleWithin } from '../utils/timeout.util';
 import { ensureQueueJob, JOBS, QUEUES } from './bull-job';

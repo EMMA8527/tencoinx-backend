@@ -16,7 +16,7 @@ import {
   lookupChain,
   type ChainIdentity,
   type ChainIndex,
-} from '../../../services/openxswitch/openxswitch-chains';
+} from '../wallets/chain-index';
 import { bestEffort } from '../../../utils/best-effort.util';
 import { exactPlus, parseDecimal } from '../../../utils/decimal.util';
 import {

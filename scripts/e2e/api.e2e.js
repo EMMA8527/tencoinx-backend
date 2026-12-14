@@ -313,8 +313,11 @@ const { MailService } = dist('services/mail/mail.service');
 const { TermiiService } = dist('services/termii/termii.service');
 const { DojahService } = dist('services/dojah/dojah.service');
 const { QuidaxService, QuidaxRequestError } = dist('services/quidax/quidax.service');
-const { OpenXSwitchService } = dist('services/openxswitch/openxswitch.service');
-const { OpenXSwitchChains } = dist('services/openxswitch/openxswitch-chains');
+const { OpenXSwitchClient } = dist('modules/crypto/wallets/openxswitch/openxswitch-client');
+const { OpenXSwitchChains } = dist('modules/crypto/wallets/openxswitch/openxswitch-chains');
+const { OpenXSwitchProvider } = dist('modules/crypto/wallets/openxswitch/openxswitch.provider');
+const { PRICE_FEED } = dist('modules/crypto/wallets/price-feed');
+const { handleWalletWebhook } = dist('modules/crypto/lib/wallet-events');
 const { FlutterWaveService } = dist('services/flutterwave/flutterwave.service');
 const { NotificationService } = dist('services/notification/notification.service');
 const { CountryPaymentConfigService } = dist('services/country-payment/country-payment-config.service');
@@ -330,6 +333,7 @@ const Bull = require('bull');
 const { recordQuidaxTrading } = require('./quidax-recording');
 const { recordWallets } = require('./wallet-recording');
 const { walletLogicChecks, walletChecks } = require('./wallet-checks');
+const { walletProviderLogicChecks, walletProviderChecks } = require('./wallet-provider-checks');
 const { yellowCardChecks } = require('./yellowcard-checks');
 const { yellowCardCatalogChecks } = require('./yellowcard-catalog-checks');
 const { yellowCardReplayChecks } = require('./yellowcard-replay-checks');
@@ -439,7 +443,7 @@ async function dropFailingCommitTrigger() {
 }
 
 async function boot() {
-  app = await NestFactory.create(AppModule, { rawBody: true, logger: new CaptureLogger() });
+  app = await NestFactory.create(AppModule, { rawBody: true, logger: new CaptureLogger(), abortOnError: false });
   configureApp(app);
 
   prisma = app.get(PrismaService);
@@ -485,9 +489,9 @@ async function boot() {
     return dojahEntity;
   };
 
-  const openx = app.get(OpenXSwitchService);
+  const openx = app.get(PRICE_FEED, { strict: false });
   openx.getFiatPrices = async () => ({ success: true, baseCurrency: 'USD', data: { USDT: '1', BTC: '90000' } });
-  const lib = openx.client;
+  const lib = app.get(OpenXSwitchClient, { strict: false });
   // As OpenXSwitch's idempotency would (B74): the same key answers the same wallet. Every call is recorded.
   oxs.walletCreates = [];
   oxs.walletsByKey = new Map();
@@ -902,9 +906,9 @@ async function deposit(email, amount, options = {}) {
  * by id, balance lines, what our side did), customers with wallets sharing one EVM wallet id, and row readers.
  */
 function oxsDepositHarness() {
-  const { handleOpenXSwitchWebhook } = dist('modules/crypto/lib/openxswitch-webhook');
   const { refreshDepositBalance, BalanceNotListedYet } = dist('modules/crypto/lib/crypto-balance-refresh');
-  const { buildChainIndex, compareChains } = dist('services/openxswitch/openxswitch-chains');
+  const { buildChainIndex } = dist('modules/crypto/wallets/openxswitch/openxswitch-chains');
+  const { compareChains } = dist('modules/crypto/wallets/chain-index');
   const quiet = { log() {}, warn() {}, error() {} };
   // The L-3 shape: chain "bsc" is named "BNB Smart Chain", chain "bep20" is named "BSC" (the reviewer's probes).
   const L3_LIST = [{ symbol: 'USDT', blockchains: [{ slug: 'bsc', name: 'BNB Smart Chain' }, { slug: 'bep20', name: 'BSC' }] }];
@@ -933,12 +937,11 @@ function oxsDepositHarness() {
       logger: { log() {}, warn: (m) => s.logs.push(String(m)), error: (m) => s.logs.push(String(m)) },
       notifications: { notify: async (event) => { s.notes.push(event); } },
       balanceRefresh: { request: async (id) => { s.refreshes.push(id); } },
-      chains: s.chains,
-      openXSwitch: { getTransaction: async (id) => s.txs.get(id), getWalletTokenBalances: async () => s.lines },
+      provider: new OpenXSwitchProvider({ getTransaction: async (id) => s.txs.get(id), getWalletTokenBalances: async () => s.lines }, s.chains),
     });
     s.deliver = (tx, db = prisma, method = 'wallets:deposit.success') => {
       s.txs.set(tx.id, { ...tx });
-      return handleOpenXSwitchWebhook(s.deps(db), { method, params: { id: tx.id } }).then((ok) => ({ status: 200, message: ok.message }), (error) => ({ status: error?.status ?? 500, message: error?.message }));
+      return handleWalletWebhook(s.deps(db), { method, params: { id: tx.id } }).then((ok) => ({ status: 200, message: ok.message }), (error) => ({ status: error?.status ?? 500, message: error?.message }));
     };
     return s;
   };
@@ -950,7 +953,7 @@ function oxsDepositHarness() {
   const rowsOf = (tx) => prisma.cryptoTransaction.findMany({ where: { providerTransactionId: tx.id } });
   const parkedOf = (tx) => prisma.unmatchedDeposit.findMany({ where: { providerTransactionId: tx.id } });
   const linesOf = (user) => prisma.cryptoWalletAsset.findMany({ where: { userId: user.userId } });
-  return { handleOpenXSwitchWebhook, refreshDepositBalance, BalanceNotListedYet, buildChainIndex, compareChains, quiet, L3_LIST, ETH_LIST, TRON_LIST, EVM_LIST, chainsOf, tag, incoming, balanceLine, scenario, customer, walletOn, rowsOf, parkedOf, linesOf };
+  return { refreshDepositBalance, BalanceNotListedYet, buildChainIndex, compareChains, quiet, L3_LIST, ETH_LIST, TRON_LIST, EVM_LIST, chainsOf, tag, incoming, balanceLine, scenario, customer, walletOn, rowsOf, parkedOf, linesOf };
 }
 
 async function main() {
@@ -1337,7 +1340,7 @@ async function main() {
     await resetLimits();
     const callsBeforeRotation = oxs.withdrawCalls.length;
     const heldBeforeRotation = await pendingHeld();
-    const oxsLib = app.get(OpenXSwitchService).client;
+    const oxsLib = app.get(OpenXSwitchClient, { strict: false });
     const realLibWithdraw = oxsLib.withdrawCrypto;
     const rotated = await withPatched(oxsLib, 'withdrawCrypto', async (payload) => { oxs.apiKey = 'e2e-rotated-openxswitch-key'; return realLibWithdraw.call(oxsLib, payload); }, () => withdraw('5'));
     oxs.apiKey = SECRETS.openxswitchApiKey;
@@ -3386,8 +3389,7 @@ async function main() {
   await section('Crypto: wallets once (B74), chain filter, assets (B24, B31), withdrawal replays (B66, B69), no-balance looks (B79), balance refresh races', async () => {
     await resetLimits();
     const HOUR = 60 * 60_000;
-    const openx = app.get(OpenXSwitchService);
-    const lib = openx.client;
+    const lib = app.get(OpenXSwitchClient, { strict: false });
     const wz = await signUpAndIn('wz_e2e', 'ng_ngn', { verifiedAs: 'E2E Tester' });
 
     // B74: 5 parallel first requests for a wallet, in two spellings of the chain.
@@ -3419,7 +3421,7 @@ async function main() {
     check('B83: OpenXSwitch is asked for the chain\'s slug ("tron") when the client names it "Tron"; our row stores "tron"', named.status === 201 && namedCall.length === 1 && namedCall[0].blockchain === 'tron' && namedRow?.chain === 'tron', { status: named.status, sent: namedCall.map((c) => c.blockchain), stored: namedRow?.chain });
 
     // Chain filter on tokens-with-chains: honoured by the server, validated against the chains OpenXSwitch lists.
-    app.get(OpenXSwitchChains).cache = null; // a cold cache, so this block's own fetches are counted
+    app.get(OpenXSwitchChains, { strict: false }).cache = null; // a cold cache, so this block's own fetches are counted
     const listCallsBefore = oxs.tokenListCalls.length;
     const all = await api('GET', '/crypto/tokens-with-chains', { token: wz.token });
     const tron = await api('GET', '/crypto/tokens-with-chains?chain=Tron', { token: wz.token });
@@ -3571,7 +3573,7 @@ async function main() {
   await section('Chains: one canonical identity (B83, L3, L4), every page of the list (B85), deposits matched by wallet id and chain (B81), failed replays (L1)', async () => {
     await resetLimits();
     const { walletIdempotencyKey } = dist('modules/crypto/lib/wallet-provider-keys');
-    const chains = app.get(OpenXSwitchChains);
+    const chains = app.get(OpenXSwitchChains, { strict: false });
     const wallets = (user, chain) => api('GET', `/crypto/wallets?chain=${encodeURIComponent(chain)}`, { token: user.token });
 
     // B83/L3: every spelling of one chain is one wallet, one key, one body.
@@ -3716,8 +3718,7 @@ async function main() {
 
   await section('B2.2: chain matching parks what it cannot match (M-1), one balance line per token and chain (M-2, B88), chain list backoff (L-1), paging (L-2), ambiguous names (L-3)', async () => {
     await resetLimits();
-    const { handleOpenXSwitchWebhook } = dist('modules/crypto/lib/openxswitch-webhook');
-    const chains = app.get(OpenXSwitchChains);
+    const chains = app.get(OpenXSwitchChains, { strict: false });
     // A healthy, fresh app list for this section, whatever earlier sections left (they fail fetches on purpose).
     chains.cache = null;
     chains.retryAt = 0;
@@ -3751,10 +3752,10 @@ async function main() {
     const cmTx = incoming(evmId, 'BNB Smart Chain (BEP20)');
     const cmNotes = [];
     const cmDeps = {
-      prisma, logger: quiet, notifications: { notify: async (event) => { cmNotes.push(event); } }, balanceRefresh: { request: async () => {} }, chains: cmChains,
-      openXSwitch: { getTransaction: async () => cmTx, getWalletTokenBalances: async () => [balanceLine(evmId, 'BNB Smart Chain (BEP20)', '250', '2026-07-01T10:00:00.000Z')] },
+      prisma, logger: quiet, notifications: { notify: async (event) => { cmNotes.push(event); } }, balanceRefresh: { request: async () => {} },
+      provider: new OpenXSwitchProvider({ getTransaction: async () => cmTx, getWalletTokenBalances: async () => [balanceLine(evmId, 'BNB Smart Chain (BEP20)', '250', '2026-07-01T10:00:00.000Z')] }, cmChains),
     };
-    const cmDeliver = () => outcome(handleOpenXSwitchWebhook(cmDeps, { method: 'wallets:deposit.success', params: { id: cmTx.id } }));
+    const cmDeliver = () => outcome(handleWalletWebhook(cmDeps, { method: 'wallets:deposit.success', params: { id: cmTx.id } }));
     const fetchesBefore = cmFetches;
     const cm1 = await cmDeliver();
     const cm1Again = await cmDeliver();
@@ -3861,7 +3862,7 @@ async function main() {
     const sa = await signUpAndIn('sa22_e2e', 'ng_ngn', { verifiedAs: 'E2E Tester' });
     const saWalletRes = await api('GET', '/crypto/wallets?chain=bsc', { token: sa.token });
     const saWallet = await prisma.cryptoWallet.findFirstOrThrow({ where: { userId: sa.userId } });
-    const openxLib = app.get(OpenXSwitchService).client;
+    const openxLib = app.get(OpenXSwitchClient, { strict: false });
     // As in the probe, OpenXSwitch answers balance lines spelled the way it was asked.
     const saLines = new Map(); // blockchain text -> [formatted, updatedAt]
     const echoLines = async ({ walletId, blockchain }) => (walletId === saWallet.walletId && saLines.has(blockchain) ? [balanceLine(walletId, blockchain, ...saLines.get(blockchain))] : []);
@@ -4027,7 +4028,7 @@ async function main() {
 
   await section('B2.3: chain texts are looked up before they are compared (F1), precise classes (I2), mismatch flags under the deposit lock (F2), record conflicts parked (F3), settled deposits not retried (I1), review decisions stand (I6), chain names for withdrawals (F4)', async () => {
     await resetLimits();
-    const { handleOpenXSwitchWebhook, refreshDepositBalance, BalanceNotListedYet, buildChainIndex, compareChains, quiet, L3_LIST, ETH_LIST, TRON_LIST, EVM_LIST, chainsOf, tag, incoming, balanceLine, scenario, customer, walletOn, rowsOf, parkedOf, linesOf } = oxsDepositHarness();
+    const { refreshDepositBalance, BalanceNotListedYet, buildChainIndex, compareChains, quiet, L3_LIST, ETH_LIST, TRON_LIST, EVM_LIST, chainsOf, tag, incoming, balanceLine, scenario, customer, walletOn, rowsOf, parkedOf, linesOf } = oxsDepositHarness();
 
     // ---- F1, the reviewer's l3-shortcut probe: the comparison itself.
     const l3Index = buildChainIndex(L3_LIST);
@@ -4109,7 +4110,7 @@ async function main() {
       { blRes, rows: blRows.map((r) => r.status), lines: blLines.map((l) => `${l.chain}=${l.balance}`), refreshes: bl.refreshes.length });
     let refreshOutcome;
     try {
-      refreshOutcome = await refreshDepositBalance({ prisma, chains: bl.chains, openXSwitch: { getWalletTokenBalances: async () => bl.lines } }, blRows[0].id);
+      refreshOutcome = await refreshDepositBalance({ prisma, providers: { require: () => new OpenXSwitchProvider({ getWalletTokenBalances: async () => bl.lines }, bl.chains) } }, blRows[0].id);
     } catch (error) {
       refreshOutcome = error instanceof BalanceNotListedYet ? 'not-listed-yet' : `error: ${error?.message}`;
     }
@@ -4278,7 +4279,7 @@ async function main() {
     await resetLimits();
     const { buildChainIndex, compareChains, refreshDepositBalance, TRON_LIST, EVM_LIST, scenario, customer, walletOn, incoming, balanceLine, rowsOf, parkedOf, linesOf } = oxsDepositHarness();
     const { walletForChain } = dist('modules/crypto/lib/wallet-chain');
-    const { parseApiTransaction } = dist('modules/reconciliation/openxswitch-transaction');
+    const { parseApiTransaction } = dist('modules/crypto/wallets/openxswitch/openxswitch-transaction');
     const attempt = async (run) => { try { return await run(); } catch (error) { return { threw: error?.message ?? String(error) }; } };
 
     // ---- F-A, the reviewer's probe P1: a listed slug with capitals ("BSC") whose lower-case form is ANOTHER chain's
@@ -4320,7 +4321,7 @@ async function main() {
       { faEthRes, rows: faEthRows.map((r) => `${r.blockchain}/${r.status}`), parked: faEthParked.map((p) => p.reason) });
     const faAsked = [];
     const faRefresh = faBscRows[0]
-      ? await attempt(() => refreshDepositBalance({ prisma, chains: fa.chains, openXSwitch: { getWalletTokenBalances: async (args) => { faAsked.push(args.blockchain); return fa.lines; } } }, faBscRows[0].id))
+      ? await attempt(() => refreshDepositBalance({ prisma, providers: { require: () => new OpenXSwitchProvider({ getWalletTokenBalances: async (args) => { faAsked.push(args.blockchain); return fa.lines; } }, fa.chains) } }, faBscRows[0].id))
       : 'no deposit recorded';
     check('F-A: the balance refresh job asks OpenXSwitch for the bsc wallet with the listed slug "BSC" (as its list spells it), not the stored "bsc"',
       faAsked.length === 1 && faAsked[0] === 'BSC' && (faRefresh === 'saved' || faRefresh === 'newer-kept'), { faAsked, faRefresh });
@@ -4371,7 +4372,7 @@ async function main() {
     oxs.balances.push(balanceLine(rbUser.walletId, 'BSC', '6', '2026-07-02T10:00:00.000Z'));
     const rbFlip = flipping();
     const rbRowFull = await prisma.cryptoTransaction.findUniqueOrThrow({ where: { id: rbRow.id }, include: { cryptoWallet: true } });
-    const rbVerdict = await withPatched(reconciler, 'chains', rbFlip.chains, () => attempt(() => reconciler.applyCryptoOutcome(rbRowFull, rbTx)));
+    const rbVerdict = await attempt(() => reconciler.applyCryptoOutcome(new OpenXSwitchProvider(app.get(OpenXSwitchClient, { strict: false }), rbFlip.chains), rbRowFull, rbTx));
     const rbAfter = await prisma.cryptoTransaction.findUniqueOrThrow({ where: { id: rbRow.id } });
     const rbLine = await prisma.cryptoWalletAsset.findFirst({ where: { cryptoWalletId: rbWallet.id } });
     check('F-B: one reconciler item reads the chain list once: the chain comparison and the balance line share one snapshot, so the withdrawal completes with balance 6',
@@ -4480,7 +4481,7 @@ async function main() {
     await resetLimits();
     const { buildChainIndex, compareChains, chainsOf, scenario, customer, walletOn, incoming, balanceLine, rowsOf, parkedOf, linesOf } = oxsDepositHarness();
     const { walletForChain } = dist('modules/crypto/lib/wallet-chain');
-    const { lookupStoredChain } = dist('services/openxswitch/openxswitch-chains');
+    const { lookupStoredChain } = dist('modules/crypto/wallets/chain-index');
     const at = '2026-07-02T10:00:00.000Z';
     const historyTotal = async (user) => (await api('GET', '/crypto/transactions?limit=100', { token: user.token })).body?.data?.total;
 
@@ -4703,10 +4704,10 @@ async function main() {
 
   await section('B26: crypto sale through Quidax (D-011): gross-up, no ledger, name rule, chain rules (B95), signed sell webhooks, monotonic state, requery, failed sends, idempotency', async () => {
     const sale = dist('modules/crypto/lib/crypto-sale');
-    const { buildChainIndex } = dist('services/openxswitch/openxswitch-chains');
+    const { buildChainIndex } = dist('modules/crypto/wallets/openxswitch/openxswitch-chains');
     const { QuidaxService: RealQuidax } = dist('services/quidax/quidax.service');
     const reconciler = app.get(WithdrawalReconcilerService, { strict: false });
-    const chainsService = app.get(OpenXSwitchChains);
+    const chainsService = app.get(OpenXSwitchChains, { strict: false });
     const qdx = app.get(QuidaxService);
     const D = (v) => new Prisma.Decimal(v);
     // Exact reference arithmetic for the properties: Prisma.Decimal itself rounds to 20 significant digits.
@@ -4983,7 +4984,7 @@ async function main() {
 
     // The fee must be the fee for exactly what is sent: a fee that moves between the two quotes refuses the sale.
     await resetLimits();
-    const lib = app.get(OpenXSwitchService).client;
+    const lib = app.get(OpenXSwitchClient, { strict: false });
     let quotes = 0;
     const moving = await withPatched(lib, 'estimateWithdrawFee', async () => ({ fee: quotes++ === 0 ? '1' : '1.2', token: 'USDT', feeInUSD: '1' }), () => sell(ada));
     const otherToken = await withPatched(lib, 'estimateWithdrawFee', async () => ({ fee: '3', token: 'TRX', feeInUSD: '0.3' }), async () => { await resetLimits(); return sell(ada); });
@@ -5370,7 +5371,7 @@ async function main() {
     const gusKey = randomUUID();
     const initsF2 = quidax.sellInits.length;
     const sendsF2 = oxs.withdrawCalls.length;
-    const lib2 = app.get(OpenXSwitchService).client;
+    const lib2 = app.get(OpenXSwitchClient, { strict: false });
     await resetLimits();
     const rShort = await sell(gus, { idempotencyKey: gusKey }); // 15.5 covers 15, not 15 + 1
     await prisma.cryptoWalletAsset.updateMany({ where: { cryptoWalletId: gus.wallet.id }, data: { balance: '100' } });
@@ -5993,7 +5994,7 @@ async function main() {
       { buy: memoBuy.status, buyBody: memoBuy.body, quote: memoQuote.status, initiated: quidax.initiateCalls - callsBeforeMemo });
 
     // An OpenXSwitch chain whose display name ("base") is one Quidax network and whose slug ("polygon") is another.
-    const chains = app.get(OpenXSwitchChains);
+    const chains = app.get(OpenXSwitchChains, { strict: false });
     const usdt = await prisma.tradeableAsset.findFirstOrThrow({ where: { symbol: 'USDT' } });
     const baseRow = await prisma.tradeableAssetBlockchain.create({ data: { tradeableAssetId: usdt.id, blockchain: 'base', displayName: 'Base' } });
     const savedList = oxs.tokenList;
@@ -8209,10 +8210,12 @@ async function main() {
   await section('W1 logic: our chains, and the keys that never change', () => walletLogicChecks({ check, dist, quidax: app.get(QuidaxService) }));
   await section('W1 wallets: one active wallet per customer and chain, an old one that still receives', () => walletChecks({ check, prisma, api, app, dist, PIN, oxs, resetLimits, signUpAndIn, openxswitchWebhook }));
 
+  await section('W2 logic: the registry, the import boundary, the OpenXSwitch adapter', () => walletProviderLogicChecks({ check, dist, ROOT }));
+  await section('W2 companies: everything about a wallet goes through its own company', () => walletProviderChecks({ check, prisma, api, app, dist, PIN, oxs, resetLimits, signUpAndIn, addPayoutAccount, openxswitchWebhook, withPatched }));
+
   await section('W2 recording: the OpenXSwitch requests, answers and stored rows are those of ca62210', async () => {
-    const openx = app.get(OpenXSwitchService);
     const recording = await recordWallets({
-      prisma, api, PIN, lib: openx.client, priceFeed: openx, chains: app.get(OpenXSwitchChains), apiKey: SECRETS.openxswitchApiKey,
+      prisma, api, PIN, lib: app.get(OpenXSwitchClient, { strict: false }), priceFeed: app.get(PRICE_FEED, { strict: false }), chains: app.get(OpenXSwitchChains, { strict: false }), apiKey: SECRETS.openxswitchApiKey,
       reconciler: app.get(WithdrawalReconcilerService, { strict: false }), balanceQueue: app.get(getQueueToken('crypto-balance-queue'), { strict: false }),
       refreshBalance: (cryptoTransactionId) => app.get(CryptoBalanceConsumer, { strict: false }).refresh({ data: { cryptoTransactionId } }),
       signUpAndIn, addPayoutAccount, resetLimits, openxswitchWebhook, notifyEvents,

@@ -11,13 +11,11 @@ import {
 import { lockFiatWallets } from '../pay/ledger/fiat-ledger';
 import { assertWithinKycLimits } from '../pay/limits/kyc-limits';
 import { GetAssetsDto, GetTokensDto, GetWalletsDto } from './dto/wallets.dto';
-import { OpenXSwitchLib } from './lib/openxswitchlib';
 import { PrismaService } from 'src/prisma/prisma.service';
 import {
   EstimateWithdrawFeeDto,
   GetWithdrawAssetsDto,
 } from './dto/withdraw.dto';
-import { OpenXSwitchFeeEstimate } from './lib/types';
 import {
   BuyCryptoDto,
   SellCryptoDto,
@@ -51,10 +49,8 @@ import {
   TransactionStatus,
   TransactionType,
   User,
-  WalletProviderId,
 } from '@prisma/client';
 import { AuthRequest } from 'src/common/types/guards.types';
-import { OpenXSwitchService } from 'src/services/openxswitch/openxswitch.service';
 import { TradeableAssetService } from 'src/services/tradeable-asset/tradeable-asset.service';
 import { logUserActivity, USER_ACTIVITY } from 'src/utils/user-activity.util';
 import { ExchangeRateService } from 'src/services/exchange-rate/exchange-rate.service';
@@ -92,17 +88,25 @@ import { acquireLease } from 'src/redis/redis-lock';
 import { findActiveWallet } from './lib/active-wallet';
 import { canonicalChain, canonicalTokenSymbol } from './lib/chains';
 import { walletIdempotencyKey } from './lib/wallet-provider-keys';
+import { PRICE_FEED, type PriceFeed } from './wallets/price-feed';
+import {
+  assertRecipientPays,
+  type SendResult,
+  type WalletProvider,
+} from './wallets/wallet-provider';
+import { WalletProviders } from './wallets/wallet-providers.service';
 import {
   withdrawalReplayFailed,
   withdrawalReplayGone,
 } from 'src/common/errors/withdrawal-replay-gone';
 import {
+  type ChainDirectory,
   lookupStoredChain,
-  OpenXSwitchChains,
+  companyChain,
   type ChainIdentity,
   type ChainIndex,
   type ChainLookup,
-} from 'src/services/openxswitch/openxswitch-chains';
+} from './wallets/chain-index';
 import {
   decimalString,
   exactMinus,
@@ -113,10 +117,6 @@ import { bestEffort } from 'src/utils/best-effort.util';
 import { assertAccountActive } from '../../utils/row-locks.util';
 import { generateReference } from 'src/utils/money.util';
 import { redactForLog } from 'src/utils/text.util';
-import {
-  isDefiniteRefusal,
-  ProviderRejectedException,
-} from 'src/common/errors/provider-rejected.exception';
 import { CRYPTO_TX_STATUS, lockCryptoWallet } from './lib/crypto-wallet-lock';
 import {
   applySaleSendOutcome,
@@ -207,8 +207,8 @@ export class CryptoService {
 
   constructor(
     private readonly prisma: PrismaService,
-    @Inject('OpenXSwitchLib') private readonly openXSwitchLib: OpenXSwitchLib,
-    private readonly openXSwitchService: OpenXSwitchService,
+    private readonly walletProviders: WalletProviders,
+    @Inject(PRICE_FEED) private readonly priceFeed: PriceFeed,
     private readonly tradeRoutes: TradeRoutes,
     private readonly mobileMoneyBuys: MobileMoneyBuys,
     private readonly tradeProviders: TradeProviders,
@@ -216,16 +216,28 @@ export class CryptoService {
     private readonly exchangeRateService: ExchangeRateService,
     private readonly notifications: NotificationService,
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
-    private readonly chains: OpenXSwitchChains,
   ) {}
 
   /**
-   * B83/L3: the canonical chain for whatever the app sent (a chain's name or slug, any case), from OpenXSwitch's list.
-   * A chain OpenXSwitch does not list is a 400, before anything is created or sent. L-3: so is a text more than one chain
+   * The chains we offer: those of the company new wallets are made at. The app picks from this list, so what it sends is
+   * read against it. A wallet's own company is asked with that company's own name for the wallet's chain (walletChain).
+   */
+  private async offeredChains(): Promise<ChainDirectory> {
+    return (await this.walletProviders.forNewWallets()).chains;
+  }
+
+  /**
+   * B83/L3: the canonical chain for whatever the app sent (a chain's name or slug, any case), from the offered list.
+   * A chain that is not listed is a 400, before anything is created or sent. L-3: so is a text more than one chain
    * answers to (a display name equal to another chain's slug, say); the chain's exact slug always resolves.
    */
-  private async requireChain(requested: string): Promise<ChainIdentity> {
-    const found = await this.chains.resolve(requested);
+  private async requireChain(
+    requested: string,
+    chains?: ChainDirectory,
+  ): Promise<ChainIdentity> {
+    const found = await (chains ?? (await this.offeredChains())).resolve(
+      requested,
+    );
     switch (found.kind) {
       case 'found':
         return found.chain;
@@ -250,12 +262,12 @@ export class CryptoService {
    * what rows written before B83 hold. O(1) after the list is cached.
    */
   private async chainFilterKey(requested: string): Promise<string> {
-    const found = await this.chains
-      .resolve(requested)
+    const found = await this.offeredChains()
+      .then((chains) => chains.resolve(requested))
       .catch((): ChainLookup => ({ kind: 'unknown' }));
-    return canonicalChain(
-      found.kind === 'found' ? found.chain.slug : requested,
-    );
+    return found.kind === 'found'
+      ? found.chain.chain
+      : canonicalChain(requested);
   }
 
   async getAssets(req: AuthRequest, query: GetAssetsDto) {
@@ -316,13 +328,13 @@ export class CryptoService {
   }
 
   /**
-   * USD price per token from OpenXSwitch, as exact Decimals; stablecoins fall back to 1. A price that is not a positive
+   * USD price per token from the price feed, as exact Decimals; stablecoins fall back to 1. A price that is not a positive
    * plain number is dropped. Empty (stablecoins only) when the feed is down. O(tokens).
    */
   private async usdPrices(
     coins?: string,
   ): Promise<Map<string, Prisma.Decimal>> {
-    const response = await this.openXSwitchService
+    const response = await this.priceFeed
       .getFiatPrices({ baseCurrency: 'USD', ...(coins ? { coins } : {}) })
       .catch((error: unknown) => {
         this.logger.warn(`USD price feed unavailable: ${redactForLog(error)}`);
@@ -350,11 +362,11 @@ export class CryptoService {
 
   /**
    * The customer's wallet on a chain, created on first use (B74). Many requests at once (two screens, two instances, a
-   * double tap) end with one row and one OpenXSwitch wallet:
+   * double tap) end with one row and one provider wallet:
    * 1. One request takes a short Redis lease for (customer, chain) and creates; the others wait for its row. Waiting does
    *    not hold a database connection.
-   * 2. The OpenXSwitch call carries a key derived from (customer, chain), so even a second call (a lease that expired
-   *    mid-call, Redis flushed) gets the wallet OpenXSwitch already made.
+   * 2. The call to the company carries a key derived from (customer, chain), so even a second call (a lease that expired
+   *    mid-call, Redis flushed) gets the wallet already made.
    * 3. The unique (user_id, chain) index on active wallets is the last word: a losing insert reads the winner's row.
    * Redis being down refuses (503) rather than skipping step 1; steps 2 and 3 would still hold.
    *
@@ -362,8 +374,9 @@ export class CryptoService {
    * first. The row, the lease, the idempotency key and the create body all use the slug, so one chain is one wallet.
    */
   async ensureWallet(user: User, rawChain: string): Promise<CryptoWallet> {
-    const identity = await this.requireChain(rawChain);
-    const chain = canonicalChain(identity.slug);
+    const provider = await this.walletProviders.forNewWallets();
+    const identity = await this.requireChain(rawChain, provider.chains);
+    const { chain } = identity;
     const find = () => findActiveWallet(this.prisma, user.id, chain);
 
     const existing = await find();
@@ -389,7 +402,7 @@ export class CryptoService {
     }
     try {
       return (
-        (await find()) ?? (await this.createWallet(user, chain, identity.slug))
+        (await find()) ?? (await this.createWallet(provider, user, identity))
       );
     } finally {
       await lease.release().catch((error: unknown) => {
@@ -401,32 +414,30 @@ export class CryptoService {
   }
 
   /**
-   * Creates the wallet at OpenXSwitch and stores it. Call through ensureWallet only. OpenXSwitch takes a chain's `name`
-   * or `slug`; it gets the slug exactly as its own list spells it (`slug`), and our row and key use its lower-case form
-   * (`chain`).
+   * Creates the wallet at `provider` and stores it, with the company it belongs to for life. Call through ensureWallet
+   * only. The company gets its own name for the chain (`slug`); our row and key use ours (`chain`).
    */
   private async createWallet(
+    provider: WalletProvider,
     user: User,
-    chain: string,
-    slug: string,
+    { chain, slug }: ChainIdentity,
   ): Promise<CryptoWallet> {
-    const provider = WalletProviderId.OPENXSWITCH;
     const userId = user.id;
     const refId = user.walletRefId;
 
-    const created = await this.openXSwitchLib.createWallet({
+    const created = await provider.createAddress({
       refId,
-      blockchain: slug,
-      idempotencyKey: walletIdempotencyKey(provider, userId, chain),
+      chain: slug,
+      idempotencyKey: walletIdempotencyKey(provider.id, userId, chain),
     });
 
     let wallet: CryptoWallet;
     try {
       wallet = await this.prisma.cryptoWallet.create({
         data: {
-          provider,
+          provider: provider.id,
           refId,
-          walletId: created.id,
+          walletId: created.walletId,
           chain,
           name: created.name,
           isEvmCompatible: created.isEvmCompatible,
@@ -529,8 +540,7 @@ export class CryptoService {
 
     // B83 / M-2: the wallet, its balance line and the withdrawal row are all stored under the chain's slug; the app may
     // name the chain either way, so it is resolved before anything is looked up or compared, replays included.
-    const chain = await this.requireChain(payload.chain);
-    const chainKey = canonicalChain(chain.slug);
+    const { chain: chainKey } = await this.requireChain(payload.chain);
 
     // B66: the same key again replays the first answer, as fiat withdrawals do, instead of refusing it as a duplicate.
     if (await this.replayCryptoWithdrawal(user.id, payload, amount, chainKey)) {
@@ -543,7 +553,7 @@ export class CryptoService {
     if (!wallet) throw new BadRequestException('Wallet not found');
 
     // B62: before the hold. With no key configured this refuses (503) and nothing is held.
-    const providerAccount = await this.openXSwitchAccount();
+    const source = await this.sendingSource(wallet);
     let withdrawal: CryptoTransaction;
     try {
       ({ withdrawal } = await this.recordWithdrawal(
@@ -555,7 +565,7 @@ export class CryptoService {
           note: payload.note,
         },
         amount,
-        providerAccount,
+        source.accountRef,
       ));
     } catch (error) {
       // Another request with this key recorded it first (seen under the lock, or by the unique index): only that one
@@ -578,11 +588,10 @@ export class CryptoService {
     await this.sendRecordedWithdrawal({
       withdrawal,
       wallet,
-      providerAccount,
+      source,
       address,
       amount,
       tokenSymbol,
-      blockchain: chain.slug,
     });
 
     // The 2-minute limit was claimed by WithdrawalRateLimitInterceptor before this ran; nothing to record here.
@@ -601,68 +610,66 @@ export class CryptoService {
   }
 
   /**
-   * Sends a withdrawal recordWithdrawal has recorded (and so holds), to OpenXSwitch. The one send path for withdrawals and
-   * sales (B26). Resolves when OpenXSwitch accepted it, or when the outcome is unclear: the row then stays pending and
+   * Sends a withdrawal recordWithdrawal has recorded (and so holds), through the wallet's own company. The one send path for withdrawals and
+   * sales (B26). Resolves when the company accepted it, or when the outcome is unclear: the row then stays pending and
    * keeps its hold until the webhook or the reconciler closes it. A definite refusal fails the row (releasing the hold and
    * the key) and, for a sale's send, the sale with it, in one transaction; then it throws the refusal.
    */
   private async sendRecordedWithdrawal({
     withdrawal,
     wallet,
-    providerAccount,
+    source,
     address,
     amount,
     tokenSymbol,
-    blockchain,
   }: {
     withdrawal: CryptoTransaction;
     wallet: CryptoWallet;
-    providerAccount: string;
+    source: SendingSource;
     address: string;
     amount: Prisma.Decimal;
     tokenSymbol: string;
-    blockchain: string;
   }): Promise<void> {
     const { reference } = withdrawal;
-    try {
-      const txData = await this.openXSwitchLib.withdrawCrypto({
+    const result = await source.provider
+      .send({
         // Ours, not the app's: two customers could send the same key. The webhook returns it, and finds the row by it.
         idempotencyKey: withdrawal.id,
         // Lets the reconciliation job find the transaction by our reference when this call's answer was lost.
         refId: reference,
         // Refused unsent if the keys changed since the row was recorded.
-        providerAccount,
+        accountRef: source.accountRef,
         walletId: wallet.walletId,
         address,
         amount: decimalString(amount),
-        tokenSymbol,
-        blockchain,
-      });
+        token: tokenSymbol,
+        chain: source.chain,
+      })
+      .catch((error: unknown): SendResult => ({ kind: 'unclear', error }));
 
-      await bestEffort(
-        this.logger,
-        `Saving the provider answer for ${reference}`,
-        () =>
-          this.prisma.cryptoTransaction.updateMany({
-            // The webhook can arrive first; keep what it saved.
-            where: { id: withdrawal.id, providerTransactionId: null },
-            data: {
-              providerTransactionId: txData.id,
-              hash: txData.txHash,
-              environment: txData.environment,
-              network: txData.network,
-              totalFee: parseDecimal(txData.totalFee?.formatted) ?? 0,
-              transactionMetaData: {
-                ...txData,
-              } as unknown as Prisma.InputJsonObject,
-            },
-          }),
-      );
-    } catch (error: unknown) {
-      const refusal = this.withdrawalRefusal(error);
-      if (refusal) {
+    switch (result.kind) {
+      case 'accepted':
+        await bestEffort(
+          this.logger,
+          `Saving the provider answer for ${reference}`,
+          () =>
+            this.prisma.cryptoTransaction.updateMany({
+              // The webhook can arrive first; keep what it saved.
+              where: { id: withdrawal.id, providerTransactionId: null },
+              data: {
+                providerTransactionId: result.transactionId,
+                hash: result.hash,
+                environment: result.environment,
+                network: result.network,
+                totalFee: result.fee ?? 0,
+                transactionMetaData: result.raw,
+              },
+            }),
+        );
+        return;
+      case 'refused': {
         this.logger.warn(
-          `Crypto withdrawal ${reference} refused: ${redactForLog(error)}`,
+          `Crypto withdrawal ${reference} refused: ${redactForLog(result.error)}`,
         );
         const sale = await this.prisma.$transaction(async (tx) => {
           const { count } = await tx.cryptoTransaction.updateMany({
@@ -687,19 +694,28 @@ export class CryptoService {
           { notifications: this.notifications, logger: this.logger },
           sale,
         );
-        throw refusal;
+        throw result.refusal;
       }
-      // It may still go through. The row stays pending and keeps the amount on hold until the webhook closes it.
-      this.logger.error(
-        `Crypto withdrawal ${reference} has no clear result, left pending: ${redactForLog(error)}`,
-      );
+      case 'unclear':
+        // It may still go through. The row stays pending and keeps the amount on hold until the webhook closes it.
+        this.logger.error(
+          `Crypto withdrawal ${reference} has no clear result, left pending: ${redactForLog(result.error)}`,
+        );
+        return;
+      default: {
+        // Never a release: an answer this code does not know keeps the hold, as `unclear` does.
+        const unreachable: never = result;
+        this.logger.error(
+          `Crypto withdrawal ${reference}: unhandled send result ${JSON.stringify(unreachable)}, left pending`,
+        );
+      }
     }
   }
 
   /**
    * True when a withdrawal with this key is already recorded and matches this request (B66), so the caller answers as
    * the first request did. The same key for a different withdrawal is a 409. A refused withdrawal released its key, so
-   * it is not found here and the retry is a new withdrawal. L1: a withdrawal that failed later (OpenXSwitch or the
+   * it is not found here and the retry is a new withdrawal. L1: a withdrawal that failed later (the company or the
    * reconciler said failed) keeps its key, and its replay is a 409 saying it did not go through, never "accepted"; fiat
    * answers the same way. M-2: the chain is compared as the canonical slug (`chainKey`, resolved from the request), so
    * naming the chain "BNB Smart Chain" on the replay of a "bsc" withdrawal is the same withdrawal. O(1): one unique lookup.
@@ -745,18 +761,31 @@ export class CryptoService {
     return true;
   }
 
-  /** The OpenXSwitch account the current keys point at; 503 when none is configured. */
-  private async openXSwitchAccount(): Promise<string> {
+  /**
+   * Who sends from a wallet: the company stored on it, the account its keys reach now, and its own name for the wallet's
+   * chain. All of it before anything is held: 503 when the company is not in this build or has no key configured.
+   */
+  private async sendingSource(wallet: CryptoWallet): Promise<SendingSource> {
+    const provider = this.walletProviders.require(wallet.provider);
+    const chain = await this.walletChain(provider, wallet);
     try {
-      return await this.openXSwitchLib.accountFingerprint();
+      return { provider, chain, accountRef: await provider.accountRef() };
     } catch (error) {
       this.logger.error(
-        `OpenXSwitch account unavailable, withdrawal refused: ${redactForLog(error)}`,
+        `${provider.name} account unavailable, withdrawal refused: ${redactForLog(error)}`,
       );
       throw new ServiceUnavailableException(
         'Crypto withdrawals are unavailable right now. Please try again later.',
       );
     }
+  }
+
+  /** The company's own name for the chain a wallet is on. */
+  private async walletChain(
+    provider: WalletProvider,
+    wallet: CryptoWallet,
+  ): Promise<string> {
+    return companyChain(await provider.chains.snapshot(), wallet.chain);
   }
 
   /**
@@ -877,7 +906,7 @@ export class CryptoService {
   }
 
   /**
-   * What the customer can still spend: OpenXSwitch's last reported balance minus withdrawals not yet settled. Only a
+   * What the customer can still spend: the company's last reported balance minus withdrawals not yet settled. Only a
    * figure to act on when read under the wallet lock. M-2: the hold is every pending withdrawal of the token from this
    * wallet. A wallet is one chain, so no chain text is compared: a hold recorded under any
    * spelling of the chain still counts.
@@ -901,32 +930,6 @@ export class CryptoService {
     return exactMinus(balance, pending._sum.amount ?? 0);
   }
 
-  /** The error to show when OpenXSwitch definitely refused the withdrawal; null when the result is unclear. */
-  private withdrawalRefusal(error: unknown): ProviderRejectedException | null {
-    if (error instanceof ProviderRejectedException) return error;
-
-    // HttpClient rejects with { status, message }, where message is the response body.
-    const { status, message: body } = (error ?? {}) as {
-      status?: number;
-      message?: unknown;
-    };
-    const isProviderAnswer = Boolean(body) && typeof body === 'object';
-    if (!isDefiniteRefusal(status) || (!isProviderAnswer && status !== 429))
-      return null;
-
-    // Other statuses are about our account or API key, which is not the customer's business.
-    const reason = isProviderAnswer
-      ? (body as { message?: unknown }).message
-      : undefined;
-    const canShow =
-      (status === 400 || status === 422) && typeof reason === 'string';
-    return new ProviderRejectedException(
-      canShow
-        ? reason
-        : 'Unable to process this withdrawal. Please try again later.',
-    );
-  }
-
   /**
    * The network fee for a withdrawal, in exact Decimal (B31). The numbers in the response are kept for the app; the
    * *Exact strings carry the same values without float rounding.
@@ -938,28 +941,32 @@ export class CryptoService {
       throw new BadRequestException('Amount must be greater than zero');
 
     const chain = await this.requireChain(payload.chain);
-    const wallet = await findActiveWallet(this.prisma, req.user.id, chain.slug);
+    const wallet = await findActiveWallet(
+      this.prisma,
+      req.user.id,
+      chain.chain,
+    );
     if (!wallet) throw new BadRequestException('Wallet not found');
 
-    let estimate: OpenXSwitchFeeEstimate;
-    try {
-      estimate = await this.openXSwitchLib.estimateWithdrawFee({
-        walletId: wallet.walletId,
-        amount: payload.amount,
-        address: payload.address,
-        tokenSymbol,
-        blockchain: chain.slug,
-      });
-    } catch (error: unknown) {
+    const provider = this.walletProviders.require(wallet.provider);
+    const estimate = await provider.estimateSend({
+      walletId: wallet.walletId,
+      amount: payload.amount,
+      address: payload.address,
+      token: tokenSymbol,
+      chain: await this.walletChain(provider, wallet),
+    });
+    if (estimate.kind === 'unavailable') {
       throw new BadRequestException(
-        feeEstimateErrorMessage(error) ?? 'Unable to estimate the network fee',
+        estimate.reason ?? 'Unable to estimate the network fee',
       );
     }
+    assertRecipientPays(estimate.bearer);
 
-    // A fee we cannot read is shown as 0, as before; the withdrawal itself is priced by OpenXSwitch when it is sent.
-    const fee = parseDecimal(estimate?.fee) ?? new Prisma.Decimal(0);
-    const feeInUsd = parseDecimal(estimate?.feeInUSD) ?? new Prisma.Decimal(0);
-    const feeToken = (estimate?.token || tokenSymbol).toUpperCase();
+    // A fee we cannot read is shown as 0, as before; the withdrawal itself is priced by the company when it is sent.
+    const fee = parseDecimal(estimate.fee) ?? new Prisma.Decimal(0);
+    const feeInUsd = parseDecimal(estimate.feeInUsd) ?? new Prisma.Decimal(0);
+    const feeToken = (estimate.feeToken || tokenSymbol).toUpperCase();
     // The fee is taken out of the amount sent, so the recipient gets less only when it is charged in the same token
     const receive =
       feeToken === tokenSymbol
@@ -985,15 +992,16 @@ export class CryptoService {
   }
 
   /**
-   * The tokens OpenXSwitch supports and their chains (every page, B85). With `chain`, only tokens on that chain, each
-   * listing that chain only; the chain must be one OpenXSwitch lists (by slug or name, any case), else 400. The list is
-   * cached by OpenXSwitchChains, which serves a stale copy when OpenXSwitch is down. O(tokens x chains) per call.
+   * The tokens the company of new wallets supports and their chains (every page, B85). With `chain`, only tokens on that chain, each
+   * listing that chain only; the chain must be one it lists (by slug or name, any case), else 400. The list is
+   * cached by its ChainDirectory, which serves a stale copy when the company is down. O(tokens x chains) per call.
    */
   async getSupportedTokens(query: GetTokensDto) {
-    const tokens = await this.chains.supportedTokens();
+    const chains = await this.offeredChains();
+    const tokens = await chains.supportedTokens();
     if (!query.chain) return { data: tokens };
 
-    const wanted = canonicalChain((await this.requireChain(query.chain)).slug);
+    const wanted = (await this.requireChain(query.chain, chains)).chain;
     const onChain = (chain: unknown) =>
       isPlainObject(chain) &&
       typeof chain.slug === 'string' &&
@@ -1001,8 +1009,8 @@ export class CryptoService {
     const data: Record<string, unknown>[] = [];
     for (const token of tokens) {
       if (!isPlainObject(token) || !Array.isArray(token.blockchains)) continue;
-      const chains = token.blockchains.filter(onChain);
-      if (chains.length) data.push({ ...token, blockchains: chains });
+      const blockchains = token.blockchains.filter(onChain);
+      if (blockchains.length) data.push({ ...token, blockchains });
     }
     if (!data.length) {
       throw new BadRequestException(`Unsupported chain: ${query.chain}`);
@@ -1623,7 +1631,7 @@ export class CryptoService {
    *
    * The order's network is derived from the wallet's own chain slug, as the sale derives it (placeSell), so the order
    * and the wallet can never be on two networks. The network the request named must map to the same provider network; if
-   * the two disagree (an OpenXSwitch chain whose name and slug point at different networks), the buy is refused (503)
+   * the two disagree (a listed chain whose name and slug point at different networks), the buy is refused (503)
    * rather than risk crypto sent on a network the wallet is not on. A memo-tagged wallet is refused too (503): the
    * order carries no memo, so the crypto could not be credited.
    *
@@ -1686,14 +1694,14 @@ export class CryptoService {
    * 2. The Quidax order, under a fresh merchant reference for this attempt (F2; the customer's key names the sale, not
    *    the order): placed with the KYC name, the payout account attached (Quidax's resolved name checked again), the
    *    deposit address confirmed. Every answer is checked against what we asked, field by field as text (F7); a
-   *    memo-tagged address is refused (OpenXSwitch cannot send a memo). Then the price floor (F3, minFiatAmount): an
+   *    memo-tagged address is refused (a send carries no memo). Then the price floor (F3, minFiatAmount): an
    *    order that pays less is refused (409) here, before anything is held.
-   * 3. The gross-up (grossUpForNetworkFee): OpenXSwitch's fee for exactly the amount sent, quoted twice and required to
+   * 3. The gross-up (grossUpForNetworkFee): the company's fee for exactly the amount sent, quoted twice and required to
    *    agree, so Quidax receives exactly the amount it expects.
    * 4. The send through the locked withdrawal path: recordWithdrawal holds the gross amount (balance, pending holds,
    *    precision, idempotency) and writes the sale in the same transaction; sendRecordedWithdrawal sends it. A refusal
    *    fails the send and the sale together, releasing the hold.
-   * From then on only OpenXSwitch's verified outcome and Quidax's re-fetched order move the sale (crypto-sale.ts).
+   * From then on only the company's verified outcome and Quidax's re-fetched order move the sale (crypto-sale.ts).
    */
   async sellCrypto(req: AuthRequest, payload: SellCryptoDto) {
     const user = req.user;
@@ -1723,12 +1731,12 @@ export class CryptoService {
     }
     const token = canonicalTokenSymbol(asset.symbol);
     const chain = this.saleChain(
-      await this.chains.snapshot(),
+      await (await this.offeredChains()).snapshot(),
       asset.blockchains.map((configured) => configured.blockchain),
       payload.network,
       token,
     );
-    const chainKey = canonicalChain(chain.slug);
+    const chainKey = chain.chain;
 
     // B66 / B69: the same key again answers as the first time did; nothing is placed or sent twice.
     const prior = await this.prisma.cryptoTradeTransaction.findUnique({
@@ -1806,13 +1814,13 @@ export class CryptoService {
       throw new BadRequestException('Insufficient balance');
     }
     // B62: before anything is placed or held. With no key configured this refuses (503).
-    const providerAccount = await this.openXSwitchAccount();
+    const source = await this.sendingSource(wallet);
 
     const order = await provider.placeSell({
       customer: { userId, email: user.email, name: verifiedName },
       orderReference,
       token,
-      chain: chain.slug,
+      chain: chainKey,
       currency,
       cryptoAmount: sellAmount,
       payoutAccount,
@@ -1830,10 +1838,10 @@ export class CryptoService {
     }
 
     const gross = await this.grossUpSale(
+      source,
       wallet,
       sellAmount,
       token,
-      chain.slug,
       order.depositAddress,
       heldAsset.decimals,
     );
@@ -1853,7 +1861,7 @@ export class CryptoService {
           insufficientMessage: `Insufficient balance to cover ${decimalString(sellAmount)} ${token} and the ${decimalString(gross.fee)} ${token} network fee`,
         },
         gross.send,
-        providerAccount,
+        source.accountRef,
         (tx, withdrawal) =>
           tx.cryptoTradeTransaction.create({
             data: this.saleTradeData({
@@ -1897,11 +1905,10 @@ export class CryptoService {
     await this.sendRecordedWithdrawal({
       withdrawal,
       wallet,
-      providerAccount,
+      source,
       address: order.depositAddress,
       amount: gross.send,
       tokenSymbol: token,
-      blockchain: chain.slug,
     });
 
     await logUserActivity(this.prisma, {
@@ -2097,46 +2104,45 @@ export class CryptoService {
   }
 
   /**
-   * The amount to send so that Quidax receives exactly `sellAmount` (grossUpForNetworkFee). OpenXSwitch is asked for the
+   * The amount to send so that Quidax receives exactly `sellAmount` (grossUpForNetworkFee). The company is asked for the
    * fee twice: for the amount, then for the grossed-up amount actually sent; the two must agree, so the fee added is the
    * fee charged on exactly what is sent. Any refusal is before anything is held or sent.
    */
   private async grossUpSale(
+    source: SendingSource,
     wallet: CryptoWallet,
     sellAmount: Prisma.Decimal,
     token: string,
-    blockchain: string,
     address: string,
     decimals: number,
   ): Promise<{ send: Prisma.Decimal; fee: Prisma.Decimal }> {
     const quote = async (amount: Prisma.Decimal) => {
-      let estimate: OpenXSwitchFeeEstimate;
-      try {
-        estimate = await this.openXSwitchLib.estimateWithdrawFee({
-          walletId: wallet.walletId,
-          amount: decimalString(amount),
-          address,
-          tokenSymbol: token,
-          blockchain,
-        });
-      } catch (error) {
+      const estimate = await source.provider.estimateSend({
+        walletId: wallet.walletId,
+        amount: decimalString(amount),
+        address,
+        token,
+        chain: source.chain,
+      });
+      if (estimate.kind === 'unavailable') {
         this.logger.warn(
-          `Sale fee estimate unavailable: ${redactForLog(error)}`,
+          `Sale fee estimate unavailable: ${redactForLog(estimate.error)}`,
         );
         throw new ServiceUnavailableException(
           'We cannot get the network fee right now. Please try again shortly.',
         );
       }
+      assertRecipientPays(estimate.bearer);
       const grossed = grossUpForNetworkFee({
         amount: sellAmount,
-        fee: estimate?.fee,
-        feeToken: estimate?.token,
+        fee: estimate.fee,
+        feeToken: estimate.feeToken,
         token,
         decimals,
       });
       if (grossed.kind === 'refused') {
         this.logger.error(
-          `Sale refused: network fee ${grossed.reason} (fee=${String(estimate?.fee)} token=${String(estimate?.token)})`,
+          `Sale refused: network fee ${grossed.reason} (fee=${String(estimate.fee)} token=${String(estimate.feeToken)})`,
         );
         throw new BadRequestException(
           grossed.reason === 'fee-token-differs'
@@ -2336,14 +2342,14 @@ export class CryptoService {
   }
 
   /**
-   * M-2: rows store the chain's slug; the app shows a name. Display names from OpenXSwitch's list, as a lookup that never
+   * M-2: rows store the chain's slug; the app shows a name. Display names from the offered list, as a lookup that never
    * fails: with no list, or a chain it does not resolve, the stored text is the name. One list read, then O(1) per row.
    * B2.5 N-3: every caller passes a stored chain (a balance line's, a crypto transaction's), so it is looked up as one
    * (lookupStoredChain): the stored "bsc" is the listed slug "BSC" even where another chain is NAMED "bsc".
    */
   private async chainDisplayNames(): Promise<(stored: string) => string> {
-    const index: ChainIndex | null = await this.chains
-      .snapshot()
+    const index: ChainIndex | null = await this.offeredChains()
+      .then((chains) => chains.snapshot())
       .catch((error: unknown) => {
         this.logger.warn(
           `Chain names unavailable for history, showing slugs: ${redactForLog(error)}`,
@@ -2677,27 +2683,6 @@ function isTransactionStatus(value: string): value is TransactionStatus {
   return TRANSACTION_STATUSES.has(value);
 }
 
-/**
- * The provider error reaches us either as `{ message: string }` or wrapped as
- * `{ message: { message: string } }`; anything else gets the generic text.
- */
-function feeEstimateErrorMessage(error: unknown): string | null {
-  if (typeof error !== 'object' || error === null || !('message' in error)) {
-    return null;
-  }
-  const { message } = error;
-  if (typeof message === 'string') return message || null;
-  if (
-    typeof message === 'object' &&
-    message !== null &&
-    'message' in message &&
-    typeof message.message === 'string'
-  ) {
-    return message.message || null;
-  }
-  return null;
-}
-
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -2741,6 +2726,14 @@ function flowTotals(rows: FlowRow[]): Record<string, FlowTotal> {
   }
   return out;
 }
+
+/** What sendRecordedWithdrawal needs to know about the sending side, settled before anything is held. */
+type SendingSource = {
+  provider: WalletProvider;
+  accountRef: string;
+  /** The company's own name for the wallet's chain. */
+  chain: string;
+};
 
 /** A wallet as the app has always been given it: who holds it and which of several it is are ours to know. */
 const toWalletResponse = (wallet: CryptoWallet) => ({
