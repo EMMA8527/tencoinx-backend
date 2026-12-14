@@ -28,7 +28,7 @@ function normaliser() {
     }
     return seen.get(key);
   };
-  const PATTERN = /(tcx-(?:buy|sell)-[0-9a-f]{32})|([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})|(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)|(CWD-[0-9A-Z]+-[0-9A-Z]+)|(\bT[0-9a-f]{32}\b)/g;
+  const PATTERN = /(tcx-(?:buy|sell)-[0-9a-f]{32})|([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})|(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)|(CWD-[0-9A-Z]+-[0-9A-Z]+)|(\b(?:T|0x)[0-9a-f]{32}\b)/g;
   const text = (raw) => raw.replace(PATTERN, (match, ref, uuid, time, withdrawal) => {
     if (ref) return number(ref.slice(0, ref.lastIndexOf('-')), ref);
     if (uuid) return number('uuid', uuid);
@@ -130,7 +130,7 @@ async function recordQuidaxTrading(h) {
     // Quotes and buys.
     await step('buy quote places an order', () => buyQuote(5000));
     await step('the same buy quote again is reused', () => buyQuote(5000));
-    const wallet = await prisma.cryptoWallet.findUniqueOrThrow({ where: { userId_chain: { userId: who.userId, chain: 'tron' } } });
+    const wallet = await prisma.cryptoWallet.findFirstOrThrow({ where: { userId: who.userId, chain: 'tron' } });
     await prisma.cryptoWalletAsset.create({ data: { userId: who.userId, cryptoWalletId: wallet.id, ticker: 'USDT-tron', tokenName: 'Tether', tokenSymbol: 'USDT', chain: 'tron', decimals: 6, balance: '1000', balanceAsOf: new Date('2026-01-01T00:00:00Z') } });
     const key = randomUUID();
     const quoted = await step('buy on the stored quote', () => buy(5000, { idempotencyKey: key }));
@@ -232,4 +232,4 @@ async function recordQuidaxTrading(h) {
   }
 }
 
-module.exports = { recordQuidaxTrading };
+module.exports = { recordQuidaxTrading, normaliser };

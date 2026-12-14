@@ -52,15 +52,15 @@ const TABLES: Record<TransactionKind, Prisma.Sql> = {
 /** Columns a person may be holding a number from, each indexed. */
 const SEARCHED: Record<TransactionKind, readonly Prisma.Sql[]> = {
   FIAT: [Prisma.sql`t.reference`, Prisma.sql`t.transaction_group_id`],
-  CRYPTO: [
-    Prisma.sql`t.reference`,
-    Prisma.sql`t.provider_transaction_id`,
-    Prisma.sql`t.hash`,
-  ],
+  CRYPTO: [Prisma.sql`t.reference`, Prisma.sql`t.hash`],
   TRADE: [Prisma.sql`t.reference`, Prisma.sql`t.sequence_id`],
 };
-/** The (provider, provider_transaction_id) index needs the provider too; these are the two that are ever written. */
-const FIAT_PROVIDERS = ['flutterWave', 'TENCOINX'];
+/** The (provider, provider_transaction_id) indexes need the provider too; these are all that are ever written. */
+const PROVIDERS: Record<TransactionKind, Prisma.Sql | null> = {
+  FIAT: Prisma.sql`ARRAY['flutterWave', 'TENCOINX']`,
+  CRYPTO: Prisma.sql`enum_range(NULL::"WalletProviderId")`,
+  TRADE: null,
+};
 
 type Found = Cursor & { kind: TransactionKind };
 type TimelineStep = { at: Date; label: string; detail: string | null };
@@ -456,6 +456,7 @@ function filtersFor(
   }
   if (query.search !== undefined) {
     const { search } = query;
+    const providers = PROVIDERS[kind];
     const texts = [
       ...new Set([search, search.toUpperCase(), search.toLowerCase()]),
     ];
@@ -465,9 +466,9 @@ function filtersFor(
           ...SEARCHED[kind].map(
             (column) => Prisma.sql`${column} = ANY(${texts}::text[])`,
           ),
-          ...(kind === 'FIAT'
+          ...(providers
             ? [
-                Prisma.sql`(t.provider = ANY(${FIAT_PROVIDERS}::text[]) AND t.provider_transaction_id = ANY(${texts}::text[]))`,
+                Prisma.sql`(t.provider = ANY(${providers}) AND t.provider_transaction_id = ANY(${texts}::text[]))`,
               ]
             : []),
           ...(UUID.test(search) ? [Prisma.sql`t.id = ${search}::uuid`] : []),

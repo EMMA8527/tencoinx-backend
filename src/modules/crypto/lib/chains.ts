@@ -1,8 +1,45 @@
 /**
  * Chain names as we store and compare them (B74, B83). A wallet's CryptoWallet.chain is the trimmed lower-case form of
  * the chain's OpenXSwitch slug (OpenXSwitchChains resolves a name or slug to it), so the unique (user_id, chain) index
- * stops a second wallet for one chain however the app spells it.
+ * on active wallets stops a second one for one chain however the app spells it.
  */
+
+/**
+ * Our chains, whoever holds the wallet (D-036), each with the other spellings a stored chain may have: OpenXSwitch lists
+ * some chains under their coin. Every company's own names, and every trading company's networks, are mapped from these,
+ * so a chain is added here first. A stored chain that is not here still receives and sends; it is only not traded.
+ */
+const CHAINS = {
+  bitcoin: ['btc'],
+  ethereum: ['eth'],
+  bsc: ['bnb_smart_chain'],
+  tron: ['trx'],
+  polygon: ['matic'],
+  solana: ['sol'],
+  base: [],
+  avalanche: ['avax'],
+  ton: [],
+  celo: [],
+} as const satisfies Record<string, readonly string[]>;
+
+export type ChainSlug = keyof typeof CHAINS;
+
+const isChainSlug = (value: string): value is ChainSlug =>
+  Object.hasOwn(CHAINS, value);
+
+export const CHAIN_SLUGS: readonly ChainSlug[] =
+  Object.keys(CHAINS).filter(isChainSlug);
+
+const CHAIN_BY_SPELLING: ReadonlyMap<string, ChainSlug> = new Map(
+  CHAIN_SLUGS.flatMap((slug) =>
+    [slug, ...CHAINS[slug]].map((spelling) => [spelling, slug] as const),
+  ),
+);
+
+/** Our chain for a stored one, in any case; null when it is not in the table, which is never a guess. Pure, O(1). */
+export function knownChain(chain: string): ChainSlug | null {
+  return CHAIN_BY_SPELLING.get(canonicalChain(chain)) ?? null;
+}
 
 /**
  * L4: a chain as clients send it, an OpenXSwitch chain's `name` or `slug` ("BNB Smart Chain (BEP20)", "tron"). What

@@ -1,11 +1,11 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { Prisma, type WalletProviderId } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { decimalString, fiatString } from '../../../utils/decimal.util';
 import { CRYPTO_TX_STATUS } from '../../crypto/lib/crypto-wallet-lock';
+import { WALLET_PROVIDER_NAMES } from '../../crypto/lib/wallet-provider-keys';
 import { customerSearch } from '../customers/customer-search';
 import { allOf } from '../shared/list.dto';
-import { walletCompany } from '../shared/wallet-company';
 import type { AdminWalletsQueryDto } from './admin-wallets.dto';
 
 /**
@@ -81,22 +81,24 @@ export class AdminWalletsService {
           {
             token: string;
             network: string;
+            provider: WalletProviderId;
             customers: number;
             total: Prisma.Decimal;
             held: Prisma.Decimal;
           }[]
         >`
           WITH held AS (
-            SELECT upper(t.token_symbol) AS token, w.chain AS network, sum(t.amount) AS held
+            SELECT upper(t.token_symbol) AS token, w.chain AS network, w.provider, sum(t.amount) AS held
             FROM (SELECT t.token_symbol, t.crypto_wallet_id, t.amount FROM ${CRYPTO_HELD}) t
-            JOIN crypto_wallets w ON w.id = t.crypto_wallet_id GROUP BY 1, 2),
+            JOIN crypto_wallets w ON w.id = t.crypto_wallet_id GROUP BY 1, 2, 3),
           balances AS (
-            SELECT token_symbol AS token, chain AS network,
-              count(DISTINCT user_id) FILTER (WHERE balance > 0)::int AS customers, sum(balance) AS total
-            FROM crypto_wallet_balances GROUP BY 1, 2)
-          SELECT token, network, coalesce(b.customers, 0) AS customers, coalesce(b.total, 0) AS total,
+            SELECT b.token_symbol AS token, b.chain AS network, w.provider,
+              count(DISTINCT b.user_id) FILTER (WHERE b.balance > 0)::int AS customers, sum(b.balance) AS total
+            FROM crypto_wallet_balances b JOIN crypto_wallets w ON w.id = b.crypto_wallet_id GROUP BY 1, 2, 3)
+          SELECT token, network, provider, coalesce(b.customers, 0) AS customers, coalesce(b.total, 0) AS total,
             coalesce(h.held, 0) AS held
-          FROM balances b FULL JOIN held h USING (token, network) ORDER BY token, network`;
+          FROM balances b FULL JOIN held h USING (token, network, provider)
+          ORDER BY token, network, provider`;
         return {
           fiat: fiat.map((row) => ({
             ...row,
@@ -106,7 +108,7 @@ export class AdminWalletsService {
           crypto: crypto.map((row) => ({
             token: row.token,
             network: row.network,
-            provider: walletCompany(),
+            provider: WALLET_PROVIDER_NAMES[row.provider],
             customers: row.customers,
             total: decimalString(row.total),
             held: decimalString(row.held),
@@ -203,13 +205,15 @@ export class AdminWalletsService {
         username: string | null;
         token: string;
         chain: string;
+        provider: WalletProviderId;
         balance: Prisma.Decimal;
         at: Date;
       }[]
     >`
       SELECT b.id, b.crypto_wallet_id AS "walletId", u.id AS "userId", u.full_name AS "fullName", u.username,
-        b.token_symbol AS token, b.chain, b.balance, coalesce(b.balance_as_of, b.updated_at, b.created_at) AS at
+        b.token_symbol AS token, b.chain, w.provider, b.balance, coalesce(b.balance_as_of, b.updated_at, b.created_at) AS at
       FROM crypto_wallet_balances b JOIN users u ON u.id = b.user_id
+        JOIN crypto_wallets w ON w.id = b.crypto_wallet_id
       WHERE ${allOf([
         Prisma.sql`b.balance > 0`,
         ...(after
@@ -238,7 +242,7 @@ export class AdminWalletsService {
           customer: personOf(row),
           currency: row.token,
           network: row.chain,
-          provider: walletCompany(),
+          provider: WALLET_PROVIDER_NAMES[row.provider],
           balance: decimalString(row.balance),
           locked: decimalString(
             locked.get(`${row.walletId}:${row.token}`) ?? new Prisma.Decimal(0),

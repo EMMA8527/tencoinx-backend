@@ -400,7 +400,7 @@ async function quidaxGhanaChecks(h) {
     const bank = await account({ methodType: 'BANK_TRANSFER', accountNumber: '1400001234567', bankName: 'Absa Bank Ghana Limited', bankCode: '0004' });
     const stranger = await account({ methodType: 'MOBILE_MONEY', accountNumber: '233209999999', bankName: 'VODAFONE', bankCode: 'VOD', phonePrefix: '+233' });
     fake.names.set('0209999999', 'Someone Else');
-    const wallet = await prisma.cryptoWallet.findUniqueOrThrow({ where: { userId_chain: { userId: ama.userId, chain: 'tron' } } });
+    const wallet = await prisma.cryptoWallet.findFirstOrThrow({ where: { userId: ama.userId, chain: 'tron' } });
     await prisma.cryptoWalletAsset.create({ data: { userId: ama.userId, cryptoWalletId: wallet.id, ticker: 'USDT-tron', tokenName: 'Tether', tokenSymbol: 'USDT', chain: 'tron', decimals: 6, balance: '1000', balanceAsOf: new Date() } });
     const attaches = () => fake.calls.filter((c) => /\/bank_account$/.test(c.url)).map((c) => c.body);
     const toMomo = await sell();

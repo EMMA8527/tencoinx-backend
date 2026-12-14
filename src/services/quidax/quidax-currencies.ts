@@ -15,7 +15,7 @@ export interface QuidaxCurrency {
   /** Ways to pay for a buy, and ways a sale is paid out. The first is used when a request names none. */
   readonly payIn: readonly [PaymentMethodType, ...PaymentMethodType[]];
   readonly payOut: readonly [PaymentMethodType, ...PaymentMethodType[]];
-  /** Coins and networks, or null to leave them to our asset list and OPENXSWITCH_NETWORKS, as Nigeria always has. */
+  /** Coins and networks, or null to leave them to our asset list and QuidaxService's networks, as Nigeria always has. */
   readonly buyCoins: ReadonlySet<string> | null;
   readonly sellCoins: ReadonlySet<string> | null;
   readonly networks: ReadonlySet<QuidaxNetwork> | null;

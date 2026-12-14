@@ -13,6 +13,7 @@ import {
 import type { VerifiedName } from '../../utils/name-match.util';
 import { redactForLog } from '../../utils/text.util';
 import { ApiKeyService } from '../api-key/api-key.service';
+import { knownChain, type ChainSlug } from '../../modules/crypto/lib/chains';
 import { HttpClient } from '../http-client';
 import {
   type QuidaxCurrency,
@@ -45,24 +46,18 @@ import {
 
 const QUIDAX_BASE_URL = 'https://ramp-be.quidax.io';
 
-const OPENXSWITCH_NETWORKS: Record<string, QuidaxNetwork> = {
-  ETH: QuidaxNetwork.ERC20,
-  ETHEREUM: QuidaxNetwork.ERC20,
-  BSC: QuidaxNetwork.BEP20,
-  BNB_SMART_CHAIN: QuidaxNetwork.BEP20,
-  TRON: QuidaxNetwork.TRC20,
-  TRX: QuidaxNetwork.TRC20,
-  POLYGON: QuidaxNetwork.POLYGON,
-  MATIC: QuidaxNetwork.POLYGON,
-  SOL: QuidaxNetwork.SOLANA,
-  SOLANA: QuidaxNetwork.SOLANA,
-  BTC: QuidaxNetwork.BITCOIN,
-  BITCOIN: QuidaxNetwork.BITCOIN,
-  BASE: QuidaxNetwork.BASE,
-  AVAX: QuidaxNetwork.AVALANCHE,
-  AVALANCHE: QuidaxNetwork.AVALANCHE,
-  TON: QuidaxNetwork.TON,
-  CELO: QuidaxNetwork.CELO,
+/** Quidax's network for each of our chains. */
+const QUIDAX_NETWORKS: Record<ChainSlug, QuidaxNetwork> = {
+  ethereum: QuidaxNetwork.ERC20,
+  bsc: QuidaxNetwork.BEP20,
+  tron: QuidaxNetwork.TRC20,
+  polygon: QuidaxNetwork.POLYGON,
+  solana: QuidaxNetwork.SOLANA,
+  bitcoin: QuidaxNetwork.BITCOIN,
+  base: QuidaxNetwork.BASE,
+  avalanche: QuidaxNetwork.AVALANCHE,
+  ton: QuidaxNetwork.TON,
+  celo: QuidaxNetwork.CELO,
 };
 
 interface QuidaxConfig {
@@ -140,13 +135,13 @@ export class QuidaxService {
   constructor(private readonly apiKeyService: ApiKeyService) {}
 
   resolveNetwork(blockchain: string): QuidaxNetwork {
-    const network = OPENXSWITCH_NETWORKS[blockchain.trim().toUpperCase()];
-    if (!network) {
+    const chain = knownChain(blockchain);
+    if (!chain) {
       throw new BadRequestException(
         `The ${blockchain} network is not supported by Quidax`,
       );
     }
-    return network;
+    return QUIDAX_NETWORKS[chain];
   }
 
   /** `amount` is the exact fiat amount as a plain decimal string, never a float (B168). */
