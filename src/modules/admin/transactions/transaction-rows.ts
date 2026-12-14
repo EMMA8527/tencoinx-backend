@@ -6,7 +6,7 @@ import {
   TransactionType,
 } from '@prisma/client';
 import { decimalString } from '../../../utils/decimal.util';
-import { getBlockExplorerUrl } from '../../crypto/utils/crypto-transaction-history.util';
+import { explorerTxUrl } from '../../crypto/lib/chains';
 import { WALLET_PROVIDER_NAMES } from '../../crypto/lib/wallet-provider-keys';
 import type { TransactionKind } from './admin-transactions.dto';
 
@@ -154,14 +154,11 @@ export function tradeRow(row: TradeRow): TransactionRow {
   };
 }
 
-const ETHERSCAN = 'https://etherscan.io/';
-
 /**
- * The transfer on its chain's own explorer. getBlockExplorerUrl answers with Ethereum's for a chain it does not know, where
- * the transfer is not: null then. A hash that is not plain letters and digits is never put in a link.
+ * The transfer on its chain's own explorer; null for a chain we have none for. A hash that is not plain letters and digits
+ * is never put in a link.
  */
 export function explorerUrl(chain: string, hash: string | null): string | null {
   if (!hash || !/^[A-Za-z0-9]{16,128}$/.test(hash)) return null;
-  const url = getBlockExplorerUrl(chain, hash);
-  return url?.startsWith(ETHERSCAN) && !/^eth/i.test(chain) ? null : url;
+  return explorerTxUrl(chain, hash);
 }

@@ -28,8 +28,11 @@ import { OpenXSwitchChains } from './openxswitch-chains';
 import { OpenXSwitchClient } from './openxswitch-client';
 import {
   createdAtOf,
+  isNewestFirst,
+  pageFingerprint,
   parseApiTokenBalances,
   parseApiTransaction,
+  unreadableItem,
 } from './openxswitch-transaction';
 
 const INCOMING_PAGE_LIMIT = 100;
@@ -55,6 +58,9 @@ export class OpenXSwitchProvider implements WalletProvider {
       blockchain: request.chain,
       idempotencyKey: request.idempotencyKey,
     });
+    if (!made?.id || !made.address) {
+      throw new Error('OpenXSwitch answered without a wallet id or address');
+    }
     return {
       walletId: made.id,
       address: made.address,
@@ -92,7 +98,7 @@ export class OpenXSwitchProvider implements WalletProvider {
         feeToken: estimate?.token ?? null,
       };
     } catch (error: unknown) {
-      return { kind: 'unavailable', reason: errorText(error), error };
+      return { kind: 'unavailable', reason: refusalForCustomer(error), error };
     }
   }
 
@@ -216,23 +222,29 @@ export class OpenXSwitchProvider implements WalletProvider {
   }
 
   /**
-   * GET /v2/transactions/list has no time filter, so pages are read newest first until one holds only transactions older
-   * than `since`. An undated item never ends the reading, so it costs requests and not deposits. Throws on a body that is
-   * not a page, or is another page than the one asked for.
+   * GET /v2/transactions/list. Its documentation gives no time filter, and says pages are newest first; nobody has seen
+   * that yet, so it is not relied on:
+   * - the reading ends at an empty page, or at a page that holds only transactions older than `since` AND is itself newest
+   *   first. A list in any other order, or without dates, is read to its end: slower, never short;
+   * - a page number other than the one asked for, or the same page as the one before, means our paging is ignored and the
+   *   rest of the list cannot be had: that throws. The cursor carries the last page's fingerprint, so it is noticed
+   *   across runs too. Exactly a page of new deposits between two requests looks the same; that throws as well, and the
+   *   caller reads again from the top.
+   * A page shorter than asked for, or a total it reports, never ends the reading.
    */
   async listIncoming({
     since,
     cursor,
   }: ListIncomingQuery): Promise<IncomingPage> {
-    const pageNo = cursor === null ? 1 : Number(cursor);
+    const { pageNo, previous } = readCursor(cursor);
     const body = asRecord(
       await this.client.listIncomingTransactions({
         pageNo,
         pageLimit: INCOMING_PAGE_LIMIT,
       }),
     );
-    const items: unknown = body?.data;
-    if (!Array.isArray(items)) {
+    const listed: unknown = body?.data;
+    if (!Array.isArray(listed)) {
       throw new Error('OpenXSwitch returned no incoming transactions list');
     }
     if (body?.pageNo !== undefined && Number(body.pageNo) !== pageNo) {
@@ -240,31 +252,60 @@ export class OpenXSwitchProvider implements WalletProvider {
         `OpenXSwitch answered another page when asked for page ${pageNo}`,
       );
     }
-    const transactions: WalletTransaction[] = [];
-    let unreadable = 0;
-    let reachedOlder = items.length > 0;
-    for (const item of items as unknown[]) {
-      const createdAt = createdAtOf(item);
-      const isOlder = createdAt !== null && createdAt < since;
-      if (!isOlder) reachedOlder = false;
-      const transaction = parseApiTransaction(item);
-      if (!transaction) unreadable += 1;
-      else if (!isOlder && !transaction.outgoing)
-        transactions.push(transaction);
+    const items = listed as unknown[];
+    if (items.length === 0) {
+      return { transactions: [], unreadable: [], next: null };
     }
-    // The end is an empty page: no page count or size it reports is trusted to end a search for missed money.
-    const isLast = items.length === 0 || reachedOlder;
-    return {
-      transactions,
-      unreadable,
-      next: isLast ? null : String(pageNo + 1),
+    const fingerprint = pageFingerprint(items);
+    if (fingerprint === previous) {
+      throw new Error(
+        `OpenXSwitch answered page ${pageNo} with the page before it: it ignores our paging`,
+      );
+    }
+
+    const page: Pick<IncomingPage, 'transactions' | 'unreadable'> = {
+      transactions: [],
+      unreadable: [],
     };
+    let allOlder = true;
+    for (const item of items) {
+      const createdAt = createdAtOf(item);
+      if (createdAt !== null && createdAt < since) continue;
+      allOlder = false;
+      const transaction = parseApiTransaction(item);
+      if (!transaction) page.unreadable.push(unreadableItem(item));
+      else if (!transaction.outgoing) page.transactions.push(transaction);
+    }
+    const isLast = allOlder && isNewestFirst(items);
+    return { ...page, next: isLast ? null : `${pageNo + 1}:${fingerprint}` };
   }
+}
+
+/** listIncoming's cursor: "<page to read>:<fingerprint of the page before>"; null is the first page. */
+function readCursor(cursor: string | null): {
+  pageNo: number;
+  previous: string | null;
+} {
+  if (cursor === null) return { pageNo: 1, previous: null };
+  const match = /^([1-9]\d{0,8}):([0-9a-f]{16})$/.exec(cursor);
+  if (!match) throw new Error('Not a cursor of the OpenXSwitch deposit list');
+  return { pageNo: Number(match[1]), previous: match[2] };
 }
 
 /** HttpClient rejects with { status, message }, where message is the response body, or a text when there was none. */
 function errorParts(error: unknown): { status?: number; message?: unknown } {
   return asRecord(error) ?? {};
+}
+
+/** OpenXSwitch's own words for what the customer asked (a 400 or 422 it answered itself); null for anything else. */
+function refusalForCustomer(error: unknown): string | null {
+  const { status, message: body } = errorParts(error);
+  const reason = asRecord(body)?.message;
+  return (status === 400 || status === 422) &&
+    typeof reason === 'string' &&
+    reason
+    ? reason
+    : null;
 }
 
 /** The error to show when OpenXSwitch definitely refused the withdrawal; null when the result is unclear. */
@@ -276,25 +317,11 @@ function withdrawalRefusal(error: unknown): ProviderRejectedException | null {
   if (!isDefiniteRefusal(status) || (!isProviderAnswer && status !== 429)) {
     return null;
   }
-
   // Other statuses are about our account or API key, which is not the customer's business.
-  const reason = isProviderAnswer
-    ? (body as { message?: unknown }).message
-    : undefined;
-  const canShow =
-    (status === 400 || status === 422) && typeof reason === 'string';
   return new ProviderRejectedException(
-    canShow
-      ? reason
-      : 'Unable to process this withdrawal. Please try again later.',
+    refusalForCustomer(error) ??
+      'Unable to process this withdrawal. Please try again later.',
   );
-}
-
-/** OpenXSwitch's own words in an error, or null. */
-function errorText(error: unknown): string | null {
-  const { message } = errorParts(error);
-  const text = asRecord(message)?.message ?? message;
-  return typeof text === 'string' && text ? text : null;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {

@@ -1,6 +1,11 @@
+import { createHash } from 'crypto';
 import { Prisma } from '@prisma/client';
 import { parseDecimal } from '../../../../utils/decimal.util';
-import type { TokenBalance, WalletTransaction } from '../wallet-provider';
+import type {
+  TokenBalance,
+  UnreadableItem,
+  WalletTransaction,
+} from '../wallet-provider';
 import { classifyOpenXSwitchStatus } from './openxswitch-status';
 
 type Json = Record<string, unknown>;
@@ -78,6 +83,7 @@ export function parseApiTransaction(value: unknown): WalletTransaction | null {
     note: text(tx.note),
     txHash: text(tx.txHash),
     confirmation: text(tx.confirmation),
+    createdAt: createdAtOf(tx),
     confirmedAt: date(tx.confirmedAt),
     raw: tx,
   };
@@ -104,3 +110,27 @@ export function parseApiTokenBalances(value: unknown): TokenBalance[] {
 /** When OpenXSwitch made a transaction; null when it does not say. */
 export const createdAtOf = (value: unknown): Date | null =>
   date(asRecord(value)?.createdAt);
+
+const sha256 = (value: string) =>
+  createHash('sha256').update(value).digest('hex');
+
+/** A listed item parseApiTransaction could not read. */
+export const unreadableItem = (value: unknown): UnreadableItem => ({
+  id: text(asRecord(value)?.id),
+  fingerprint: sha256(JSON.stringify(value) ?? 'undefined'),
+});
+
+/** Which transactions a page holds, in order. Two pages with the same one are the same page. */
+export const pageFingerprint = (items: readonly unknown[]): string =>
+  sha256(
+    JSON.stringify(items.map((item) => text(asRecord(item)?.id) ?? item)),
+  ).slice(0, 16);
+
+/** Whether a page is in the order newest first, and shows it: every item dated, none after a newer one, two dates at least. */
+export function isNewestFirst(items: readonly unknown[]): boolean {
+  const times = items.map((item) => createdAtOf(item)?.getTime() ?? NaN);
+  return (
+    times.every((time, i) => (i === 0 ? time > 0 : time <= times[i - 1])) &&
+    times[0] > times[times.length - 1]
+  );
+}

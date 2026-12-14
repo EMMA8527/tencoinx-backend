@@ -1155,6 +1155,71 @@ model PendingCharge {
   @@map("pending_charges")
 }
 
+enum MissingDepositStatus {
+  /// Listed by the wallet company, not settled here yet: looked at again when due.
+  OPEN
+  /// Settled: by its webhook in the meantime, or by the check.
+  CREDITED
+  /// The company says it failed: nothing arrived. Opened again if the company later lists it as a success.
+  FAILED
+  /// Verified, but for a person to settle: it is in unmatched_deposits.
+  PARKED
+  /// Its verified wallet is not a customer's.
+  NOT_OURS
+  /// The check could not finish it: a person must look. It is still looked at, slowly, and closes itself if that works.
+  NEEDS_REVIEW
+}
+
+/// B302: how far the check for missed crypto deposits has read a wallet company's list. One row per company account, because
+/// another account has other deposits. Everything that was in the company's list at `checked_through` is either settled or
+/// has a row in missing_wallet_deposits. The pass_* columns are the pass under way, so a run that stops
+/// is carried on by the next one. Written only by modules/reconciliation/wallet-deposit-check.service.ts.
+model WalletDepositScan {
+  provider        WalletProviderId
+  // openxswitch-account.ts: says which account, and nothing about its key.
+  accountRef      String           @map("account_ref")
+  checkedThrough  DateTime         @map("checked_through") @db.Timestamptz
+  passStartedAt   DateTime?        @map("pass_started_at") @db.Timestamptz
+  passSince       DateTime?        @map("pass_since") @db.Timestamptz
+  // The adapter's own text; null on a pass's first page.
+  passCursor      String?          @map("pass_cursor")
+  lastCompletedAt DateTime?        @map("last_completed_at") @db.Timestamptz
+  createdAt       DateTime         @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime?        @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@id([provider, accountRef])
+  @@map("wallet_deposit_scans")
+}
+
+/// B302: a deposit a wallet company lists that was not settled here when we read the list. Only its id is kept: every fact is
+/// fetched again when it is settled, through the webhook's own path (wallet-events.ts). Nothing here is ever credited from.
+/// Hand-written CHECK missing_wallet_deposits_closed_check: a closed row is never due.
+model MissingWalletDeposit {
+  id                    String               @id @default(uuid(7)) @db.Uuid
+  provider              WalletProviderId
+  accountRef            String               @map("account_ref")
+  // "unreadable:<hash>" for an item the company listed without a readable id.
+  providerTransactionId String               @map("provider_transaction_id")
+  status                MissingDepositStatus @default(OPEN)
+  // When the company says it was made; null when it does not say.
+  listedAt              DateTime?            @map("listed_at") @db.Timestamptz
+  // What the last look found, for the person reviewing.
+  lastResult            String               @map("last_result")
+  attempts              Int                  @default(0)
+  // Null when there is nothing to look up.
+  nextLookAt            DateTime?            @map("next_look_at") @db.Timestamptz
+  closedAt              DateTime?            @map("closed_at") @db.Timestamptz
+  createdAt             DateTime             @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt             DateTime?            @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@unique([provider, providerTransactionId])
+  // The rows that are due.
+  @@index([provider, nextLookAt, id])
+  // The ones waiting for a person.
+  @@index([status, createdAt])
+  @@map("missing_wallet_deposits")
+}
+
 /// Webhook deliveries already handled, so a replay is answered without calling the provider again (B70: Quidax asks
 /// for event + data.public_id). Written only after the event was handled, so a delivery that failed is never skipped.
 /// Correctness never rests on this table: every state change is claim-once on its own row.

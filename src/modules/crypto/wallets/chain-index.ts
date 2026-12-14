@@ -197,3 +197,35 @@ export function companyChain(index: ChainIndex, stored: string): string {
   const listed = lookupStoredChain(index, stored);
   return listed.kind === 'found' ? listed.chain.slug : stored;
 }
+
+export type TradeChain =
+  /** The request names a listed chain the asset is configured on; `configured` is how the asset writes it. */
+  | { kind: 'found'; chain: ChainIdentity; configured: string }
+  /** The request names more than one listed chain. */
+  | { kind: 'ambiguous' }
+  /** The request names no listed chain. */
+  | { kind: 'unknown' }
+  /** The request names a listed chain, but none of the asset's networks resolves to it. */
+  | { kind: 'not-tradeable' };
+
+/**
+ * B95: the chain a trade is on, by the B2.x chain rules, under ONE list snapshot: the same for a quote, a buy and a sale.
+ * The request is looked up like any client text (lookupChain), each configured network of the asset the same way, and the
+ * trade may go ahead only on a configured network that resolves to the same slug. A configured network that is ambiguous
+ * or not listed never matches anything, so a misconfigured network is a clean refusal, not a guess. Pure, O(configured).
+ */
+export function resolveTradeChain(
+  index: ChainIndex,
+  configured: readonly string[],
+  requested: string,
+): TradeChain {
+  const wanted = lookupChain(index, requested);
+  if (wanted.kind !== 'found') return wanted;
+  const match = configured.find((network) => {
+    const found = lookupChain(index, network);
+    return found.kind === 'found' && found.chain.slug === wanted.chain.slug;
+  });
+  return match === undefined
+    ? { kind: 'not-tradeable' }
+    : { ...wanted, configured: match };
+}

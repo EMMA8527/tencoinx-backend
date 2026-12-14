@@ -36,6 +36,11 @@ export class WalletProviders {
     return this.byId.get(id) ?? null;
   }
 
+  /** Every company of this build. */
+  all(): WalletProvider[] {
+    return [...this.byId.values()];
+  }
+
   /** The company that holds a wallet or sent a transaction; 503 (logged) when this build does not have it. */
   require(id: WalletProviderId): WalletProvider {
     const provider = this.find(id);

@@ -140,6 +140,35 @@ export function reconcileConfig() {
 }
 
 /**
+ * B302: the check for crypto deposits whose webhook never came (modules/reconciliation/wallet-deposit-check.service.ts).
+ * How long it waits for a webhook, how it backs off and when it calls a person are the reconciler's (reconcileConfig).
+ */
+export function walletDepositCheckConfig() {
+  const start = process.env.WALLET_DEPOSIT_CHECK_START?.trim();
+  const startAt = start ? new Date(start) : null;
+  return {
+    /** Off: no company is asked and nothing moves. Turned on again, it reads everything it has not read. */
+    enabled: flagFromEnv('WALLET_DEPOSIT_CHECK_ENABLED', true),
+    intervalMs:
+      positiveIntFromEnv('WALLET_DEPOSIT_CHECK_INTERVAL_MINUTES', 10) *
+      MINUTE_MS,
+    /**
+     * Where the first reading of an account starts. Null: when our first wallet at that company was made, before which no
+     * customer could have received anything. `invalid` is a text that is no date, or one to come.
+     */
+    startAt:
+      startAt && !(startAt.getTime() <= Date.now())
+        ? ('invalid' as const)
+        : startAt,
+    /** Each reading goes back this far before the last one: for clocks that differ and deposits listed late. */
+    overlapMs:
+      positiveIntFromEnv('WALLET_DEPOSIT_CHECK_OVERLAP_HOURS', 24) * HOUR_MS,
+    /** Pages read per company and run. A reading that needs more goes on in the next run. */
+    maxPagesPerRun: positiveIntFromEnv('WALLET_DEPOSIT_CHECK_MAX_PAGES', 50),
+  };
+}
+
+/**
  * YC2: which Yellow Card this process may call, `sandbox` or `production`; '' when not set, and then it calls neither. Set
  * `production` only on a server whose outgoing addresses are on Yellow Card's whitelist (yellowcard-environment.ts).
  */

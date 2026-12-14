@@ -271,6 +271,7 @@ Object.assign(process.env, {
   PIN_MAX_CONCURRENT_CHECKS: '1000',
   // The repeatable job must not fire on its own mid-run: the checks call the reconciler directly.
   RECONCILE_INTERVAL_MINUTES: '1440',
+  WALLET_DEPOSIT_CHECK_INTERVAL_MINUTES: '1440',
   RECONCILE_STALE_MINUTES: '15',
   RECONCILE_NOT_FOUND_AFTER_HOURS: '24',
   // B92: required to start. Made for this run; in SECRETS too, so the leak checks look for them.
@@ -334,6 +335,7 @@ const { recordQuidaxTrading } = require('./quidax-recording');
 const { recordWallets } = require('./wallet-recording');
 const { walletLogicChecks, walletChecks } = require('./wallet-checks');
 const { walletProviderLogicChecks, walletProviderChecks } = require('./wallet-provider-checks');
+const { depositListChecks, depositCheckChecks, walletFaultChecks } = require('./wallet-deposit-checks');
 const { yellowCardChecks } = require('./yellowcard-checks');
 const { yellowCardCatalogChecks } = require('./yellowcard-catalog-checks');
 const { yellowCardReplayChecks } = require('./yellowcard-replay-checks');
@@ -8213,6 +8215,10 @@ async function main() {
   await section('W2 logic: the registry, the import boundary, the OpenXSwitch adapter', () => walletProviderLogicChecks({ check, dist, ROOT }));
   await section('W2 companies: everything about a wallet goes through its own company', () => walletProviderChecks({ check, prisma, api, app, dist, PIN, oxs, resetLimits, signUpAndIn, addPayoutAccount, openxswitchWebhook, withPatched }));
 
+  await section('W4 logic: the OpenXSwitch deposit list, in any order and with paging that fails', () => depositListChecks({ check, dist }));
+  await section('W4 deposits: the ones whose webhook never came are found and credited once (B302)', () => depositCheckChecks({ check, prisma, app, dist, oxs, signUpAndIn, openxswitchWebhook, withPatched, capturedLogs, notifyEvents, waitFor, getQueueToken }));
+  await section('W4 faults: wallet creation, networks, explorers, fee estimates', () => walletFaultChecks({ check, prisma, api, app, dist, signUpAndIn, withPatched }));
+
   await section('W2 recording: the OpenXSwitch requests, answers and stored rows are those of ca62210', async () => {
     const recording = await recordWallets({
       prisma, api, PIN, lib: app.get(OpenXSwitchClient, { strict: false }), priceFeed: app.get(PRICE_FEED, { strict: false }), chains: app.get(OpenXSwitchChains, { strict: false }), apiKey: SECRETS.openxswitchApiKey,
@@ -8226,11 +8232,21 @@ async function main() {
       return;
     }
     const baseline = require('./fixtures/wallet-recording.ca62210.json');
+    // Changed on purpose since (W4): a failure that was a bare 500, and a timeout shown to the customer in its own words.
+    const INTENDED = {
+      'wallet creation times out': { status: 503, message: 'We could not set up your wallet right now. Please try again shortly.' },
+      'wallet creation is refused': { status: 503, message: 'We could not set up your wallet right now. Please try again shortly.' },
+      'fee estimate times out': { status: 400, message: 'We cannot get the network fee right now. Please try again shortly.' },
+    };
+    for (const was of baseline.steps) {
+      const now = INTENDED[was.name];
+      if (now) Object.assign(was.answer, { status: now.status, body: { ...was.answer.body, statusCode: now.status, message: now.message } });
+    }
     const differing = (part) => baseline.steps.flatMap((was, i) => (util.isDeepStrictEqual(was[part], recording.steps[i]?.[part]) ? [] : [{ name: was.name, was: was[part], is: recording.steps[i]?.[part] }]));
     const requests = baseline.steps.flatMap((s) => s.requests).length;
     check(`W2: the same ${requests} OpenXSwitch requests (method, path, body, parameters, headers, key, timeout) in the same order as ca62210`,
       requests > 60 && util.isDeepStrictEqual(baseline.steps.map((s) => s.name), recording.steps.map((s) => s.name)) && differing('requests').length === 0, differing('requests').slice(0, 2));
-    check(`W2: the same API answers (status, fields, messages), reconciler and job outcomes for all ${baseline.steps.length} steps as ca62210`, differing('answer').length === 0, differing('answer').slice(0, 2));
+    check(`W2: the same API answers (status, fields, messages), reconciler and job outcomes for all ${baseline.steps.length} steps as ca62210, but for the ${Object.keys(INTENDED).length} errors W4 reworded`, differing('answer').length === 0, differing('answer').slice(0, 2));
     check('W2: the same notifications as ca62210', differing('notified').length === 0, differing('notified').slice(0, 2));
     // Every column ca62210 had; a column added since is not one of them.
     const rows = Object.keys(baseline.stored).flatMap((part) => baseline.stored[part].flatMap((was, i) => {
@@ -8252,6 +8268,10 @@ async function main() {
       return;
     }
     const baseline = require('./fixtures/quidax-recording.ad8616f.json');
+    // Changed on purpose since (W4): a network the wallet company does not list is refused by the rule a sale uses, before
+    // Quidax is considered, so the answer no longer names Quidax.
+    const unlisted = baseline.steps.find((s) => s.name === 'buy on a network Quidax does not trade');
+    unlisted.answer.body.message = 'USDT on lisk is not available to buy.';
     const names = [...new Set([...baseline.steps, ...recording.steps].map((s) => s.name))];
     const changed = (part) => names.flatMap((name) => {
       const [was, is] = [baseline, recording].map((r) => r.steps.find((s) => s.name === name)?.[part]);

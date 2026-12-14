@@ -113,10 +113,10 @@ async function walletProviderLogicChecks({ check, dist, ROOT }) {
     do { const page = await provider.listIncoming({ since, cursor }); page.transactions.forEach((t) => seen.add(t.id)); cursor = page.next; pages++; } while (cursor !== null && pages < 50);
     if (cursor !== null || expected.some((id) => !seen.has(id))) lost.push({ round, expected: expected.length, seen: seen.size });
   }
-  const asPage = (answer) => outcome(() => new OpenXSwitchProvider({ listIncomingTransactions: async () => answer }, null).listIncoming({ since: new Date(0), cursor: '2' }));
+  const asPage = (answer) => outcome(() => new OpenXSwitchProvider({ listIncomingTransactions: async () => answer }, null).listIncoming({ since: new Date(0), cursor: '2:0123456789abcdef' }));
   const garbled = await asPage({ data: [{ id: 'x' }], pageNo: 2 });
-  check('W2 listIncoming: over 40 random ledgers, with deposits arriving between pages, none since the given time is missed; an unreadable one is counted, and a wrong page or no list throws',
-    lost.length === 0 && garbled.ok?.unreadable === 1 && garbled.ok.next === '3' && /another page/.test((await asPage({ data: [], pageNo: 1 })).message ?? '') && /no incoming/.test((await asPage({})).message ?? ''), { lost, garbled });
+  check('W2 listIncoming: over 40 random ledgers, with deposits arriving between pages, none since the given time is missed; an unreadable one is returned with its id, and a wrong page or no list throws',
+    lost.length === 0 && garbled.ok?.unreadable.length === 1 && garbled.ok.unreadable[0].id === 'x' && garbled.ok.next.startsWith('3:') && /another page/.test((await asPage({ data: [], pageNo: 1 })).message ?? '') && /no incoming/.test((await asPage({})).message ?? ''), { lost, garbled });
 }
 
 /**
@@ -154,7 +154,7 @@ async function walletProviderChecks(h) {
     findSend: async (query) => { asked.push(['findSend', query.idempotencyKey]); return found; },
     fetchTransaction: async (id) => txs.get(id) ?? null,
     readWebhook: (body) => ({ kind: 'transaction', transactionId: body.params.id }),
-    listIncoming: async () => ({ transactions: [], unreadable: 0, next: null }),
+    listIncoming: async () => ({ transactions: [], unreadable: [], next: null }),
   };
   const deposit = (walletId, over = {}) => ({ id: `new-${randomUUID()}`, idempotencyKey: null, status: 'success', rawStatus: 'COMPLETED', outgoing: false, walletId, chain: 'TRX_MAIN', tokenName: 'Tether', tokenSymbol: 'USDT', tokenTicker: null, tokenAddress: null, isNative: false, decimals: 6, protocol: null, environment: null, network: null, amount: D('100'), totalAmount: null, totalFee: null, fromAddress: null, toAddress: null, note: null, txHash: '0xnew', confirmation: null, confirmedAt: new Date(), raw: {}, ...over });
 

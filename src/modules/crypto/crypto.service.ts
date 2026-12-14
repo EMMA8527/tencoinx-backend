@@ -106,6 +106,7 @@ import {
   type ChainIdentity,
   type ChainIndex,
   type ChainLookup,
+  resolveTradeChain,
 } from './wallets/chain-index';
 import {
   decimalString,
@@ -124,7 +125,6 @@ import {
   maskAccountNumber,
   namesMatch,
   notifySaleSendOutcome,
-  resolveSaleChain,
   saleNameMismatch,
 } from './lib/crypto-sale';
 import {
@@ -415,7 +415,7 @@ export class CryptoService {
 
   /**
    * Creates the wallet at `provider` and stores it, with the company it belongs to for life. Call through ensureWallet
-   * only. The company gets its own name for the chain (`slug`); our row and key use ours (`chain`).
+   * only. 503 when the company does not make it. The company gets its own name for the chain (`slug`); our row and key use ours (`chain`).
    */
   private async createWallet(
     provider: WalletProvider,
@@ -425,11 +425,22 @@ export class CryptoService {
     const userId = user.id;
     const refId = user.walletRefId;
 
-    const created = await provider.createAddress({
-      refId,
-      chain: slug,
-      idempotencyKey: walletIdempotencyKey(provider.id, userId, chain),
-    });
+    // Refused, timed out or unreadable: nothing is stored, and the next request asks with the same key, so a wallet made
+    // by a request whose answer was lost is the one it gets.
+    const created = await provider
+      .createAddress({
+        refId,
+        chain: slug,
+        idempotencyKey: walletIdempotencyKey(provider.id, userId, chain),
+      })
+      .catch((error: unknown) => {
+        this.logger.error(
+          `${provider.name} made no ${chain} wallet for user=${userId}: ${redactForLog(error)}`,
+        );
+        throw new ServiceUnavailableException(
+          'We could not set up your wallet right now. Please try again shortly.',
+        );
+      });
 
     let wallet: CryptoWallet;
     try {
@@ -958,7 +969,8 @@ export class CryptoService {
     });
     if (estimate.kind === 'unavailable') {
       throw new BadRequestException(
-        estimate.reason ?? 'Unable to estimate the network fee',
+        estimate.reason ??
+          'We cannot get the network fee right now. Please try again shortly.',
       );
     }
     assertRecipientPays(estimate.bearer);
@@ -1042,6 +1054,7 @@ export class CryptoService {
       query.token,
       query.network,
       query.action,
+      await this.offeredChains(),
     );
     const amount = this.tradeAmount(
       query.amount,
@@ -1317,6 +1330,7 @@ export class CryptoService {
       payload.token,
       payload.network,
       'buy',
+      await this.offeredChains(),
     );
     const token = asset.symbol;
     const network = chain.blockchain;
@@ -1947,14 +1961,14 @@ export class CryptoService {
     return { data: this.toSaleResponse(trade) };
   }
 
-  /** B95: the chain a sale is on, or a clean 400 saying why not (resolveSaleChain). */
+  /** B95: the chain a sale is on, or a clean 400 saying why not (resolveTradeChain). */
   private saleChain(
     index: ChainIndex,
     configured: readonly string[],
     requested: string,
     token: string,
   ): ChainIdentity {
-    const found = resolveSaleChain(index, configured, requested);
+    const found = resolveTradeChain(index, configured, requested);
     switch (found.kind) {
       case 'found':
         return found.chain;

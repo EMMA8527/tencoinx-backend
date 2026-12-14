@@ -1,5 +1,6 @@
 import { CryptoTransaction, TransactionType } from '@prisma/client';
 import { decimalString } from '../../../utils/decimal.util';
+import { explorerTxUrl } from '../lib/chains';
 
 export type CryptoHistoryIcon =
   | 'deposit'
@@ -49,6 +50,7 @@ export type FormattedCryptoTransactionItem = {
   receiverAddress?: string | null;
   txHash?: string | null;
   hash?: string | null;
+  /** Null without a hash, or for a chain we have no explorer for. */
   explorerUrl?: string | null;
   confirmation?: string | null;
   confirmed?: boolean | null;
@@ -89,33 +91,6 @@ export function formatRelativeTime(date: Date): string {
 function truncateAddress(address?: string | null): string {
   if (!address || address.length <= 12) return address || '';
   return `${address.slice(0, 6)}...${address.slice(-4)}`;
-}
-
-export function getBlockExplorerUrl(
-  blockchain?: string | null,
-  hash?: string | null,
-): string | null {
-  if (!hash) return null;
-  const chain = String(blockchain || '').toUpperCase();
-  if (chain.includes('BSC') || chain.includes('BINANCE')) {
-    return `https://bscscan.com/tx/${hash}`;
-  }
-  if (chain.includes('ETH') || chain.includes('ETHEREUM')) {
-    return `https://etherscan.io/tx/${hash}`;
-  }
-  if (chain.includes('POLYGON') || chain.includes('MATIC')) {
-    return `https://polygonscan.com/tx/${hash}`;
-  }
-  if (chain.includes('TRON') || chain.includes('TRX')) {
-    return `https://tronscan.org/#/transaction/${hash}`;
-  }
-  if (chain.includes('SOL') || chain.includes('SOLANA')) {
-    return `https://solscan.io/tx/${hash}`;
-  }
-  if (chain.includes('BTC') || chain.includes('BITCOIN')) {
-    return `https://mempool.space/tx/${hash}`;
-  }
-  return `https://etherscan.io/tx/${hash}`;
 }
 
 function resolveCryptoDirection(type?: TransactionType | null): {
@@ -258,7 +233,7 @@ export function formatCryptoTransactionHistoryItem(
   const totalFee = tx.totalFee && decimalString(tx.totalFee);
   const networkFee = tx.networkFee && decimalString(tx.networkFee);
   const symbol = tx.tokenSymbol || 'CRYPTO';
-  const explorerUrl = getBlockExplorerUrl(tx.blockchain, tx.hash);
+  const explorerUrl = tx.hash && explorerTxUrl(tx.blockchain, tx.hash);
 
   return {
     id: tx.id,
