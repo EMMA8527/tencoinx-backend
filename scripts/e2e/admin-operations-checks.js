@@ -48,7 +48,7 @@ async function adminOperationsChecks(h) {
     if (row?.reason !== 'UNKNOWN_CUSTOMER') throw new Error('the charge was not parked');
     return { ...row, charge: id };
   };
-  const credit = (row, who = pat, customerId = ola.userId) => act(`/reviews/UNMATCHED_DEPOSIT/${row.id}/proposals`, { action: 'CREDIT_DEPOSIT', customerId, reason: REASON }, who);
+  const credit = (row, who = pat, customerId = ola.userId) => act(`/reviews/UNMATCHED_DEPOSIT/${row.id}/proposals`, { action: 'CREDIT_DEPOSIT', customerId: customerId?.toUpperCase(), reason: REASON }, who);
   const parked = await parkCharge(4100);
   const item = await see(`/reviews/UNMATCHED_DEPOSIT/${parked.id}`);
   check('a parked deposit is in the queue with what Flutterwave said, a masked email and one action', item.status === 200 && same(dataOf(item).actions, ['CREDIT_DEPOSIT']) && dataOf(item).reason === 'UNKNOWN_CUSTOMER' && dataOf(item).amount === '4100' && dataOf(item).customer === null && !JSON.stringify(item.body).includes('stranger4100@'), item.body);
@@ -173,7 +173,7 @@ async function adminOperationsChecks(h) {
   const age = ({ id }, ms) => prisma.fiatTransaction.update({ where: { id }, data: { createdAt: new Date(Date.now() - ms) } });
   let nextTransfer = 95_000;
   const transfer = (row, status, amount = Number(row.amount)) => { nextTransfer += 1; flw.transfers.set(String(nextTransfer), { id: nextTransfer, reference: row.reference, amount, currency: 'NGN', status, complete_message: status, requires_approval: 0, is_approved: 1 }); return String(nextTransfer); };
-  const giveBack = (row, who = pat) => act(`/reviews/FIAT/${row.id}/proposals`, { action: 'RETURN_WITHDRAWAL', reason: REASON }, who);
+  const giveBack = (row, who = pat) => act(`/reviews/FIAT/${row.id.toUpperCase()}/proposals`, { action: 'RETURN_WITHDRAWAL', reason: REASON }, who);
 
   const failed = await stuck(3000);
   const detail = dataOf(await see(`/reviews/FIAT/${failed.id}`));
@@ -299,10 +299,10 @@ async function adminOperationsChecks(h) {
 
     setDojahEntity(kycRecord(lara, { name: ['Zebulon', null, 'Person'] }));
     const toEnd = dataOf(await act(`/kyc/${lara.userId}/proposals`, { reason: REASON }));
-    const no = await act(`/kyc/${lara.userId}/refuse`, { reason: 'The photo is of a screen' }, kycOnly);
+    const no = await act(`/kyc/${lara.userId.toUpperCase()}/refuse`, { reason: 'The photo is of a screen' }, kycOnly);
     answers.push(no.body);
     const laraAfter = await kycProfile(lara);
-    check('one person refuses a held check, and the approval proposed for it ends', no.status === 200 && dataOf(no).status === 'FAILED' && dataOf(no).history[0].reasons[0] === 'refused_by_staff' && !laraAfter.isUnderReview && laraAfter.kycStatus === 'FAILED' && (await proposal(toEnd.id)).status === 'STALE' && conflict(await approve(toEnd.id, dee)) && conflict(await act(`/kyc/${lara.userId}/refuse`, { reason: 'The photo is of a screen' })), no.body);
+    check('one person refuses a held check, and the approval proposed for it ends', no.status === 200 && dataOf(no).status === 'FAILED' && dataOf(no).history[0].reasons[0] === 'refused_by_staff' && !laraAfter.isUnderReview && laraAfter.kycStatus === 'FAILED' && (await proposal(toEnd.id)).status === 'STALE' && conflict(await approve(toEnd.id, dee)) && conflict(await act(`/kyc/${lara.userId.toUpperCase()}/refuse`, { reason: 'The photo is of a screen' })), no.body);
     const theirWords = JSON.stringify((await api('GET', '/user/me', { token: lara.token })).body) + JSON.stringify(await prisma.kycHistory.findMany({ where: { userId: lara.userId } }));
     check('the reason for staff is in the audit log only', !theirWords.includes('photo is of a screen') && (await lastLog({ action: 'kyc.refused' })).reason !== null);
     await kycWebhook(lara);

@@ -4,7 +4,6 @@ import {
   HttpCode,
   Param,
   ParseEnumPipe,
-  ParseUUIDPipe,
   Post,
   Query,
 } from '@nestjs/common';
@@ -19,6 +18,7 @@ import { AdminReasonDto } from '../shared/list.dto';
 import { AdminReviewsQueryDto, ProposeForReviewDto } from './admin-reviews.dto';
 import { AdminReviewsService } from './admin-reviews.service';
 import { REVIEW_SOURCES, type ReviewSource } from './review-rules';
+import { IdPipe } from '../shared/id.pipe';
 
 const Source = () =>
   Param(
@@ -48,7 +48,7 @@ export class AdminReviewsController {
   @RequirePermission('reviews:view')
   async get(
     @Source() source: ReviewSource,
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', IdPipe) id: string,
     @CurrentAdmin() admin: SignedInContext,
   ) {
     return { data: await this.reviews.get(admin, { source, id }) };
@@ -60,7 +60,7 @@ export class AdminReviewsController {
   @RequireStepUp()
   async lookAgain(
     @Source() source: ReviewSource,
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', IdPipe) id: string,
     @Body() { reason }: AdminReasonDto,
     @CurrentAdmin() admin: SignedInContext,
   ) {
@@ -74,7 +74,7 @@ export class AdminReviewsController {
   @RequireStepUp()
   async propose(
     @Source() source: ReviewSource,
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', IdPipe) id: string,
     @Body() dto: ProposeForReviewDto,
     @CurrentAdmin() admin: SignedInContext,
   ) {

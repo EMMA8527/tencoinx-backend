@@ -1,12 +1,4 @@
-import {
-  Body,
-  Get,
-  HttpCode,
-  Param,
-  ParseUUIDPipe,
-  Post,
-  Query,
-} from '@nestjs/common';
+import { Body, Get, HttpCode, Param, Post, Query } from '@nestjs/common';
 import {
   CurrentAdmin,
   RequireAnyPermission,
@@ -25,6 +17,7 @@ import {
   MAY_PROPOSE_SOME,
   MAY_SEE_SOME,
 } from './proposal-kinds';
+import { IdPipe } from '../shared/id.pipe';
 
 /** What these routes ask for opens them; each proposal then asks for the permission of its own kind (AdminProposals). */
 @AdminController('proposals')
@@ -43,7 +36,7 @@ export class AdminProposalsController {
   @Get(':id')
   @RequireAnyPermission(...MAY_SEE_SOME)
   async get(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', IdPipe) id: string,
     @CurrentAdmin() { actor }: SignedInContext,
   ) {
     return { data: await this.proposals.get(actor, id) };
@@ -54,7 +47,7 @@ export class AdminProposalsController {
   @RequireAnyPermission(...MAY_DECIDE_SOME)
   @RequireStepUp()
   async approve(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', IdPipe) id: string,
     @Body() { note }: ApproveProposalDto,
     @CurrentAdmin() admin: SignedInContext,
   ) {
@@ -66,7 +59,7 @@ export class AdminProposalsController {
   @RequireAnyPermission(...MAY_DECIDE_SOME)
   @RequireStepUp()
   async refuse(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', IdPipe) id: string,
     @Body() { note }: RefuseProposalDto,
     @CurrentAdmin() admin: SignedInContext,
   ) {
@@ -78,7 +71,7 @@ export class AdminProposalsController {
   @RequireAnyPermission(...MAY_PROPOSE_SOME)
   @RequireStepUp()
   async withdraw(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', IdPipe) id: string,
     @CurrentAdmin() admin: SignedInContext,
   ) {
     return { data: await this.proposals.withdraw(admin, id) };

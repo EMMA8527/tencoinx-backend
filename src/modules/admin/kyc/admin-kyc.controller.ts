@@ -1,12 +1,4 @@
-import {
-  Body,
-  Get,
-  HttpCode,
-  Param,
-  ParseUUIDPipe,
-  Post,
-  Query,
-} from '@nestjs/common';
+import { Body, Get, HttpCode, Param, Post, Query } from '@nestjs/common';
 import {
   CurrentAdmin,
   RequirePermission,
@@ -17,6 +9,7 @@ import { AdminController } from '../access/admin-controller.decorator';
 import { AdminReasonDto } from '../shared/list.dto';
 import { AdminKycQueryDto } from './admin-kyc.dto';
 import { AdminKycService } from './admin-kyc.service';
+import { IdPipe } from '../shared/id.pipe';
 
 @AdminController('kyc')
 export class AdminKycController {
@@ -37,7 +30,7 @@ export class AdminKycController {
   @Get(':customerId')
   @RequirePermission('kyc:view')
   async get(
-    @Param('customerId', ParseUUIDPipe) customerId: string,
+    @Param('customerId', IdPipe) customerId: string,
     @CurrentAdmin() admin: SignedInContext,
   ) {
     return { data: await this.kyc.get(admin, customerId) };
@@ -48,7 +41,7 @@ export class AdminKycController {
   @RequirePermission('kyc:manage')
   @RequireStepUp()
   async refuse(
-    @Param('customerId', ParseUUIDPipe) customerId: string,
+    @Param('customerId', IdPipe) customerId: string,
     @Body() { reason }: AdminReasonDto,
     @CurrentAdmin() admin: SignedInContext,
   ) {
@@ -60,7 +53,7 @@ export class AdminKycController {
   @RequirePermission('kyc:manage')
   @RequireStepUp()
   async propose(
-    @Param('customerId', ParseUUIDPipe) customerId: string,
+    @Param('customerId', IdPipe) customerId: string,
     @Body() { reason }: AdminReasonDto,
     @CurrentAdmin() admin: SignedInContext,
   ) {

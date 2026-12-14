@@ -1,10 +1,4 @@
-import {
-  Get,
-  Param,
-  ParseEnumPipe,
-  ParseUUIDPipe,
-  Query,
-} from '@nestjs/common';
+import { Get, Param, ParseEnumPipe, Query } from '@nestjs/common';
 import { RequirePermission } from '../access/admin-access';
 import { AdminController } from '../access/admin-controller.decorator';
 import {
@@ -13,6 +7,7 @@ import {
   type TransactionKind,
 } from './admin-transactions.dto';
 import { AdminTransactionsService } from './admin-transactions.service';
+import { IdPipe } from '../shared/id.pipe';
 
 const KIND: Record<TransactionKind, TransactionKind> = {
   FIAT: 'FIAT',
@@ -40,7 +35,7 @@ export class AdminTransactionsController {
   @RequirePermission('transactions:view')
   async get(
     @Param('kind', new ParseEnumPipe(KIND)) kind: TransactionKind,
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', IdPipe) id: string,
   ) {
     return { data: await this.transactions.get(kind, id) };
   }

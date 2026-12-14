@@ -109,7 +109,7 @@ export interface ProposalHandler {
   prepare(input: Prisma.JsonObject): Promise<PreparedAction>;
 }
 
-const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 /** An id in a stored input. Inputs are written by us: anything else is a bug, or a row somebody edited. */
 export function idIn(input: Prisma.JsonObject, field: string): string {
@@ -117,7 +117,7 @@ export function idIn(input: Prisma.JsonObject, field: string): string {
   if (typeof value !== 'string' || !UUID.test(value)) {
     throw new Error(`the proposal's input has no usable ${field}`);
   }
-  return value;
+  return value.toLowerCase();
 }
 
 /** JSON with its keys in order, so that a value read back from jsonb, which reorders them, compares equal. O(n log n). */
