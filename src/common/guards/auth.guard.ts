@@ -12,6 +12,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { PlatformSettingsService } from '../../services/platform-settings/platform-settings.service';
 import { API_MESSAGES } from '../constants/api-messages';
 import { hashSessionToken } from '../../utils/crypto.util';
+import { bearerToken } from '../../utils/request-context.util';
 import {
   isEligibleForExtendedExpiry,
   isSignInSessionIdle,
@@ -38,7 +39,7 @@ export class AuthGuard implements CanActivate {
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const request = context.switchToHttp().getRequest<AuthRequest>();
-    const token = this.extractToken(request.headers['authorization']);
+    const token = bearerToken(request.headers['authorization']);
 
     if (!token) {
       throw new UnauthorizedException();
@@ -98,13 +99,16 @@ export class AuthGuard implements CanActivate {
     /* Update last active at and extends expiry date once every 30 minutes */
     if (!allowExpired && isEligibleForExtendedExpiry(session.lastActiveAt)) {
       const now = new Date();
+      const extended = {
+        lastActiveAt: now,
+        expiresAt: signInSessionExpiry(now),
+      };
       await this.prisma.userSession.update({
         where: { id: session.id },
-        data: {
-          lastActiveAt: now,
-          expiresAt: signInSessionExpiry(now),
-        },
+        data: extended,
       });
+      // What the request carries on is what is stored: unlock answers with this expiry.
+      Object.assign(session, extended);
     }
 
     request.user = session.user;
@@ -112,14 +116,5 @@ export class AuthGuard implements CanActivate {
     request.session = session;
 
     return true;
-  }
-
-  private extractToken(header?: string): string | null {
-    if (!header?.startsWith('Bearer ')) {
-      return null;
-    }
-
-    const token = header.slice(7).trim();
-    return token.length > 0 ? token : null;
   }
 }

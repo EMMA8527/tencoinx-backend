@@ -275,6 +275,7 @@ Object.assign(process.env, {
   IDENTITY_HASH_KEY: SECRETS.identityHashKey,
   // One trusted proxy hop: requests without X-Forwarded-For still key on the socket address; the B49/B61 checks send one.
   TRUST_PROXY: '1',
+  MAIL_FROM: 'TenCoinX <no-reply@e2e.tencoinx.test>',
 });
 for (const name of ['FIREBASE_PROJECT_ID', 'FIREBASE_CLIENT_EMAIL', 'FIREBASE_PRIVATE_KEY', 'FIREBASE_IOS_BUNDLE_ID']) delete process.env[name];
 const IORedis = require('ioredis');
@@ -324,7 +325,8 @@ const { yellowCardCatalogChecks } = require('./yellowcard-catalog-checks');
 const { yellowCardReplayChecks } = require('./yellowcard-replay-checks');
 const { yellowCardCustomerChecks } = require('./yellowcard-customer-checks');
 const { quidaxGhanaChecks } = require('./quidax-ghana-checks');
-const { identityChecks, holdChecks, pushChecks, pushReachChecks } = require('./identity-hold-push-checks');
+const { identityChecks, holdChecks, pushChecks, pushReachChecks, pinAlertChecks } = require('./identity-hold-push-checks');
+const { unlockChecks, replacedSessionChecks } = require('./unlock-checks');
 
 let app;
 let prisma;
@@ -344,6 +346,7 @@ const quidax = { initiateCalls: 0, confirmedRefs: [], buyCurrencies: [], buyCurr
   buyInits: [] };
 const notifyEvents = []; // every NotificationService.notify event, in order
 const fcm = { sent: [], deadTokens: new Set(), failAll: false }; // the FCM stub (PushService.messaging)
+const smtp = { sent: [], failAll: false, tries: 0 }; // the SMTP stub (MailService's transporter); the code emails are stubbed before it
 let dojahEntity = null;
 
 /**
@@ -438,6 +441,13 @@ async function boot() {
   mail.sendSignInCode = async (email, code) => remember(email, code);
   mail.sendPasswordResetCode = async (email, code) => remember(email, code);
   mail.sendPinResetCode = async (email, code) => remember(email, code);
+  mail.getSmtpTransporter = () => ({
+    sendMail: async (message) => {
+      smtp.tries += 1;
+      if (smtp.failAll) throw new Error(`451 try again later <${message.to}>`);
+      smtp.sent.push(message);
+    },
+  });
 
   app.get(TermiiService).sendVerificationCode = async (phone, code) => { smsCodes.set(phone, code); };
 
@@ -8226,11 +8236,15 @@ async function main() {
     await quidaxGhanaChecks({ api, check, prisma, dist, Prisma, capturedLogs, signUpAndIn, resetLimits, withPatched, quidaxWebhook, quidaxService: app.get(QuidaxService), reconciler: app.get(WithdrawalReconcilerService, { strict: false }), notifyEvents, notificationQueueIdle, PIN, mobileMoneyBuys: app.get(dist('modules/crypto/trading/mobile-money-buys.service').MobileMoneyBuys, { strict: false }) });
   });
 
-  const d030 = { app, api, check, prisma, dist, capturedLogs, signUpAndIn, signIn, signInCodes, resetLimits, withPatched, addPayoutAccount, deposit, oxs, quidax, openxswitchWebhook, kycNameColsOf, fcm, withHeldWrites, untilSleeping, PIN, PASSWORD };
+  const d030 = { app, api, check, prisma, dist, capturedLogs, signUpAndIn, signIn, signInCodes, resetLimits, withPatched, addPayoutAccount, deposit, oxs, quidax, openxswitchWebhook, kycNameColsOf, fcm, withHeldWrites, untilSleeping, PIN, PASSWORD, smtp, notifyEvents, notificationQueueIdle, waitFor, getQueueToken };
   await section('D-030 identity: a verified identity before crypto is sent or an address given out (B251)', () => identityChecks(d030));
   await section('D-030 hold: 12 hours after a forgotten PIN is reset', () => holdChecks(d030));
   await section('D-030 push: iPhone tokens are exchanged for FCM ones', () => pushChecks(d030));
   await section('D-030 reach: pushes outlive an expired session, never a sign-out, password reset or deletion', () => pushReachChecks(d030));
+  await section('D-030 alert: the owner is told when a forgotten PIN is reset', () => pinAlertChecks(d030));
+  const d031 = { ...d030, redis, deleteRedisKeys, REDIS_PREFIX: E2E_REDIS_PREFIX };
+  await section('D-031 unlock: the app opens with the PIN on its own session', () => unlockChecks(d031));
+  await section('D-031 replaced: a PIN sign-in ends the session it replaces', () => replacedSessionChecks(d031));
 
   await section('Database errors never reach the client', async () => {
     const original = prisma.beneficiary.findMany;

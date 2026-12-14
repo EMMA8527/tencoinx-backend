@@ -214,6 +214,12 @@ export class PinSigninDto {
   pin: string;
 }
 
+export class UnlockDto {
+  @IsString()
+  @Matches(/^\d{4}$/, { message: 'pin must be exactly 4 digits' })
+  pin: string;
+}
+
 export class ForgotPasswordDto {
   @IsEmail()
   @Transform(({ value }) =>

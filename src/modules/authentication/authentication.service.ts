@@ -71,6 +71,8 @@ import {
 } from '../../services/platform-settings/platform-settings.service';
 
 import { OtpService } from '../../services/otp/otp.service';
+import { INCORRECT_PIN_MESSAGE } from '../../common/guards/pin.guard';
+import type { AuthRequest } from '../../common/types/guards.types';
 import { PinAttemptService } from '../../common/security/pin-attempts.service';
 const MAX_UID_ATTEMPTS = 5;
 
@@ -457,9 +459,41 @@ export class AuthenticationService {
     return user;
   }
 
+  /**
+   * Opens the locked app (D-031) on the session it already has: no new session, no audit row. AuthGuard has already
+   * refused a dead session and counted this as activity. The lockout is verifyForUnlock's.
+   */
+  async unlock(
+    { user, session }: Pick<AuthRequest, 'user' | 'session'>,
+    pin: string,
+  ): Promise<{ data: { expiresAt: Date } }> {
+    // AuthGuard lets no session without an expiry through; the column is nullable.
+    const { expiresAt } = session;
+    if (!expiresAt) throw new UnauthorizedException();
+    if (!user.pinHash) {
+      throw new BadRequestException(API_MESSAGES.NO_PIN_SET);
+    }
+    const valid = await this.pinAttempts.verifyForUnlock(
+      {
+        id: user.id,
+        pinHash: user.pinHash,
+        pinSignInLockedAt: user.pinSignInLockedAt,
+      },
+      pin,
+    );
+    if (!valid) throw new UnauthorizedException(INCORRECT_PIN_MESSAGE);
+    return { data: { expiresAt } };
+  }
+
+  /**
+   * `replacedToken` is the session token the phone still holds, if it sent one: that session ends with this sign-in.
+   * Only the token can name it. "The session on this device" cannot: two phones of one model and app version share a
+   * device row (B12, B288), so ending by device would sign the other phone out.
+   */
   async signinWithPin(
     dto: PinSigninDto,
     context: ClientContext,
+    replacedToken: string | null,
   ): Promise<AuthResult> {
     const user = await this.prisma.user.findUnique({
       where: { id: dto.userId },
@@ -491,6 +525,7 @@ export class AuthenticationService {
       context,
       'USER_SIGNIN_PIN',
       SessionAuthMethod.PIN,
+      replacedToken,
     );
   }
 
@@ -628,13 +663,14 @@ export class AuthenticationService {
    * - deletion got the row first: this waits for its commit, sees `deletedAt` and refuses, and nothing is written;
    * - this got the row first: deletion waits for this commit, and the sessions it then looks up (a new statement, so a
    *   new snapshot under READ COMMITTED) include the one opened here, which it revokes.
-   * Lock order steps 4, 6 (utils/row-locks.util.ts). Deletion's profile lock (step 2) is never needed here.
+   * Lock order steps 4, 5 (the replaced session), 6 (utils/row-locks.util.ts). Deletion's profile lock (step 2) is never needed here.
    */
   private async openSession(
     user: User,
     context: ClientContext,
     action: 'USER_SIGNIN' | 'USER_SIGNIN_PIN',
     authMethod: SessionAuthMethod,
+    replacedToken: string | null = null,
   ): Promise<AuthResult> {
     const accessToken = createSessionToken();
     const now = new Date();
@@ -655,6 +691,18 @@ export class AuthenticationService {
         where: { id: user.id },
         data: { lastActiveAt: now },
       });
+
+      // The phone's push token stays: the same phone goes on with the new session.
+      if (replacedToken !== null) {
+        await tx.userSession.updateMany({
+          where: {
+            userId: user.id,
+            sessionTokenHash: hashSessionToken(replacedToken),
+            status: { not: SessionStatus.REVOKED },
+          },
+          data: { status: SessionStatus.REVOKED },
+        });
+      }
 
       const deviceRecordId = context.deviceId
         ? await this.recordDevice(tx, user.id, context.deviceId, context, now)

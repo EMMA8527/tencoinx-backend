@@ -23,8 +23,9 @@ import { isTransientTransactionConflict } from './prisma-error.util';
  *     change, FOR UPDATE on its own row: `username` is in a unique index, so its UPDATE takes that lock whatever was
  *     asked for first. It takes nothing in 2, 3, 5, 6 or 8.
  *  5. `user_sessions` rows, in ascending id (lockActiveSessions: both device sign-outs, password reset and change,
- *     account deletion), or the one a push token is registered from (lockPushTokenRows, FOR SHARE).
- *  6. `user_devices` rows, in ascending id: all of the customer's (lockUserDevices: sign-in, after the user row; sign-out
+ *     account deletion), the one a PIN sign-in replaces (openSession, after the user row), or the one a push token is
+ *     registered from (lockPushTokenRows, FOR SHARE).
+ *  6. `user_devices` rows, in ascending id: all of the customer's (lockUserDevices: sign-in, after the user
  *     row), the ones whose pushes end with their sessions (endDevicePush: every sign-out, password reset and change,
  *     account deletion; after the sessions), or the holders of a push token (lockPushTokenRows, after the profiles and the
  *     session). The last two FOR UPDATE, because `push_token` is in a unique index.
