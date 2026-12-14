@@ -11,11 +11,13 @@ async function adminOperationsLogicChecks({ check, dist }) {
   const admin = (file) => dist(`modules/admin/${file}`);
   const { canonicalJson, PROPOSAL_KINDS, isProposalKind } = admin('proposals/proposal-kinds');
   check('JSON compares the same whatever the order of its keys, and differs when a value does', canonicalJson({ b: [1, { d: null, c: 'x' }], a: '1' }) === canonicalJson({ a: '1', b: [1, { c: 'x', d: null }] }) && canonicalJson({ a: '1' }) !== canonicalJson({ a: 1 }) && canonicalJson([1, 2]) !== canonicalJson([2, 1]));
-  check('the kinds are a closed list: no inherited name is one', same(Object.keys(PROPOSAL_KINDS), ['CREDIT_DEPOSIT', 'RETURN_WITHDRAWAL', 'CLOSE', 'APPROVE_KYC', 'CLOSE_CASE']) && !['toString', '__proto__', 'constructor', ''].some(isProposalKind));
+  check('the kinds are a closed list: no inherited name is one', same(Object.keys(PROPOSAL_KINDS), ['CREDIT_DEPOSIT', 'RETURN_WITHDRAWAL', 'RECOVER_PAYMENT', 'CLOSE', 'APPROVE_KYC', 'CLOSE_CASE']) && !['toString', '__proto__', 'constructor', ''].some(isProposalKind));
   const rules = admin('reviews/review-rules');
   const fiat = (over) => ({ needsReview: true, reviewReason: 'no-record-refund-disabled', type: 'WITHDRAW', status: 'PROCESSING', method: 'BANK_TRANSFER', provider: 'flutterWave', ...over });
   check('a bank item goes back to the reconciler only in a state it scans', rules.fiatMayBeLookedAtAgain(fiat()) && ![{ needsReview: false }, { status: 'COMPLETED' }, { status: 'FAILED' }, { type: 'DEPOSIT' }, { reviewReason: 'paid-after-refund' }, { reviewReason: 'chain-mismatch' }, { reviewReason: 'toString' }, { reviewReason: null }].some((over) => rules.fiatMayBeLookedAtAgain(fiat(over))));
   check('an open withdrawal can be returned and never closed; an ended one the other way round', ['PENDING', 'PROCESSING'].every((status) => rules.fiatMayBeReturned(fiat({ status })) && !rules.fiatMayBeClosed(fiat({ status }))) && ['COMPLETED', 'FAILED', 'CANCELLED'].every((status) => !rules.fiatMayBeReturned(fiat({ status })) && rules.fiatMayBeClosed(fiat({ status }))) && !rules.fiatMayBeReturned(fiat({ method: 'MOBILE_MONEY' })));
+  const twice = (over) => fiat({ status: 'FAILED', reviewReason: 'paid-after-refund', ...over });
+  check('only a bank withdrawal we refunded and the bank then paid can be taken back, and that one is never closed', rules.fiatMayBeRecovered(twice()) && !rules.fiatMayBeClosed(twice()) && ![{ needsReview: false }, { reviewReason: 'no-record-refund-disabled' }, { status: 'COMPLETED' }, { status: 'PROCESSING' }, { status: 'CANCELLED' }, { type: 'SEND' }, { method: 'MOBILE_MONEY' }, { provider: 'other' }].some((over) => rules.fiatMayBeRecovered(twice(over))) && rules.fiatMayBeClosed(twice({ method: 'MOBILE_MONEY' })));
   const missing = (over) => ({ status: 'NEEDS_REVIEW', providerTransactionId: 'abc', ...over });
   check('a missing deposit is looked at again only while it needs review, has an id, and the check is on', rules.missingDepositMayBeLookedAtAgain(missing(), true) && !rules.missingDepositMayBeLookedAtAgain(missing(), false) && !rules.missingDepositMayBeLookedAtAgain(missing({ providerTransactionId: 'unreadable:ff' }), true) && ['OPEN', 'CREDITED', 'FAILED', 'PARKED', 'NOT_OURS'].every((status) => !rules.missingDepositMayBeLookedAtAgain(missing({ status }), true)));
   const { unapprovableReasons } = dist('services/dojah/held-verifications.service');
@@ -227,7 +229,7 @@ async function adminOperationsChecks(h) {
   const handed = await rowOf(odd);
   await reconciler.runOnce();
   check('looking again hands it to the reconciler, which completes it; the open proposal on it ends', looked.status === 200 && !handed.needsReview && handed.reconcileAttempts === 0 && (await rowOf(odd)).status === 'COMPLETED' && (await proposal(oddProposal.id)).status === 'STALE' && (await logs({ action: 'review.looked_again', resourceId: odd.id })) === 1, { looked: looked.body, handed });
-  await prisma.fiatTransaction.update({ where: { id: failed.id }, data: { needsReview: true, reviewReason: 'paid-after-refund' } });
+  await prisma.fiatTransaction.update({ where: { id: failed.id }, data: { needsReview: true, reviewReason: 'amount-or-currency-mismatch' } });
   const ended = dataOf(await see(`/reviews/FIAT/${failed.id}`));
   const hidden = await act(`/reviews/FIAT/${failed.id}/look-again`, { reason: REASON });
   const closing = dataOf(await act(`/reviews/FIAT/${failed.id}/proposals`, { action: 'CLOSE', reason: REASON }));

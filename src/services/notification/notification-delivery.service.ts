@@ -4,12 +4,14 @@ import { PrismaService } from '../../prisma/prisma.service';
 import {
   cryptoNotificationContent,
   fiatNotificationContent,
+  recoveryContent,
   securityNotificationContent,
   supportReplyContent,
   tradeNotificationContent,
   type NotificationContent,
 } from './notification-content';
 import {
+  isRecoveryEvent,
   isSecurityEvent,
   isSupportEvent,
   notificationDedupeKey,
@@ -99,6 +101,7 @@ export class NotificationDeliveryService {
     if (
       !alwaysSent &&
       !isSupportEvent(event) &&
+      !isRecoveryEvent(event) &&
       preferences?.transactionNotificationEnable === false
     ) {
       this.logger.debug(
@@ -319,6 +322,20 @@ export class NotificationDeliveryService {
         select: { ticket: { select: { id: true, number: true } } },
       });
       return message && supportReplyContent(message.ticket);
+    }
+
+    if (isRecoveryEvent(event)) {
+      const entry = await this.prisma.fiatBalanceHistory.findFirst({
+        where: { id: event.ledgerEntryId, userId: event.userId },
+        select: {
+          amount: true,
+          currency: true,
+          transaction: { select: { reference: true } },
+        },
+      });
+      return entry?.transaction
+        ? recoveryContent(entry, entry.transaction.reference)
+        : null;
     }
 
     const trade = await this.prisma.cryptoTradeTransaction.findFirst({

@@ -17,6 +17,11 @@ export type TransactionHistoryItem = {
   totalAmount: string;
   formattedAmount: string;
   fee: string;
+  /**
+   * B318: of a withdrawal that was refunded and that the bank then paid, what was taken back from the wallet. "0.00" on every
+   * other row.
+   */
+  recoveredAmount: string;
   direction: 'credit' | 'debit';
   currency: string;
   symbol: string;
@@ -155,8 +160,9 @@ function formatSignedAmount(
 }
 
 /**
- * What the row did to the customer's wallet: credits add `amount` (a deposit's fee was taken before it arrived), debits
- * take `totalAmount` (amount plus our fee). Equal to totalAmount for every row but a deposit with a fee (L4).
+ * What the row moves in the customer's wallet when it goes through: credits add `amount` (a deposit's fee was taken before it
+ * arrived), debits take `totalAmount` (amount plus our fee). Equal to totalAmount for every row but a deposit with a fee (L4).
+ * A failed row moved nothing in the end, but for what was taken back (`recoveredAmount`).
  */
 export function walletEffect(
   tx: Pick<FiatTransaction, 'type' | 'amount' | 'totalAmount'>,
@@ -185,6 +191,7 @@ export function formatTransactionHistoryItem(
     amountLocal: fiatString(tx.amount),
     totalAmount,
     fee: fiatString(tx.fee),
+    recoveredAmount: fiatString(tx.recoveredAmount),
     formattedAmount: formatSignedAmount(
       fiatString(walletEffect(tx)),
       symbol,

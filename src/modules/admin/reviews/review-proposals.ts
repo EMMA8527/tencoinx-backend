@@ -61,9 +61,9 @@ import {
   type ReviewSource,
 } from './review-rules';
 
-const NOT_WAITING = 'This item is not waiting for this any more.';
+export const NOT_WAITING = 'This item is not waiting for this any more.';
 /** No clear answer moves no money and changes nothing: the proposal, if there is one, stays open. */
-const unclear = () =>
+export const unclear = () =>
   new ServiceUnavailableException(
     'Flutterwave gave no clear answer. Nothing was changed. Try again in a few minutes.',
   );
@@ -613,7 +613,7 @@ async function lockMissingDeposit(
 }
 
 /** The row, locked and then read. Before any wallet lock, as settleFiatWithdrawalIn takes them. */
-async function lockFiatRow(
+export async function lockFiatRow(
   tx: Prisma.TransactionClient,
   id: string,
 ): Promise<FiatTransaction> {

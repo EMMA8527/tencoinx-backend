@@ -119,6 +119,19 @@ export async function assertAccountActive(
 }
 
 /**
+ * For staff acting on an account's money, after its wallet locks, as assertAccountActive: whether the account is open, frozen
+ * or not. Closing it waits for this transaction. O(1), the primary key.
+ */
+export async function holdOpenAccount(
+  tx: Prisma.TransactionClient,
+  userId: string,
+): Promise<boolean> {
+  const open = await tx.$queryRaw<{ id: string }[]>`
+    SELECT id FROM users WHERE id = ${userId}::uuid AND deleted_at IS NULL FOR SHARE`;
+  return open.length === 1;
+}
+
+/**
  * B287: assertAccountActive for a transaction that takes money out of an account (a withdrawal, a crypto send, a sale):
  * a locked account (`funds_locked`) is refused too, with a 403. Setting the lock waits for this one, as a freeze does.
  */

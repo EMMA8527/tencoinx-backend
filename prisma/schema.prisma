@@ -921,12 +921,15 @@ model FiatTransaction {
   //   charged.
   // - RECEIVE: amount = totalAmount, fee 0.
   // The wallet moves by totalAmount on a debit and by amount on a credit (walletEffect in transaction-history.util.ts).
-  amount      Decimal @db.Decimal(20, 2)
-  totalAmount Decimal @map("total_amount") @db.Decimal(20, 2)
-  fee         Decimal @default(0) @db.Decimal(20, 2)
-  appFee      Decimal @default(0) @map("app_fee") @db.Decimal(20, 2)
-  merchantFee Decimal @default(0) @map("merchant_fee") @db.Decimal(20, 2)
-  currency    String
+  amount          Decimal @db.Decimal(20, 2)
+  totalAmount     Decimal @map("total_amount") @db.Decimal(20, 2)
+  fee             Decimal @default(0) @db.Decimal(20, 2)
+  appFee          Decimal @default(0) @map("app_fee") @db.Decimal(20, 2)
+  merchantFee     Decimal @default(0) @map("merchant_fee") @db.Decimal(20, 2)
+  currency        String
+  // B318: of a withdrawal we refunded and the bank then paid, what was taken back (pay/ledger/fiat-recovery.ts). A CHECK
+  // holds: 0; or less than totalAmount on a FAILED withdrawal; or all of it on a COMPLETED one.
+  recoveredAmount Decimal @default(0) @map("recovered_amount") @db.Decimal(20, 2)
 
   transactionGroupId String? @map("transaction_group_id")
 

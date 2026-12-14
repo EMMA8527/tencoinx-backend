@@ -17,6 +17,8 @@ import { fiatString } from '../../../utils/decimal.util';
  *   is money the customer moves through us).
  * Only rows still in flight or done count: PENDING, PROCESSING, COMPLETED. FAILED and CANCELLED (refunded, expired or
  * never paid out) do not. Deposits and receipts never count.
+ * One exception (B318): of a FAILED withdrawal that the bank paid after all, what was taken back from the wallet counts, up to
+ * its principal, because that much did move out. All of it taken back, the row is COMPLETED and counts whole.
  *
  * Buys count the same way, for the whole period (N1/B77). The Quidax webhook and requery (B70, quidax-buy.ts) move an
  * unpaid buy to CANCELLED when its payment account expires, so an abandoned order stops counting then, and a paid one
@@ -41,7 +43,7 @@ const FIAT_COUNTED_TYPES = [
 
 type LimitDb = Pick<
   Prisma.TransactionClient,
-  'kycTierRule' | 'fiatTransaction' | 'cryptoTradeTransaction'
+  'kycTierRule' | 'cryptoTradeTransaction' | '$queryRaw'
 >;
 
 export type LimitProfile = Pick<
@@ -106,17 +108,13 @@ async function outflowSince(
   currency: string,
   since: Date,
 ): Promise<Prisma.Decimal> {
-  const [fiat, buys] = await Promise.all([
-    db.fiatTransaction.aggregate({
-      _sum: { amount: true },
-      where: {
-        userId,
-        currency,
-        type: { in: [...FIAT_COUNTED_TYPES] },
-        status: { in: [...LIMIT_COUNTED_STATUSES] },
-        createdAt: { gte: since },
-      },
-    }),
+  const [[fiat], buys] = await Promise.all([
+    db.$queryRaw<{ moved: Prisma.Decimal | null }[]>`
+      SELECT sum(CASE WHEN status = ANY(${[...LIMIT_COUNTED_STATUSES]}::"TransactionStatus"[]) THEN amount
+        ELSE LEAST(recovered_amount, amount) END) AS moved
+      FROM fiat_transactions
+      WHERE user_id = ${userId}::uuid AND currency = ${currency} AND created_at >= ${since}
+        AND type = ANY(${[...FIAT_COUNTED_TYPES]}::"TransactionType"[])`,
     db.cryptoTradeTransaction.aggregate({
       _sum: { fiatAmount: true },
       where: {
@@ -128,9 +126,7 @@ async function outflowSince(
       },
     }),
   ]);
-  return (fiat._sum.amount ?? new Prisma.Decimal(0)).plus(
-    buys._sum.fiatAmount ?? 0,
-  );
+  return (fiat.moved ?? new Prisma.Decimal(0)).plus(buys._sum.fiatAmount ?? 0);
 }
 
 /**

@@ -18,6 +18,11 @@ export const PROPOSAL_KINDS = {
     propose: 'reviews:manage',
     decide: 'approvals:decide',
   },
+  RECOVER_PAYMENT: {
+    view: 'reviews:view',
+    propose: 'reviews:manage',
+    decide: 'approvals:decide',
+  },
   CLOSE: {
     view: 'reviews:view',
     propose: 'reviews:manage',

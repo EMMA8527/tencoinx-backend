@@ -5,6 +5,7 @@ import {
   CreditDeposit,
   ReturnWithdrawal,
 } from '../reviews/review-proposals';
+import { RecoverPayment } from '../reviews/recover-payment';
 import { CloseCase } from '../compliance/close-case';
 import type { ProposalHandler, ProposalKind } from './proposal-kinds';
 
@@ -16,6 +17,7 @@ export class ProposalHandlers {
   constructor(
     credit: CreditDeposit,
     giveBack: ReturnWithdrawal,
+    recover: RecoverPayment,
     close: CloseReview,
     approveKyc: ApproveKyc,
     closeCase: CloseCase,
@@ -23,6 +25,7 @@ export class ProposalHandlers {
     this.byKind = {
       CREDIT_DEPOSIT: credit,
       RETURN_WITHDRAWAL: giveBack,
+      RECOVER_PAYMENT: recover,
       CLOSE: close,
       APPROVE_KYC: approveKyc,
       CLOSE_CASE: closeCase,

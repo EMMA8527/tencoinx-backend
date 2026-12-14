@@ -4,6 +4,7 @@ import { OnEvent } from '@nestjs/event-emitter';
 import type { Queue } from 'bull';
 import { ensureQueueJob, JOBS, QUEUES } from '../../queue/bull-job';
 import {
+  isRecoveryEvent,
   isSecurityEvent,
   isSupportEvent,
   notificationDedupeKey,
@@ -64,6 +65,10 @@ function idsOnly(event: UserNotificationEvent): UserNotificationEvent {
   if (isSupportEvent(event)) {
     const { kind, supportMessageId } = event;
     return { kind, userId, supportMessageId };
+  }
+  if (isRecoveryEvent(event)) {
+    const { kind, ledgerEntryId } = event;
+    return { kind, userId, ledgerEntryId };
   }
   const { kind, tradeId } = event;
   return { kind, userId, tradeId };
