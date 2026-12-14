@@ -206,6 +206,23 @@ async function depositCheckChecks(h) {
       for (let i = 0; i < 3; i++) capped.push([await run(T + 12 * HOUR + i * MINUTE), +(await scan()).checkedThrough]);
       check('W4: a list longer than the page cap is read over several runs; the watermark moves with the last page and not before', capped[0][0].pages === 2 && !capped[0][0].complete && capped[0][1] === T && capped[1][1] === T && capped[2][0].complete && capped[2][1] === T + 12 * HOUR && (await Promise.all(nine.map(credited))).every(Boolean), capped);
 
+      await fresh({ start: T });
+      pageSize = 1;
+      process.env.WALLET_DEPOSIT_CHECK_MAX_PAGES = '1';
+      const many = Array.from({ length: 10 }, (_, i) => deposit(T + i * MINUTE));
+      let slowly = null;
+      for (let i = 0; i < 11; i++) slowly = await run(T + HOUR + i * 6 * HOUR);
+      const readSlowly = slowly.complete && (await Promise.all(many.map(credited))).every(Boolean);
+      await fresh({ start: T });
+      pageSize = 1;
+      deposit(T + HOUR); deposit(T + 2 * HOUR);
+      onPage = async (pageNo) => { if (pageNo > 1) throw { message: 'that page is gone' }; };
+      for (let i = 0; i < 4; i++) await run(T + 3 * HOUR + i * 6 * HOUR);
+      const keptTrying = [...asked];
+      asked = [];
+      await run(T + 3 * HOUR + DAY);
+      check('W4: a reading that takes days of runs still reaches its end; only one that has not moved for a day starts again from the top', readSlowly && JSON.stringify(keptTrying) === '[1,2,2,2,2]' && asked[0] === 1 && +(await scan()).checkedThrough === T, { slowly, keptTrying, asked });
+
       // ---- A company that ignores our paging.
       await fresh({ start: T });
       const reachable = deposit(T + HOUR);
@@ -303,7 +320,7 @@ async function depositCheckChecks(h) {
 
       // ---- Everything at random, against the invariant.
       const broke = [];
-      for (let world = 0; world < 10; world++) {
+      for (let world = 0; world < (Number(process.env.W4_WORLDS) || 10); world++) {
         await fresh({ start: T });
         pageSize = pick([1, 2, 5, 100]);
         process.env.WALLET_DEPOSIT_CHECK_MAX_PAGES = String(pick([1, 3, 50]));
@@ -331,7 +348,7 @@ async function depositCheckChecks(h) {
         onPage = async () => undefined;
         oxs.getFails.clear();
         for (const tx of all) tx.status = 'success';
-        for (let i = 0; i < 40; i++) { clock += 6 * HOUR; await run(clock); if ((await prisma.missingWalletDeposit.count({ where: { nextLookAt: { not: null } } })) === 0 && (await Promise.all(all.map(credited))).every(Boolean)) break; }
+        for (let i = 0; i < 150; i++) { clock += 6 * HOUR; await run(clock); if ((await prisma.missingWalletDeposit.count({ where: { nextLookAt: { not: null } } })) === 0 && (await Promise.all(all.map(credited))).every(Boolean)) break; }
         for (const tx of all) if (!(await credited(tx)) || (await notices(tx)) > 2) broke.push({ world, end: true, tx: tx.id, row: await rowOf(tx) });
       }
       check('W4 invariant: in 10 random worlds (lost webhooks, failing pages and lookups, late listings, pending deposits, any page size and cap), after every run each deposit that was listed at the watermark is credited or still followed; in the end all are credited, once', broke.length === 0, broke.slice(0, 3));

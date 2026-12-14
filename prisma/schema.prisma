@@ -1183,6 +1183,8 @@ model WalletDepositScan {
   passSince       DateTime?        @map("pass_since") @db.Timestamptz
   // The adapter's own text; null on a pass's first page.
   passCursor      String?          @map("pass_cursor")
+  // When the pass last got a page further: one that is stuck for a day starts again from the top.
+  passMovedAt     DateTime?        @map("pass_moved_at") @db.Timestamptz
   lastCompletedAt DateTime?        @map("last_completed_at") @db.Timestamptz
   createdAt       DateTime         @default(now()) @map("created_at") @db.Timestamptz
   updatedAt       DateTime?        @updatedAt @map("updated_at") @db.Timestamptz

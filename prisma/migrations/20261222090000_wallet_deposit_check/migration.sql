@@ -19,6 +19,7 @@ CREATE TABLE "wallet_deposit_scans" (
     "pass_started_at" TIMESTAMPTZ,
     "pass_since" TIMESTAMPTZ,
     "pass_cursor" TEXT,
+    "pass_moved_at" TIMESTAMPTZ,
     "last_completed_at" TIMESTAMPTZ,
     "created_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updated_at" TIMESTAMPTZ,

@@ -34,8 +34,11 @@ const RUN_LOCK_KEY = 'wallet-deposits:check:lock';
 /** Renewed before every page and every deposit; each of those waits on at most a few provider calls of 30 s. */
 const RUN_LOCK_TTL_MS = 10 * 60 * 1000;
 const MINUTE_MS = 60_000;
-/** A reading not finished by then starts again from the first page, in case its cursor no longer works. Nothing is lost. */
-const PASS_MAX_AGE_MS = 24 * 60 * MINUTE_MS;
+/**
+ * A reading that has got no further for this long starts again from the first page, in case its cursor no longer works.
+ * Never by its age: one that needs many runs would then start over for ever, and not reach its end.
+ */
+const PASS_STUCK_MS = 24 * 60 * MINUTE_MS;
 /** Deposits looked at per company and run. The rest are due in the next one, oldest first. */
 const MAX_LOOKS_PER_RUN = 200;
 const MAX_RESULT_LENGTH = 300;
@@ -126,8 +129,8 @@ export function verdictOf(delivery: WalletDelivery): Verdict {
  * missed. What it cannot find is a deposit the company lists later than the overlap, or never.
  *
  * A reading that fails or meets the page cap moves nothing: the next run goes on from the page it reached, and deposits
- * that arrive meanwhile can only push others further down the list, where they are still to be read. (After a day it starts
- * again from the top, in case the place it kept is no good.)
+ * that arrive meanwhile can only push others further down the list, where they are still to be read. (One that has
+ * got no further for a day starts again from the top, in case the place it kept is no good.)
  *
  * A row that cannot be finished goes to a person after RECONCILE_MAX_ATTEMPTS looks (about 40 hours), and is still looked at
  * every RECONCILE_BACKOFF_MAX_HOURS, so it closes itself if that comes to work.
@@ -284,11 +287,19 @@ export class WalletDepositCheckService {
 
   /** The reading under way, or a new one. */
   private async passOf(scan: WalletDepositScan, now: Date): Promise<Pass> {
-    const { provider, accountRef, passStartedAt, passSince, passCursor } = scan;
+    const {
+      provider,
+      accountRef,
+      passStartedAt,
+      passSince,
+      passCursor,
+      passMovedAt,
+    } = scan;
     if (
       passStartedAt &&
       passSince &&
-      now.getTime() - passStartedAt.getTime() < PASS_MAX_AGE_MS
+      passMovedAt &&
+      now.getTime() - passMovedAt.getTime() < PASS_STUCK_MS
     ) {
       return { startedAt: passStartedAt, since: passSince, cursor: passCursor };
     }
@@ -304,6 +315,7 @@ export class WalletDepositCheckService {
         passStartedAt: pass.startedAt,
         passSince: pass.since,
         passCursor: null,
+        passMovedAt: now,
       },
     });
     return pass;
@@ -372,8 +384,9 @@ export class WalletDepositCheckService {
                 passStartedAt: null,
                 passSince: null,
                 passCursor: null,
+                passMovedAt: null,
               }
-            : { passCursor: page.next },
+            : { passCursor: page.next, passMovedAt: now },
       });
       if (count !== 1) throw new Error('another run is reading this list');
       await db.missingWalletDeposit.updateMany({
