@@ -1,7 +1,11 @@
 import { Injectable } from '@nestjs/common';
 import { Otp, Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
-import { hashSecret, verifySecret } from '../../utils/crypto.util';
+import {
+  hashSecret,
+  verifySecret,
+  verifySecretOrDecoy,
+} from '../../utils/crypto.util';
 import {
   generateOtpCode,
   isValidOtpCodeFormat,
@@ -36,10 +40,15 @@ export class OtpService {
     });
   }
 
+  /** `userId` null: there is no such account. Null after the same hashing as a wrong code (B258). */
   async verifyPasswordResetCode(
-    userId: string,
+    userId: string | null,
     code: string,
   ): Promise<Otp | null> {
+    if (userId === null) {
+      await verifySecretOrDecoy(normalizeOtpCodeInput(code), null);
+      return null;
+    }
     return this.verifyCode(userId, code, OTP_PURPOSE.PASSWORD_RESET);
   }
 
@@ -177,12 +186,16 @@ export class OtpService {
       orderBy: { expiresAt: 'desc' },
     });
 
+    let compared = false;
     for (const otp of otps) {
       if (!(await this.claimAttempt(otp.id))) continue;
+      compared = true;
       if (await verifySecret(normalizedCode, otp.codeHash)) {
         return otp;
       }
     }
+    // B258: "no code was sent" must not answer faster than "wrong code".
+    if (!compared) await verifySecretOrDecoy(normalizedCode, null);
 
     return null;
   }

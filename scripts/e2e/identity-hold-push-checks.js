@@ -338,7 +338,7 @@ async function pushReachChecks(h) {
     'logging that device out': ['own', (u) => from(u.own, '/user/device/logout', { deviceId: JSON.stringify(UA.other) })],
     'log out everywhere': ['', (u) => from(u.own, '/user/logout-all')],
     'a password reset': ['', async (u) => {
-      await api('POST', '/auth/forgot-password', { body: { email: u.email } });
+      await h.forgotPassword(u.email);
       return api('POST', '/auth/reset-password', { body: { email: u.email, code: signInCodes.get(u.email), newPassword: NEW_PASSWORD, confirmNewPassword: NEW_PASSWORD } });
     }],
     'a password change (this phone stays signed in)': ['own', (u) => from(u.own, '/user/change-password', { currentPassword: PASSWORD, newPassword: NEW_PASSWORD, confirmNewPassword: NEW_PASSWORD })],
