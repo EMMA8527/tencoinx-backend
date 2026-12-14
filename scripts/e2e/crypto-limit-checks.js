@@ -283,7 +283,7 @@ async function sendLimitChecks(h) {
 }
 
 async function accountPrivacyChecks(h) {
-  const { check, prisma, api, app, dist, PIN, PASSWORD, withPatched, resetLimits, signUpAndIn, signInCodes, waitFor } = h;
+  const { check, prisma, api, app, dist, PIN, PASSWORD, withPatched, resetLimits, signUpAndIn, signInCodes, waitFor, hashing } = h;
   const { MailService } = dist('services/mail/mail.service');
   const { API_MESSAGES } = dist('common/constants/api-messages');
   const { OtpService } = dist('services/otp/otp.service');
@@ -296,23 +296,25 @@ async function accountPrivacyChecks(h) {
   await prisma.user.update({ where: { id: frozen.userId }, data: { accountStatus: 'FROZEN' } });
   const emails = { unknown: `nobody-${randomUUID()}@e2e.test`, deleted: gone.email, live: live.email, frozen: frozen.email };
 
-  /** Each email's answer, and the least time it took in `rounds` goes (taken in turns, so a slow moment hits them all). */
-  const compare = async (ask, rounds = 6) => {
-    const seen = Object.fromEntries(Object.keys(emails).map((who) => [who, { ms: Infinity }]));
-    for (let i = 0; i < rounds; i++) for (const [who, email] of Object.entries(emails)) {
+  /**
+   * Each email's answer, how long it took, and the hashes computed for it. A hash is nearly all of the time, so one hash
+   * each is the same time; the clock itself depends on what else the machine does, so it is only shown.
+   */
+  const compare = async (ask) => {
+    const seen = {};
+    for (const [who, email] of Object.entries(emails)) {
       await resetLimits();
-      const from = performance.now();
+      const [from, hashed] = [performance.now(), hashing.count];
       const answer = await ask(email);
-      seen[who].ms = Math.min(seen[who].ms, performance.now() - from);
-      seen[who].answer = statusAndText(answer);
+      seen[who] = { ms: performance.now() - from, hashes: hashing.count - hashed, answer: statusAndText(answer) };
     }
-    const times = Object.values(seen).map((s) => s.ms);
-    return { seen, oneAnswer: same(Object.values(seen).map((s) => s.answer)), oneTime: Math.min(...times) > 0.6 * Math.max(...times) };
+    const each = Object.values(seen);
+    return { seen, oneAnswer: same(each.map((s) => s.answer)), oneHash: each.every((s) => s.hashes === 1) };
   };
   const signIn = (email, password) => api('POST', '/auth/signin', { body: { email, password } });
 
   const wrong = await compare((email) => signIn(email, 'Wrong-password-1'));
-  check('B258: with a wrong password an unknown email, a deleted account, a frozen one and a live one get the same 401, in the same time', removed.status === 200 && wrong.oneAnswer && wrong.oneTime && wrong.seen.deleted.answer.join() === `401,${API_MESSAGES.INVALID_CREDENTIALS}`, wrong.seen);
+  check('B258: with a wrong password an unknown email, a deleted account, a frozen one and a live one get the same 401, after the same one hash', removed.status === 200 && wrong.oneAnswer && wrong.oneHash && wrong.seen.deleted.answer.join() === `401,${API_MESSAGES.INVALID_CREDENTIALS}`, wrong.seen);
   await resetLimits();
   const right = { deleted: statusAndText(await signIn(gone.email, PASSWORD)), frozen: statusAndText(await signIn(frozen.email, PASSWORD)) };
   check('B258: whoever knows the password is told the account is deleted, or cannot sign in, as before', JSON.stringify(right) === JSON.stringify({ deleted: [401, API_MESSAGES.ACCOUNT_DELETED], frozen: [401, API_MESSAGES.UNABLE_TO_SIGN_IN] }), right);
@@ -324,19 +326,20 @@ async function accountPrivacyChecks(h) {
 
   // Forgotten password: the mail takes two seconds, or fails; nobody can tell from the answer.
   const mailed = [];
-  const slow = await withPatched(MailService.prototype, 'sendPasswordResetCode', async (email) => { mailed.push(email); await new Promise((resolve) => setTimeout(resolve, 2_000)); }, async () => {
-    const asked = await compare((email) => api('POST', '/auth/forgot-password', { body: { email } }), 1);
+  let delivered = 0;
+  const slow = await withPatched(MailService.prototype, 'sendPasswordResetCode', async (email) => { mailed.push(email); await new Promise((resolve) => setTimeout(resolve, 2_000)); delivered += 1; }, async () => {
+    const asked = { ...(await compare((email) => api('POST', '/auth/forgot-password', { body: { email } }))), delivered };
     await waitFor(() => mailed.length > 0);
     await new Promise((resolve) => setTimeout(resolve, 300)); // the others would have been written to by now
     return asked;
   });
   const failed = await withPatched(MailService.prototype, 'sendPasswordResetCode', async (email) => { mailed.push(email); throw new Error('could not send'); }, async () => {
-    const asked = await compare((email) => api('POST', '/auth/forgot-password', { body: { email } }), 1);
+    const asked = await compare((email) => api('POST', '/auth/forgot-password', { body: { email } }));
     await waitFor(() => mailed.length > 1);
     return asked;
   });
   check('B258: a forgotten password gets one answer for every email before any mail is sent, also when the mail is slow or fails; only the live account is written to',
-    slow.oneAnswer && failed.oneAnswer && slow.seen.live.answer.join() === `200,${API_MESSAGES.OTP_EMAIL_ACK}` && failed.seen.live.answer[0] === 200 && slow.seen.live.ms < 1_000 && mailed.every((email) => email === live.email), { slow: slow.seen, failed: failed.seen, mailed: mailed.length });
+    slow.oneAnswer && failed.oneAnswer && slow.seen.live.answer.join() === `200,${API_MESSAGES.OTP_EMAIL_ACK}` && failed.seen.live.answer[0] === 200 && slow.delivered === 0 && mailed.every((email) => email === live.email), { slow: slow.seen, failed: failed.seen, mailed: mailed.length });
 
   // Resetting with a code: "none was sent" and "wrong code" look alike.
   const reset = (email, value) => api('POST', '/auth/reset-password', { body: { email, code: value, newPassword: 'An0ther-Secret-Pw7', confirmNewPassword: 'An0ther-Secret-Pw7' } });
@@ -344,10 +347,10 @@ async function accountPrivacyChecks(h) {
   await resetLimits();
   await api('POST', '/auth/forgot-password', { body: { email: live.email } });
   const sent = await waitFor(() => signInCodes.get(live.email));
-  const guesses = await compare((email) => reset(email, sent === '000000' ? '111111' : '000000'), 4); // the code allows 5 tries
+  const guesses = await compare((email) => reset(email, sent === '000000' ? '111111' : '000000'));
   await resetLimits();
   const changed = await reset(live.email, sent);
-  check('B258: a wrong reset code gets the same 400 in the same time whether a code was sent or there is no such account; the right one still resets', guesses.oneAnswer && guesses.oneTime && guesses.seen.live.answer[0] === 400 && changed.status === 200, { guesses: guesses.seen, changed: changed.body });
+  check('B258: a wrong reset code gets the same 400 after the same one hash whether a code was sent or there is no such account; the right one still resets', guesses.oneAnswer && guesses.oneHash && guesses.seen.live.answer[0] === 400 && changed.status === 200, { guesses: guesses.seen, changed: changed.body });
 }
 
 module.exports = { limitLogicChecks, sendLimitChecks, accountPrivacyChecks };

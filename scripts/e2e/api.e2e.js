@@ -304,6 +304,15 @@ async function resetLimits() {
   await Promise.all([deleteRedisKeys('withdraw-limit:*'), deleteRedisKeys('pin:*'), deleteRedisKeys('throttle:*')]);
 }
 
+// Counts the password, PIN and code hashes: what makes a sign-in answer slow or fast (B258). Before the app is loaded,
+// because it keeps the function it finds.
+const hashing = { count: 0 };
+{
+  const nodeCrypto = require('node:crypto');
+  const realScrypt = nodeCrypto.scrypt;
+  nodeCrypto.scrypt = (...args) => { hashing.count += 1; return realScrypt(...args); };
+}
+
 const { NestFactory } = require('@nestjs/core');
 const { getQueueToken } = require('@nestjs/bull');
 const { Prisma } = require('@prisma/client');
@@ -8235,7 +8244,7 @@ async function main() {
 
   await section('Limits logic: the age of a price, exact products, references (B325, B250, B301)', () => limitLogicChecks({ check, dist }));
   await section('Limits: crypto sends in USD, what can be sent, locked funds, withdrawals not ours (B250, B253, B287, B300)', () => sendLimitChecks({ check, prisma, api, app, dist, PIN, oxs, withPatched, resetLimits, signUpAndIn, addPayoutAccount, openxswitchWebhook, notifyEvents, deposit }));
-  await section('Limits privacy: signing in and recovering say nothing about an account (B258)', () => accountPrivacyChecks({ check, prisma, api, app, dist, PIN, PASSWORD, withPatched, resetLimits, signUpAndIn, signInCodes, waitFor }));
+  await section('Limits privacy: signing in and recovering say nothing about an account (B258)', () => accountPrivacyChecks({ check, prisma, api, app, dist, PIN, PASSWORD, withPatched, resetLimits, signUpAndIn, signInCodes, waitFor, hashing }));
 
   await section('W2 recording: the OpenXSwitch requests, answers and stored rows are those of ca62210', async () => {
     const recording = await recordWallets({
