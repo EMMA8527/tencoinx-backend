@@ -101,6 +101,10 @@ async function recordWallets(h) {
     await useKey('wallet-recording-key-a');
     await prisma.cryptoTransaction.updateMany({ where: { type: 'WITHDRAW', status: 'pending', needsReview: false }, data: { needsReview: true, reviewReason: 'e2e-parked' } });
     await prisma.cryptoTradeTransaction.updateMany({ where: { status: { in: ['PENDING', 'PROCESSING'] }, needsReview: false }, data: { needsReview: true, reviewReason: 'e2e-parked' } });
+    // The naira rows other sections left open too: their backoff would otherwise end in the middle of a recorded run, or not.
+    const tomorrow = { nextReconcileAt: new Date(Date.now() + 86_400_000) };
+    await prisma.fiatTransaction.updateMany({ where: { type: 'WITHDRAW', status: 'PROCESSING', needsReview: false }, data: tomorrow });
+    await prisma.pendingCharge.updateMany({ data: tomorrow });
 
     const who = await h.signUpAndIn('w2recorder', 'ng_ngn', { verifiedAs: 'E2E Tester' });
     const unverified = await h.signUpAndIn('w2unverified', 'ng_ngn');
