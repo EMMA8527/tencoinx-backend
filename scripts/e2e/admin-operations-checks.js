@@ -84,10 +84,12 @@ async function adminOperationsChecks(h) {
 
   // --- All or nothing ---------------------------------------------------------------------------------------------------
   const { AdminAudit } = admin('audit/admin-audit.service');
-  const record = AdminAudit.prototype.record;
+  const audit = get(AdminAudit); // the instance: an earlier section's withPatched leaves its own copy there
+  const { record } = audit;
+  let faults = 0;
   const untouched = async () => (await proposal(open.id)).status === 'OPEN' && (await balanceOf(ola.userId)).isZero() && (await prisma.unmatchedDeposit.findUnique({ where: { id: parked.id } })).status === 'NEEDS_REVIEW' && (await prisma.fiatTransaction.count({ where: { userId: ola.userId } })) === 0;
-  const broken = await withPatched(AdminAudit.prototype, 'record', function (tx, context, entry) { if (entry.action === 'proposal.approved') throw new Error('the last write failed'); return record.call(this, tx, context, entry); }, () => approve(open.id));
-  check('when the last write of an approval fails, the credit is undone with it', broken.status === 500 && (await untouched()), said(broken));
+  const broken = await withPatched(audit, 'record', function (tx, context, entry) { if (entry.action === 'proposal.approved') { faults += 1; throw new Error('the last write failed'); } return record.call(this, tx, context, entry); }, () => approve(open.id));
+  check('when the last write of an approval fails, the credit is undone with it', faults === 1 && broken.status === 500 && (await untouched()), said(broken));
   flw.verifyDown = true;
   const unanswered = await approve(open.id);
   flw.verifyDown = false;
@@ -237,13 +239,17 @@ async function adminOperationsChecks(h) {
   check('no tool acts on crypto', same(coinItem.actions, []) && onCoins.every(conflict) && (await prisma.cryptoTransaction.findUnique({ where: { id: coins.id } })).needsReview, said(onCoins));
 
   // --- The queue ------------------------------------------------------------------------------------------------------------
-  const whole = dataOf(await see('/reviews?limit=100'));
-  const pages = [];
-  for (let cursor = ''; cursor !== null;) { const { body } = await see(`/reviews?limit=1${cursor && `&cursor=${cursor}`}`); pages.push(...body.data); cursor = body.nextCursor; }
+  const readAll = async (path, limit) => {
+    const rows = [];
+    for (let cursor = ''; cursor !== null;) { const { body } = await see(`${path}limit=${limit}${cursor && `&cursor=${cursor}`}`); rows.push(...body.data); cursor = body.nextCursor; }
+    return rows;
+  };
+  const whole = await readAll('/reviews?', 100);
+  const pages = await readAll('/reviews?', 1);
   const summary = dataOf(await see('/reviews/summary'));
   check('the queue is oldest first over all sources, and read one by one it is the same', whole.length >= 3 && whole.some((r) => r.source === 'CHARGE') && whole.every((r, n) => n === 0 || whole[n - 1].waitingSince <= r.waitingSince) && same(pages.map((r) => r.id), whole.map((r) => r.id)), whole.map((r) => [r.source, r.waitingSince]));
   check('its counts are those of the list', summary.length === 5 && summary.every((s) => s.count === whole.filter((r) => r.source === s.source).length && s.oldestAt === (whole.find((r) => r.source === s.source)?.waitingSince ?? null)), summary);
-  const [byCoin, byReason, byCustomer] = await Promise.all(['currency=usdt', 'reason=UNKNOWN_CUSTOMER', `customerId=${ola.userId}`].map((q) => see(`/reviews?limit=100&${q}`).then(dataOf)));
+  const [byCoin, byReason, byCustomer] = await Promise.all(['currency=usdt', 'reason=UNKNOWN_CUSTOMER', `customerId=${ola.userId}`].map((q) => readAll(`/reviews?${q}&`, 100)));
   check('it is filtered by currency, reason and customer', byCoin.every((r) => r.currency === 'USDT') && byCoin.some((r) => r.id === coins.id) && byReason.length > 0 && byReason.every((r) => r.reason === 'UNKNOWN_CUSTOMER') && byCustomer.length > 0 && byCustomer.every((r) => r.customer.id === ola.userId));
   const chargeAgain = await act(`/reviews/CHARGE/${charge.id}/look-again`, { reason: REASON });
   check('a charge that never became final can be asked about again', chargeAgain.status === 200 && (await prisma.pendingCharge.findUnique({ where: { id: charge.id } })).status === 'OPEN', said(chargeAgain));
@@ -313,7 +319,7 @@ async function adminOperationsChecks(h) {
     await prisma.kycHistory.updateMany({ where: { userId: lara.userId, provider: 'DOJAH' }, data: { metaData: { outcome: 'failed', verificationStatus: 'Failed', dojahMessage: 'DOJAH SAYS: face of John' } } });
     await look(`/kyc/${lara.userId}`);
     const totals = dataOf(await look('/kyc/summary'));
-    const reviewing = dataOf(await look('/kyc?status=REVIEW&limit=100'));
+    const reviewing = await readAll('/kyc?status=REVIEW&', 100);
     check('the KYC totals are those of the list', totals.review === reviewing.length && totals.verifiedThisWeek >= 1 && totals.failedThisWeek >= 1, totals);
     const all = JSON.stringify(answers);
     check('no KYC answer has an ID number, a photo, the name on the ID or Dojah\'s own text', ![kycRecord(kemi).value, kycRecord(lara).value, 'selfie_url', 'https://files', 'Zebulon', 'DOJAH SAYS'].some((text) => all.includes(text)));
@@ -326,14 +332,15 @@ async function adminOperationsChecks(h) {
   await prisma.cryptoWalletAsset.createMany({ data: [{ ticker: 'USDT', tokenName: 'Tether', tokenSymbol: 'USDT', chain: 'tron', decimals: 6, balance: '12.345678', userId: ola.userId, cryptoWalletId: wallet.id }] });
   const totals = dataOf(await see('/wallets/summary'));
   const ledger = await prisma.$queryRaw`SELECT currency, sum(after_balance)::text AS total, count(*) FILTER (WHERE after_balance > 0)::int AS customers FROM (SELECT DISTINCT ON (user_id, currency) currency, after_balance FROM fiat_balance_histories ORDER BY user_id, currency, sequence DESC) newest GROUP BY currency ORDER BY currency`;
-  check('the wallet totals are the ledger\'s, a currency a line', same(totals.fiat.map(({ currency, total, customers }) => [currency, total, customers]), ledger.map((r) => [r.currency, r.total, r.customers])), { totals: totals.fiat, ledger });
+  check('the wallet totals are the ledger\'s, a currency a line', same(totals.fiat.filter((r) => ledger.some((l) => l.currency === r.currency)).map(({ currency, total, customers }) => [currency, total, customers]), ledger.map((r) => [r.currency, r.total, r.customers])) && totals.fiat.every((r) => ledger.some((l) => l.currency === r.currency) || (r.total === '0.00' && r.customers === 0 && Number(r.locked) > 0)), { totals: totals.fiat, ledger });
+  const leaving = new Map();
+  for (const t of await prisma.cryptoTransaction.findMany({ where: { type: 'WITHDRAW', status: 'pending' }, include: { cryptoWallet: true } })) { const key = `${t.tokenSymbol.toUpperCase()} ${t.cryptoWallet.chain}`; leaving.set(key, (leaving.get(key) ?? new Prisma.Decimal(0)).plus(t.amount)); }
   const usdt = totals.crypto.find((r) => r.token === 'USDT' && r.network === 'tron');
-  check('coins are per coin and network, with what is on its way out', usdt.held === '1.5' && new Prisma.Decimal(usdt.total).gte('12.345678'), totals.crypto);
-  const holders = dataOf(await see('/wallets?currency=NGN&limit=100'));
-  const steps = [];
-  for (let cursor = ''; cursor !== null;) { const { body } = await see(`/wallets?currency=NGN&limit=1${cursor && `&cursor=${cursor}`}`); steps.push(...body.data); cursor = body.nextCursor; }
+  check('coins are per coin and network, with what is on its way out', same(totals.crypto.filter((r) => r.held !== '0').map((r) => [`${r.token} ${r.network}`, r.held]).sort(), [...leaving].map(([key, sum]) => [key, sum.toFixed()]).sort()) && leaving.get('USDT tron').gte('1.5') && new Prisma.Decimal(usdt.total).gte('12.345678'), totals.crypto);
+  const holders = await readAll('/wallets?currency=NGN&', 100);
+  const steps = await readAll('/wallets?currency=NGN&', 1);
   const waleRow = holders.find((r) => r.customer.id === wale.userId);
-  check('wallets come largest first, the same one by one, with the customer\'s own balance and what is locked', holders.every((r, n) => Number(r.balance) > 0 && (n === 0 || Number(holders[n - 1].balance) >= Number(r.balance))) && (holders.length === 100 || same(steps, holders)) && waleRow.balance === (await balanceOf(wale.userId)).toFixed(2) && Number(waleRow.locked) >= 1234, waleRow);
+  check('wallets come largest first, the same one by one, with the customer\'s own balance and what is locked', holders.every((r, n) => Number(r.balance) > 0 && (n === 0 || Number(holders[n - 1].balance) >= Number(r.balance))) && same(steps, holders) && waleRow.balance === (await balanceOf(wale.userId)).toFixed(2) && Number(waleRow.locked) >= 1234, waleRow);
   const badCalls = [await see('/wallets?network=tron'), await see('/wallets?cursor=bm90LWE'), await see('/wallets?type=ALL')];
   const coinRows = dataOf(await see('/wallets?type=CRYPTO&currency=USDT&network=tron&search=ops_ola'));
   check('coins are another list; what does not fit is refused', coinRows.length === 1 && coinRows[0].balance === '12.345678' && coinRows[0].locked === '1.5' && badCalls.every((r) => [400, 422].includes(r.status)), said(badCalls));
