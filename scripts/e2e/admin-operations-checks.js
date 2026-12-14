@@ -398,6 +398,11 @@ async function adminOperationsChecks(h) {
     const asReal = (get) => withPatched(dojah, 'getVerification', DojahService.prototype.getVerification, () => withPatched(axios, 'get', get, () => nameOf(kemi.userId)));
     const noAnswer = [await asReal(async () => { throw new Error('timeout of 10000ms exceeded'); }), await asReal(async () => ({ data: {} }))];
     check('a record without a name, or of another customer, is a 409; no clear answer a 503; none of them is a look', [without, somebodyElse].every((r) => is(r, 409, 'NO_NAME_ON_RECORD') && /has no name/.test(r.body.message)) && noAnswer.every((r) => r.status === 503) && (await looked()) === countBefore, said([without, somebodyElse, ...noAnswer]));
+    const newest = await prisma.kycHistory.findFirst({ where: { userId: kemi.userId, provider: 'DOJAH' }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] });
+    await prisma.kycHistory.update({ where: { id: newest.id }, data: { metaData: {} } });
+    const unknown = await nameOf(kemi.userId);
+    await prisma.kycHistory.update({ where: { id: newest.id }, data: { metaData: newest.metaData } });
+    check('a check we hold no reference of has no name either', is(unknown, 409, 'NO_NAME_ON_RECORD') && (await looked()) === countBefore, said(unknown));
     const mayNot = await staff('kyc:view', 'customers:view', 'customers:view_private');
     const asksNow = asked.length;
     const notHeld = [await nameOf(ola.userId), await nameOf(randomUUID()), await nameOf(kemi.userId, mayNot)];
