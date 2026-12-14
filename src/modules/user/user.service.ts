@@ -42,7 +42,7 @@ import {
   assertAccountNotDeleted,
   lockActiveSessions,
   lockProfileRow,
-  lockUserDevices,
+  endDevicePush,
   rethrowTransientConflictAs503,
 } from '../../utils/row-locks.util';
 
@@ -212,25 +212,31 @@ export class UserService {
   async logout(req: AuthRequest): Promise<{ message: string }> {
     const context = clientContextFromRequest(req);
 
-    const { user, sessionId } = req;
+    const { user, session, sessionId } = req;
 
-    await this.prisma.userSession.updateMany({
-      where: {
-        id: sessionId,
-        userId: user.id,
-        status: SessionStatus.ACTIVE,
-      },
-      data: { status: SessionStatus.REVOKED },
-    });
+    // Lock order steps 5, 6. The session may have run out already (AllowExpiredSession): signing out still ends its pushes.
+    await this.prisma.$transaction(async (tx) => {
+      await tx.userSession.updateMany({
+        where: {
+          id: sessionId,
+          userId: user.id,
+          status: { not: SessionStatus.REVOKED },
+        },
+        data: { status: SessionStatus.REVOKED },
+      });
+      if (session.deviceId) {
+        await endDevicePush(tx, user.id, { only: session.deviceId });
+      }
 
-    await this.prisma.userAuditLog.create({
-      data: {
-        userId: user.id,
-        sessionId: sessionId,
-        action: 'USER_SIGNOUT',
-        description: 'Signed out',
-        ipAddress: context.ipAddress,
-      },
+      await tx.userAuditLog.create({
+        data: {
+          userId: user.id,
+          sessionId: sessionId,
+          action: 'USER_SIGNOUT',
+          description: 'Signed out',
+          ipAddress: context.ipAddress,
+        },
+      });
     });
 
     return { message: API_MESSAGES.SIGNED_OUT };
@@ -270,6 +276,7 @@ export class UserService {
         data: { status: SessionStatus.REVOKED },
       });
 
+      await endDevicePush(tx, userId, { only: device.id });
       await tx.userDevice.update({
         where: { id: device.id },
         data: { isCurrent: false },
@@ -307,7 +314,7 @@ export class UserService {
         data: { status: SessionStatus.REVOKED },
       });
 
-      await lockUserDevices(tx, userId);
+      await endDevicePush(tx, userId);
       await tx.userDevice.updateMany({
         where: { userId },
         data: { isCurrent: false },
@@ -331,7 +338,7 @@ export class UserService {
     req: AuthRequest,
     dto: ChangePasswordDto,
   ): Promise<{ message: string }> {
-    const { user, sessionId } = req;
+    const { user, session, sessionId } = req;
 
     const userId = user.id;
 
@@ -382,6 +389,8 @@ export class UserService {
         },
         data: { status: SessionStatus.REVOKED },
       });
+      // Every other phone's, one whose session had already run out included; this one stays signed in.
+      await endDevicePush(tx, userId, { except: session.deviceId });
 
       await tx.userAuditLog.create({
         data: {
@@ -522,10 +531,16 @@ export class UserService {
         throw new BadRequestException(API_MESSAGES.INVALID_VERIFICATION_CODE);
       }
 
-      // A new PIN: the PIN sign-in hard lock (B20) is lifted with it.
+      // A new PIN: the PIN sign-in hard lock (B20) is lifted with it. pinRecoveredAt starts the withdrawal hold (D-030)
+      // in the same UPDATE, so the new PIN is never accepted without it.
       await tx.user.update({
         where: { id: user.id },
-        data: { pinHash, pinResetAt: now, pinSignInLockedAt: null },
+        data: {
+          pinHash,
+          pinResetAt: now,
+          pinRecoveredAt: now,
+          pinSignInLockedAt: null,
+        },
       });
 
       await tx.userAuditLog.create({
@@ -592,10 +607,11 @@ export class UserService {
           },
           data: { status: SessionStatus.REVOKED },
         });
+        await endDevicePush(tx, userId);
 
         await tx.userProfile.updateMany({
           where: { userId },
-          data: { phoneVerified: false },
+          data: { phoneVerified: false, pushNotificationToken: null },
         });
 
         await tx.userAuditLog.create({

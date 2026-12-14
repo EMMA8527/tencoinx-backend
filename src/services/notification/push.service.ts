@@ -1,13 +1,9 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
-import { SessionStatus } from '@prisma/client';
-import { cert, getApp, getApps, initializeApp } from 'firebase-admin/app';
+import { AccountStatus } from '@prisma/client';
 import { getMessaging, type Messaging } from 'firebase-admin/messaging';
-import { firebaseCredentials } from '../../config/env.config';
 import { PrismaService } from '../../prisma/prisma.service';
 import { lockPushTokenRows } from '../../utils/row-locks.util';
-
-/** Our own named app, so a library that initialises the default Firebase app cannot clash with it. */
-const FIREBASE_APP_NAME = 'tencoinx-push';
+import { firebaseApp } from './firebase-app';
 
 /** A customer rarely has more than a few signed-in devices; the cap bounds one job's work. */
 const MAX_DEVICES_PER_USER = 20;
@@ -62,21 +58,13 @@ export class PushService implements OnModuleInit {
   constructor(private readonly prisma: PrismaService) {}
 
   onModuleInit(): void {
-    const credentials = firebaseCredentials();
-    if (!credentials) {
+    const app = firebaseApp();
+    if (!app) {
       this.logger.warn(
         'Push notifications are disabled: FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL and FIREBASE_PRIVATE_KEY are not all set. In-app notifications still work.',
       );
       return;
     }
-    const app = getApps().some(
-      (existing) => existing.name === FIREBASE_APP_NAME,
-    )
-      ? getApp(FIREBASE_APP_NAME)
-      : initializeApp(
-          { credential: cert(credentials), projectId: credentials.projectId },
-          FIREBASE_APP_NAME,
-        );
     this.messaging = getMessaging(app);
     this.logger.log('Push notifications enabled (FCM)');
   }
@@ -86,7 +74,10 @@ export class PushService implements OnModuleInit {
   }
 
   /**
-   * Sends to every device of the customer that has a token and a live session, so a signed-out phone gets nothing.
+   * Sends to every device of the customer that has a token, whether or not its session has run out of time: a customer
+   * who signed in this morning hears of tonight's deposit. Signing out, a password reset or change and account deletion
+   * clear the token (endDevicePush), so a token here is one nobody ended. The account is checked as it stands now: a
+   * deleted, suspended or frozen one is sent nothing.
    * Tokens are unique per device row (schema), so nobody receives another customer's push. O(devices) sends, capped.
    */
   async sendToUser(userId: string, message: PushMessage): Promise<PushResult> {
@@ -94,14 +85,11 @@ export class PushService implements OnModuleInit {
     if (!messaging)
       return { disabled: true, targeted: 0, sent: 0, cleared: 0, failed: 0 };
 
-    const now = new Date();
     const devices = await this.prisma.userDevice.findMany({
       where: {
         userId,
         pushToken: { not: null },
-        sessions: {
-          some: { status: SessionStatus.ACTIVE, expiresAt: { gt: now } },
-        },
+        user: { deletedAt: null, accountStatus: AccountStatus.ACTIVE },
       },
       select: { id: true, pushToken: true },
       orderBy: { pushTokenUpdatedAt: 'desc' },

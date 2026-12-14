@@ -204,6 +204,13 @@ export const CUSTOMER_VISIBLE_CRYPTO = {
   NOT: [{ needsReview: true, type: TransactionType.DEPOSIT }],
 } satisfies Prisma.CryptoTransactionWhereInput;
 
+/**
+ * D-030: whether a read may show this customer their own wallet address, which anyone can send crypto to. History never
+ * fails for an unverified identity; it leaves that address out. O(1).
+ */
+const mayReceiveCrypto = (user: AuthRequest['user']): boolean =>
+  user.profile?.identityVerified === true;
+
 @Injectable()
 export class CryptoService {
   private readonly logger = new Logger(CryptoService.name);
@@ -343,7 +350,9 @@ export class CryptoService {
     return prices;
   }
 
+  /** D-030: an address to receive crypto is given out, and a wallet made, only for a verified identity. */
   async getWallets(req: AuthRequest, payload: GetWalletsDto) {
+    this.requireIdentity(req.user, VERIFY_BEFORE.cryptoReceive, 'Receiving');
     return {
       data: await this.ensureWallet(req.user, payload.chain),
     };
@@ -516,6 +525,12 @@ export class CryptoService {
 
   async withdrawAssets(req: AuthRequest, payload: GetWithdrawAssetsDto) {
     const user = req.user;
+
+    // D-030: before any lookup, provider call or hold. Only a key already recorded skips it: that request can replay the
+    // first answer or be refused (withdrawalReplayOnly), never send, and a customer must be able to learn what happened.
+    if (!req.withdrawalReplayOnly) {
+      this.requireIdentity(user, VERIFY_BEFORE.cryptoSend, 'Crypto withdrawal');
+    }
 
     const tokenSymbol = canonicalTokenSymbol(payload.token);
     const { address } = payload;
@@ -1228,12 +1243,21 @@ export class CryptoService {
    * before anything is priced, stored or sent. Called first in buyCrypto and in a buy quote. O(1).
    */
   private buyCustomer(user: AuthRequest['user']): TradeCustomer {
-    const name = requireVerifiedIdentity(user.profile, VERIFY_BEFORE.buy, {
+    const name = this.requireIdentity(user, VERIFY_BEFORE.buy, 'Buy');
+    return { userId: user.id, email: user.email, name };
+  }
+
+  /** The caller's verified name, or the 400 `message` (requireVerifiedIdentity). `action` starts the log line. O(1). */
+  private requireIdentity(
+    user: AuthRequest['user'],
+    message: string,
+    action: string,
+  ): VerifiedName {
+    return requireVerifiedIdentity(user.profile, message, {
       logger: this.logger,
       userId: user.id,
-      action: 'Buy',
+      action,
     });
-    return { userId: user.id, email: user.email, name };
   }
 
   /**
@@ -2456,7 +2480,9 @@ export class CryptoService {
 
     const chainName = await this.chainDisplayNames();
     const items = transactions.map((tx) =>
-      formatCryptoTransactionHistoryItem(tx, chainName(tx.blockchain)),
+      formatCryptoTransactionHistoryItem(tx, chainName(tx.blockchain), {
+        hideOwnAddress: !mayReceiveCrypto(req.user),
+      }),
     );
 
     return {
@@ -2492,6 +2518,7 @@ export class CryptoService {
       data: formatCryptoTransactionHistoryItem(
         transaction,
         chainName(transaction.blockchain),
+        { hideOwnAddress: !mayReceiveCrypto(req.user) },
       ),
     };
   }
@@ -2586,7 +2613,15 @@ export class CryptoService {
       : new Prisma.Decimal(0);
     const txCount = flows.reduce((sum, flow) => sum + Number(flow.count), 0);
 
+    // A buy is delivered to the customer's own wallet; a sale goes to the provider's address.
+    const ownAddressHidden = !mayReceiveCrypto(req.user);
     const items = trades.map((trade) => {
+      const address =
+        trade.type !== TransactionType.BUY_CRYPTO
+          ? trade.settlementAddress
+          : ownAddressHidden
+            ? null
+            : trade.walletAddress;
       const cryptoAmount = decimalString(trade.cryptoAmount);
       const fiatAmount = decimalString(trade.fiatAmount, 2);
       const rate = trade.rate && decimalString(trade.rate);
@@ -2617,14 +2652,8 @@ export class CryptoService {
         tokenName: trade.cryptoCurrency,
         blockchain: trade.cryptoNetwork,
         network: trade.cryptoNetwork,
-        fromAddress:
-          trade.type === TransactionType.BUY_CRYPTO
-            ? trade.walletAddress
-            : trade.settlementAddress,
-        toAddress:
-          trade.type === TransactionType.BUY_CRYPTO
-            ? trade.walletAddress
-            : trade.settlementAddress,
+        fromAddress: address,
+        toAddress: address,
         formattedAmount: `${trade.type === TransactionType.BUY_CRYPTO ? '+' : '-'}${cryptoAmount} ${trade.cryptoCurrency}`,
         date: trade.createdAt.toISOString().split('T')[0],
         time: trade.createdAt.toLocaleTimeString([], {

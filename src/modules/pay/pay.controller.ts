@@ -23,7 +23,7 @@ import {
 import { PayService } from './pay.service';
 import { type AuthRequest } from 'src/common/types/guards.types';
 import { UserPinGuard } from 'src/common/guards/pin.guard';
-import { NewDeviceGuard } from 'src/common/guards/new-device.guard';
+import { WithdrawalHoldGuard } from 'src/common/guards/withdrawal-hold.guard';
 import { UserPhoneVerificationGuard } from 'src/common/guards/phone-verification.guard';
 import { RequirePlatformFeature } from 'src/common/guards/platform-feature.guard';
 import { WithdrawalRateLimit } from 'src/common/interceptor/withdrawal-rate-limit.interceptor';
@@ -46,7 +46,7 @@ export class PayController {
 
   @Post('withdraw')
   @HttpCode(HttpStatus.CREATED)
-  @UseGuards(UserPhoneVerificationGuard, UserPinGuard, NewDeviceGuard)
+  @UseGuards(UserPhoneVerificationGuard, UserPinGuard, WithdrawalHoldGuard)
   @RequirePlatformFeature('fiatWithdrawalsEnabled')
   @WithdrawalRateLimit('fiat')
   @ApiOperation({ summary: 'Initiate a withdrawal to a saved payout account' })
@@ -71,7 +71,7 @@ export class PayController {
 
   @Post('send')
   @HttpCode(HttpStatus.CREATED)
-  @UseGuards(UserPhoneVerificationGuard, UserPinGuard, NewDeviceGuard)
+  @UseGuards(UserPhoneVerificationGuard, UserPinGuard, WithdrawalHoldGuard)
   @RequirePlatformFeature('fiatSendEnabled')
   @ApiOperation({ summary: 'Send money to a TENCOINX member' })
   sendMoney(@Req() req: AuthRequest, @Body() dto: SendMoneyDto) {

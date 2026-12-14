@@ -223,7 +223,11 @@ model User {
   walletRefId       String        @unique @default(uuid()) @map("wallet_ref_id")
   pinHash           String?       @map("pin_hash")
   pinCreatedAt      DateTime?     @map("pin_created_at") @db.Timestamptz
+  // The last time the PIN was set by any route: a change with the old PIN, or a forgotten-PIN reset.
   pinResetAt        DateTime?     @map("pin_reset_at") @db.Timestamptz
+  // D-030: the last forgotten-PIN reset alone, written with the new pin_hash in one UPDATE. Money may not leave the
+  // account for 12 hours after it (WithdrawalHoldGuard). Null: never.
+  pinRecoveredAt    DateTime?     @map("pin_recovered_at") @db.Timestamptz
   // B20: set after PIN_SIGNIN_HARD_LOCK_FAILURES wrong PINs at /auth/signin/pin within 24h. Held in Postgres so it
   // survives a Redis flush. Cleared only by a password + email-code sign-in or a PIN reset.
   pinSignInLockedAt DateTime?     @map("pin_sign_in_locked_at") @db.Timestamptz
@@ -443,7 +447,8 @@ model UserDevice {
   createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz
 
   // FCM registration token. Unique: a phone handed to another customer must stop receiving the first one's pushes.
-  // Cleared when FCM reports it unregistered or invalid.
+  // Cleared when FCM reports it unregistered or invalid, and when the customer ends it: sign-out, password reset or
+  // change, account deletion (endDevicePush). A session that only ran out of time leaves it: pushes still arrive.
   pushToken          String?   @unique @map("push_token")
   pushTokenUpdatedAt DateTime? @map("push_token_updated_at") @db.Timestamptz
 

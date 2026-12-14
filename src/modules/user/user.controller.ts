@@ -24,7 +24,7 @@ import {
   MessageResponseDto,
   UserMeResponseDto,
 } from '../../common/dto/api-response.dto';
-import { AuthGuard } from '../../common/guards/auth.guard';
+import { AllowExpiredSession, AuthGuard } from '../../common/guards/auth.guard';
 import {
   ChangePasswordDto,
   ChangePinDto,
@@ -93,8 +93,13 @@ export class UserController {
   }
 
   @Post('logout')
+  @AllowExpiredSession()
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Sign out and revoke current session' })
+  @ApiOperation({
+    summary: 'Sign out and revoke current session',
+    description:
+      'Also ends pushes to this device. Works with a session that has run out of time (not one already signed out: 401).',
+  })
   @ApiOkResponse({ type: MessageResponseDto })
   @ApiUnauthorizedResponse({ type: ApiErrorResponseDto })
   logout(@Req() req: AuthRequest) {

@@ -17,7 +17,8 @@ export const API_MESSAGES = {
     'Withdrawals are unavailable for the first 12 hours after signing in on a new device.',
   NEW_DEVICE_WITHDRAW_LOCKED_FUNCTION: (timeRemaining: string) =>
     `Withdrawals are locked on new devices. Please try again in ${timeRemaining}.`,
-  // or clean it up slightly:
+  PIN_RESET_WITHDRAW_LOCKED: (timeRemaining: string) =>
+    `Withdrawals are locked after a PIN reset. Please try again in ${timeRemaining}.`,
   PASSWORD_CHANGED: 'Your password has been changed successfully.',
   PIN_CREATED: 'Your PIN has been set successfully.',
   PIN_CHANGED: 'Your PIN has been changed successfully.',

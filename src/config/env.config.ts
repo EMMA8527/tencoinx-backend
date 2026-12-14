@@ -87,6 +87,11 @@ export function firebaseCredentials(): FirebaseCredentials | null {
   return { projectId, clientEmail, privateKey };
 }
 
+/** The iPhone app's bundle id, which Google needs to turn its APNs token into an FCM one; null when not set. */
+export function firebaseIosBundleId(): string | null {
+  return process.env.FIREBASE_IOS_BUNDLE_ID?.trim() || null;
+}
+
 /**
  * The shortest age at which "the provider has no record" may be taken as final. Below a day a slow or retrying provider
  * (Flutterwave: 3 retries 30 minutes apart; OpenXSwitch: up to 12 hours) could still be mistaken for a request that never

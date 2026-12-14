@@ -61,6 +61,7 @@ import {
 import { uniqueViolationFields } from '../../utils/prisma-error.util';
 import {
   lockAccountState,
+  endDevicePush,
   lockActiveSessions,
   lockUserDevices,
 } from '../../utils/row-locks.util';
@@ -600,6 +601,8 @@ export class AuthenticationService {
         },
         data: { status: SessionStatus.REVOKED },
       });
+      // Every phone's, one whose session had already run out included.
+      await endDevicePush(tx, user.id);
 
       await tx.userAuditLog.create({
         data: {
@@ -697,7 +700,7 @@ export class AuthenticationService {
     now: Date,
   ): Promise<string> {
     const deviceCount = await lockUserDevices(tx, userId);
-    // The first device is exempt from the new-device withdrawal hold (NewDeviceGuard).
+    // The first device is exempt from the new-device withdrawal hold (WithdrawalHoldGuard).
     const isFirstDevice = deviceCount === 0;
 
     if (!isFirstDevice) {

@@ -276,7 +276,7 @@ Object.assign(process.env, {
   // One trusted proxy hop: requests without X-Forwarded-For still key on the socket address; the B49/B61 checks send one.
   TRUST_PROXY: '1',
 });
-for (const name of ['FIREBASE_PROJECT_ID', 'FIREBASE_CLIENT_EMAIL', 'FIREBASE_PRIVATE_KEY']) delete process.env[name];
+for (const name of ['FIREBASE_PROJECT_ID', 'FIREBASE_CLIENT_EMAIL', 'FIREBASE_PRIVATE_KEY', 'FIREBASE_IOS_BUNDLE_ID']) delete process.env[name];
 const IORedis = require('ioredis');
 const redis = new IORedis(E2E_REDIS_URL, { maxRetriesPerRequest: 1 });
 
@@ -324,6 +324,7 @@ const { yellowCardCatalogChecks } = require('./yellowcard-catalog-checks');
 const { yellowCardReplayChecks } = require('./yellowcard-replay-checks');
 const { yellowCardCustomerChecks } = require('./yellowcard-customer-checks');
 const { quidaxGhanaChecks } = require('./quidax-ghana-checks');
+const { identityChecks, holdChecks, pushChecks, pushReachChecks } = require('./identity-hold-push-checks');
 
 let app;
 let prisma;
@@ -1916,20 +1917,20 @@ async function main() {
     check('with transaction notifications off, no row and no push', (await prisma.notification.count({ where: { dedupeKey: `deposit.credited:${mutedTx.id}` } })) === 0 && !fcm.sent.some((m) => m.data.reference === muted.reference));
     await prisma.userProfile.update({ where: { userId: alice.userId }, data: { transactionNotificationEnable: true } });
 
-    // m11: push goes only to devices with a live session. Bob signs in on a second phone, registers it, then signs out there.
+    // m11: signing out ends pushes to the phone. Bob signs in on a second phone, registers it, then signs out there.
     const tokenLive = 'e2e-fcm-token-bob-live';
     const tokenSignedOut = 'e2e-fcm-token-bob-signed-out';
     await api('POST', '/profile/push-notification-token', { token: bob.token, body: { token: tokenLive } });
     const secondPhone = await signIn(bob.email, 'TencoinX/2.1 (Android 15; Pixel 9) e2e-bob-second-phone');
     const registered = await api('POST', '/profile/push-notification-token', { token: secondPhone.token, userAgent: 'TencoinX/2.1 (Android 15; Pixel 9) e2e-bob-second-phone', body: { token: tokenSignedOut } });
     const signedOut = await api('POST', '/user/logout', { token: secondPhone.token, userAgent: 'TencoinX/2.1 (Android 15; Pixel 9) e2e-bob-second-phone' });
-    const signedOutDevice = await prisma.userDevice.findFirst({ where: { userId: bob.userId, pushToken: tokenSignedOut } });
+    const tokenCleared = (await prisma.userDevice.count({ where: { pushToken: tokenSignedOut } })) === 0;
     await prisma.userProfile.update({ where: { userId: bob.userId }, data: { pushNotificationEnable: true, transactionNotificationEnable: true } });
     const sentBeforeBob = fcm.sent.length;
     const toBob = await api('POST', '/pay/send', { token: alice.token, body: { receiverId: bob.userId, amount: '5', pin: PIN } });
     await notificationQueueIdle();
     const bobPushes = fcm.sent.slice(sentBeforeBob).filter((m) => m.data.event === 'receive.completed');
-    check('push reaches the signed-in phone and never the signed-out one (devices need a live session)', registered.status === 200 && signedOut.status < 300 && signedOutDevice && toBob.status === 201 && bobPushes.some((m) => m.token === tokenLive) && !bobPushes.some((m) => m.token === tokenSignedOut), { registered: registered.status, signedOut: signedOut.status, device: Boolean(signedOutDevice), tokens: bobPushes.map((m) => m.token) });
+    check('push reaches the signed-in phone and never the signed-out one, whose token is cleared', registered.status === 200 && signedOut.status < 300 && tokenCleared && toBob.status === 201 && bobPushes.some((m) => m.token === tokenLive) && !bobPushes.some((m) => m.token === tokenSignedOut), { registered: registered.status, signedOut: signedOut.status, tokenCleared, tokens: bobPushes.map((m) => m.token) });
   });
 
   await section('Reconciliation of stuck withdrawals (B35)', async () => {
@@ -2885,7 +2886,7 @@ async function main() {
 
   await section('Crypto: one walletId on two chains (m17), deposit references (M6), balance refresh (M4)', async () => {
     await resetLimits();
-    const xia = await signUpAndIn('xia_e2e', 'ng_ngn');
+    const xia = await signUpAndIn('xia_e2e', 'ng_ngn', { verifiedAs: 'E2E Tester' });
     // OpenXSwitch reuses one walletId for a customer's EVM wallets: only the chain tells the rows apart. ETH first, so a
     // lookup by walletId alone would find it.
     const eth = await prisma.cryptoWallet.create({ data: { userId: xia.userId, refId: 'ref-xia', walletId: 'oxs-wallet-xia', chain: 'eth', protocol: 'EVM', address: '0xXiaAddress' } });
@@ -3361,7 +3362,7 @@ async function main() {
     const HOUR = 60 * 60_000;
     const openx = app.get(OpenXSwitchService);
     const lib = openx.client;
-    const wz = await signUpAndIn('wz_e2e', 'ng_ngn');
+    const wz = await signUpAndIn('wz_e2e', 'ng_ngn', { verifiedAs: 'E2E Tester' });
 
     // B74: 5 parallel first requests for a wallet, in two spellings of the chain.
     const createsBefore = oxs.walletCreates.length;
@@ -3384,7 +3385,7 @@ async function main() {
     }
     check('B74: the database refuses a second wallet for the same customer and chain (unique user_id, chain)', duplicateRefused);
     // B83/L3: OpenXSwitch is asked with the chain's slug from its own list, whatever the client sent ("Tron").
-    const wn = await signUpAndIn('wn_e2e', 'ng_ngn');
+    const wn = await signUpAndIn('wn_e2e', 'ng_ngn', { verifiedAs: 'E2E Tester' });
     const namedBefore = oxs.walletCreates.length;
     const named = await api('GET', '/crypto/wallets?chain=Tron', { token: wn.token });
     const namedCall = oxs.walletCreates.slice(namedBefore);
@@ -3466,7 +3467,7 @@ async function main() {
 
     // r_refresh_no_lock: the balance refresh waits on OpenXSwitch without the wallet lock; a newer balance committed
     // meanwhile by a withdrawal webhook stays.
-    const rr = await signUpAndIn('rr_e2e', 'ng_ngn');
+    const rr = await signUpAndIn('rr_e2e', 'ng_ngn', { verifiedAs: 'E2E Tester' });
     const rrWallet = await prisma.cryptoWallet.create({ data: { userId: rr.userId, refId: 'ref-rr', walletId: 'oxs-wallet-rr', chain: 'tron', protocol: 'TRC20', address: 'TRrAddress' } });
     await prisma.cryptoWalletAsset.create({ data: { userId: rr.userId, cryptoWalletId: rrWallet.id, ticker: 'USDT-tron', tokenName: 'Tether', tokenSymbol: 'USDT', chain: 'tron', decimals: 6, balance: '100', balanceAsOf: new Date('2026-07-01T09:00:00.000Z') } });
     await resetLimits();
@@ -3548,7 +3549,7 @@ async function main() {
     const wallets = (user, chain) => api('GET', `/crypto/wallets?chain=${encodeURIComponent(chain)}`, { token: user.token });
 
     // B83/L3: every spelling of one chain is one wallet, one key, one body.
-    const cw = await signUpAndIn('cw_e2e', 'ng_ngn');
+    const cw = await signUpAndIn('cw_e2e', 'ng_ngn', { verifiedAs: 'E2E Tester' });
     const createsBefore = oxs.walletCreates.length;
     const tronAnswers = [];
     for (const spelling of ['Tron', 'TRON', 'tron', ' tron ']) tronAnswers.push(await wallets(cw, spelling));
@@ -3774,7 +3775,7 @@ async function main() {
       { refs: hvRefs.length, total: hvHistory.body?.data?.total, byToken: hvByToken, lookup: hvLookup.status });
 
     // ---- M-1(b): a deposit recorded while pending, then delivered on another chain, then on its own chain again.
-    const pf = await signUpAndIn('pf22_e2e', 'ng_ngn');
+    const pf = await signUpAndIn('pf22_e2e', 'ng_ngn', { verifiedAs: 'E2E Tester' });
     await api('GET', '/crypto/wallets?chain=tron', { token: pf.token });
     const pfWallet = await prisma.cryptoWallet.findFirstOrThrow({ where: { userId: pf.userId } });
     const pfTx = incoming(pfWallet.walletId, 'tron', { status: 'pending', amount: { formatted: '8', raw: '8000000' } });
@@ -3798,7 +3799,7 @@ async function main() {
 
     // ---- M-1(c): the reconciler (it shares applyWalletEvent): a chain the list does not know is looked at again later,
     // with a fresh list asked for; it is not sent to a person as a mismatch, and settles once the chain matches.
-    const rc = await signUpAndIn('rc22_e2e', 'ng_ngn');
+    const rc = await signUpAndIn('rc22_e2e', 'ng_ngn', { verifiedAs: 'E2E Tester' });
     const rcWalletRes = await api('GET', '/crypto/wallets?chain=tron', { token: rc.token });
     const rcWallet = await prisma.cryptoWallet.findFirstOrThrow({ where: { userId: rc.userId, chain: 'tron' } });
     await prisma.cryptoWalletAsset.create({ data: { userId: rc.userId, cryptoWalletId: rcWallet.id, ticker: 'USDT-tron', tokenName: 'Tether', tokenSymbol: 'USDT', chain: 'tron', decimals: 6, balance: '40', balanceAsOf: new Date('2026-07-01T09:00:00.000Z') } });
@@ -3830,7 +3831,7 @@ async function main() {
       { status: rcSettled.status, reason: rcSettled.reviewReason, assets: rcAsset.map((a) => `${a.chain}=${a.balance}`) });
 
     // ---- M-2, the reviewer's splitasset probe: one wallet, deposits naming its chain by display name and by slug.
-    const sa = await signUpAndIn('sa22_e2e', 'ng_ngn');
+    const sa = await signUpAndIn('sa22_e2e', 'ng_ngn', { verifiedAs: 'E2E Tester' });
     const saWalletRes = await api('GET', '/crypto/wallets?chain=bsc', { token: sa.token });
     const saWallet = await prisma.cryptoWallet.findFirstOrThrow({ where: { userId: sa.userId } });
     const openxLib = app.get(OpenXSwitchService).client;
@@ -3974,7 +3975,7 @@ async function main() {
     oxs.tokenList = [...savedList, { name: 'Tether', symbol: 'USDT', decimals: 6, isNative: false, standards: [], media: {}, features: [], blockchains: [{ slug: 'bep20', name: 'BSC', symbol: 'BNB' }] }];
     chains.cache = null;
     chains.retryAt = 0;
-    const l3 = await signUpAndIn('l322_e2e', 'ng_ngn');
+    const l3 = await signUpAndIn('l322_e2e', 'ng_ngn', { verifiedAs: 'E2E Tester' });
     const l3Creates = oxs.walletCreates.length;
     const byCollidingName = await api('GET', '/crypto/wallets?chain=BSC', { token: l3.token });
     const byExactSlug = await api('GET', '/crypto/wallets?chain=bsc', { token: l3.token });
@@ -4234,7 +4235,7 @@ async function main() {
       { prParkRes, prRight, parked: prParked.map((p) => `${p.status}/${p.resolvedBy}`) });
 
     // ---- F4: the withdrawable assets list names each chain for display, next to the slug it already returned.
-    const fn = await signUpAndIn('fn23_e2e', 'ng_ngn');
+    const fn = await signUpAndIn('fn23_e2e', 'ng_ngn', { verifiedAs: 'E2E Tester' });
     const fnWalletRes = await api('GET', '/crypto/wallets?chain=bsc', { token: fn.token });
     const fnWallet = await prisma.cryptoWallet.findFirstOrThrow({ where: { userId: fn.userId } });
     await prisma.cryptoWalletAsset.create({ data: { userId: fn.userId, cryptoWalletId: fnWallet.id, ticker: 'USDT-bsc', tokenName: 'Tether', tokenSymbol: 'USDT', chain: 'bsc', decimals: 6, balance: '12.5', balanceAsOf: new Date() } });
@@ -8224,6 +8225,12 @@ async function main() {
   await section('QGH: Quidax in Ghana, mobile money buys, sales, and the routes that keep both off', async () => {
     await quidaxGhanaChecks({ api, check, prisma, dist, Prisma, capturedLogs, signUpAndIn, resetLimits, withPatched, quidaxWebhook, quidaxService: app.get(QuidaxService), reconciler: app.get(WithdrawalReconcilerService, { strict: false }), notifyEvents, notificationQueueIdle, PIN, mobileMoneyBuys: app.get(dist('modules/crypto/trading/mobile-money-buys.service').MobileMoneyBuys, { strict: false }) });
   });
+
+  const d030 = { app, api, check, prisma, dist, capturedLogs, signUpAndIn, signIn, signInCodes, resetLimits, withPatched, addPayoutAccount, deposit, oxs, quidax, openxswitchWebhook, kycNameColsOf, fcm, withHeldWrites, untilSleeping, PIN, PASSWORD };
+  await section('D-030 identity: a verified identity before crypto is sent or an address given out (B251)', () => identityChecks(d030));
+  await section('D-030 hold: 12 hours after a forgotten PIN is reset', () => holdChecks(d030));
+  await section('D-030 push: iPhone tokens are exchanged for FCM ones', () => pushChecks(d030));
+  await section('D-030 reach: pushes outlive an expired session, never a sign-out, password reset or deletion', () => pushReachChecks(d030));
 
   await section('Database errors never reach the client', async () => {
     const original = prisma.beneficiary.findMany;
