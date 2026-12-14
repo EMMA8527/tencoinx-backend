@@ -3,6 +3,7 @@ import {
   PendingChargeStatus,
   Prisma,
   type UnmatchedDepositReason,
+  UnmatchedDepositStatus,
 } from '@prisma/client';
 import type { PrismaService } from '../../prisma/prisma.service';
 import type { FlutterWaveVerifiedTransaction } from '../../services/flutterwave/flutterwave.types';
@@ -133,7 +134,7 @@ export async function creditVerifiedCharge(
  * locks a `users` row exclusively (account delete, profile writes, sign-in, username change) ever takes a `fiat-wallet:`
  * lock. The crypto wallet row lock (lockCryptoWallet) is never taken on this path.
  */
-async function lockCharge(
+export async function lockCharge(
   tx: Prisma.TransactionClient,
   chargeId: number,
 ): Promise<void> {
@@ -157,7 +158,7 @@ async function decideCharge(
   verified: FlutterWaveVerifiedTransaction,
   metaData: Prisma.InputJsonObject | null,
 ): Promise<ChargeDecision> {
-  const { flw_ref: reference, currency } = verified;
+  const { flw_ref: reference } = verified;
   await lockCharge(tx, verified.id);
 
   // Read under the lock: whatever an earlier delivery decided is committed and visible now (READ COMMITTED).
@@ -175,16 +176,50 @@ async function decideCharge(
   if (!found) {
     return parkDeposit(tx, verified, 'UNKNOWN_CUSTOMER', null);
   }
+  const credit = await creditChargeTo(tx, verified, found.id, metaData);
+  return credit.outcome === 'not-creditable'
+    ? parkDeposit(tx, verified, credit.reason, found.id)
+    : credit;
+}
+
+type CreditedCharge = Extract<ChargeDecision, { outcome: 'credited' }>;
+type NotCreditable = {
+  outcome: 'not-creditable';
+  reason: Exclude<UnmatchedDepositReason, 'UNKNOWN_CUSTOMER'>;
+};
+type ChargeCreditPlan = {
+  outcome: 'creditable';
+  user: Prisma.UserGetPayload<{
+    include: { profile: true; virtualAccounts: true };
+  }>;
+  method: DepositMethodKey;
+  /** What reaches the wallet. */
+  credited: Prisma.Decimal;
+  charged: Prisma.Decimal;
+  fee: Prisma.Decimal;
+};
+
+/**
+ * Whether a verified, successful charge may be credited to one customer, and what exactly: every rule is here, for the
+ * webhook, the requery and a parked deposit that admins credit alike. Holds the account open until the transaction ends;
+ * writes nothing. The caller holds the charge's lock and has found no deposit for it.
+ */
+export async function planChargeCredit(
+  tx: Prisma.TransactionClient,
+  verified: FlutterWaveVerifiedTransaction,
+  userId: string,
+): Promise<ChargeCreditPlan | NotCreditable> {
+  const { currency } = verified;
   // The share lock makes a soft delete wait for this transaction (or this wait for it), so the account cannot close
   // between this check and the credit. The customer is read after it, so the read is current.
   const open = await tx.$queryRaw<{ id: string }[]>`
-    SELECT id FROM users WHERE id = ${found.id}::uuid AND deleted_at IS NULL FOR SHARE`;
+    SELECT id FROM users WHERE id = ${userId}::uuid AND deleted_at IS NULL FOR SHARE`;
   if (open.length === 0) {
     // The money is the customer's, but a deleted account cannot use its wallet: a person returns it.
-    return parkDeposit(tx, verified, 'ACCOUNT_CLOSED', found.id);
+    return { outcome: 'not-creditable', reason: 'ACCOUNT_CLOSED' };
   }
   const user = await tx.user.findUniqueOrThrow({
-    where: { id: found.id },
+    where: { id: userId },
     include: { profile: true, virtualAccounts: true },
   });
 
@@ -196,20 +231,34 @@ async function decideCharge(
     (!user.profile?.currencyCode ||
       user.profile.currencyCode.toUpperCase() === currency);
   if (!currencyMatches) {
-    return parkDeposit(tx, verified, 'CURRENCY_MISMATCH', user.id);
+    return { outcome: 'not-creditable', reason: 'CURRENCY_MISMATCH' };
   }
 
   const method = depositMethod(verified.payment_type);
   if (!method) {
-    return parkDeposit(tx, verified, 'UNSUPPORTED_PAYMENT_TYPE', user.id);
+    return { outcome: 'not-creditable', reason: 'UNSUPPORTED_PAYMENT_TYPE' };
   }
 
   // B28 (D-007): credit what reached us, amount_settled, never the amount the payer was charged.
   const amounts = depositAmounts(verified.amount, verified.amount_settled);
   if (!amounts.ok) {
-    return parkDeposit(tx, verified, amounts.reason, user.id);
+    return { outcome: 'not-creditable', reason: amounts.reason };
   }
-  const { credited: amount, charged, fee } = amounts;
+  const { credited, charged, fee } = amounts;
+  return { outcome: 'creditable', user, method, credited, charged, fee };
+}
+
+/** Credits a charge to one customer by planChargeCredit, or says why it cannot be and writes nothing. */
+async function creditChargeTo(
+  tx: Prisma.TransactionClient,
+  verified: FlutterWaveVerifiedTransaction,
+  userId: string,
+  metaData: Prisma.InputJsonObject | null,
+): Promise<CreditedCharge | NotCreditable> {
+  const plan = await planChargeCredit(tx, verified, userId);
+  if (plan.outcome === 'not-creditable') return plan;
+  const { user, method, credited: amount, charged, fee } = plan;
+  const { flw_ref: reference, currency } = verified;
 
   const description = `${DEPOSIT_METHODS[method].label} deposit`;
   const transactionGroupId = generateReference('TCX');
@@ -288,10 +337,64 @@ async function decideCharge(
   };
 }
 
+/** What crediting a parked deposit did. Anything but `credited` wrote nothing that may be kept: roll back. */
+export type ParkedChargeCredit =
+  | CreditedCharge
+  /** The charge is in a wallet already. */
+  | { outcome: 'already-credited' }
+  /** Somebody resolved the row first. */
+  | { outcome: 'already-resolved' }
+  | { outcome: 'not-creditable'; reason: UnmatchedDepositReason };
+
+/**
+ * Credits a deposit that was parked (B37), to the customer two admins chose. The resolver contract on UnmatchedDeposit in
+ * the schema, in its order: the charge's lock; the row claimed with its status guard; exactly one row, or nothing; then the
+ * credit, by the same rules as any other charge (creditChargeTo), in the same transaction. O(1) queries.
+ *
+ * The caller has checked that `verified` is this row's charge and that Flutterwave says it was successful, rolls back
+ * unless the answer is `credited`, and sends the deposit notification after the commit.
+ */
+export async function creditParkedCharge(
+  tx: Prisma.TransactionClient,
+  verified: FlutterWaveVerifiedTransaction,
+  {
+    unmatchedDepositId,
+    userId,
+    resolvedBy,
+    note,
+  }: {
+    unmatchedDepositId: string;
+    userId: string;
+    resolvedBy: string;
+    note: string;
+  },
+): Promise<ParkedChargeCredit> {
+  await lockCharge(tx, verified.id);
+  if (await findDeposit(tx, verified.flw_ref)) {
+    return { outcome: 'already-credited' };
+  }
+  const { count } = await tx.unmatchedDeposit.updateMany({
+    where: {
+      id: unmatchedDepositId,
+      provider: FLUTTERWAVE,
+      providerTransactionId: String(verified.id),
+      status: UnmatchedDepositStatus.NEEDS_REVIEW,
+    },
+    data: {
+      status: UnmatchedDepositStatus.RESOLVED,
+      resolvedAt: new Date(),
+      resolvedBy,
+      resolutionNote: note,
+    },
+  });
+  if (count !== 1) return { outcome: 'already-resolved' };
+  return creditChargeTo(tx, verified, userId, null);
+}
+
 type DepositReader = Pick<Prisma.TransactionClient, 'fiatTransaction'>;
 type ParkedReader = Pick<Prisma.TransactionClient, 'unmatchedDeposit'>;
 
-async function findDeposit(
+export async function findDeposit(
   db: DepositReader,
   reference: string,
 ): Promise<Extract<

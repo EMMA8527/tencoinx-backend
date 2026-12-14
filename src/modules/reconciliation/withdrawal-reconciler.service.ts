@@ -16,12 +16,7 @@ import { reconcileConfig } from '../../config/env.config';
 import { PrismaService } from '../../prisma/prisma.service';
 import { REDIS_CLIENT } from '../../redis/redis.constants';
 import { acquireLease } from '../../redis/redis-lock';
-import { isOurTransferReference } from '../../services/flutterwave/flutterwave-reference';
 import { FlutterWaveService } from '../../services/flutterwave/flutterwave.service';
-import type {
-  FlutterWaveTransferLookup,
-  FlutterWaveVerifiedTransfer,
-} from '../../services/flutterwave/flutterwave.types';
 import { NotificationService } from '../../services/notification/notification.service';
 import { bestEffort } from '../../utils/best-effort.util';
 import { redactForLog } from '../../utils/text.util';
@@ -55,15 +50,21 @@ import {
   pendingChargeStatusFor,
 } from '../webhook/charge-deposit';
 import { classifyChargeStatus } from '../webhook/charge-status';
-import { PayTxMethod } from '../pay/constants/pay.enums';
 import {
   applyVerifiedTransfer,
   closeFiatWithdrawal,
+  NEVER_RECEIVED,
 } from '../pay/ledger/fiat-withdrawal';
 import {
   parseApiTransaction,
   type ApiTransaction,
 } from './openxswitch-transaction';
+import {
+  doubtFromAccount,
+  doubtFromRow,
+  lookupPayout,
+  type ProviderView,
+} from './payout-lookup';
 import {
   flagCryptoForReview,
   flagFiatForReview,
@@ -79,18 +80,6 @@ export type { ReviewReason };
  */
 const RUN_LOCK_KEY = 'reconcile:withdrawals:lock';
 const RUN_LOCK_TTL_MS = 10 * 60 * 1000;
-
-const DAY_MS = 24 * 60 * 60 * 1000;
-
-/** What the provider says about one withdrawal. */
-type ProviderView<T> =
-  | { kind: 'found'; record: T }
-  /** A definite, well-formed answer that it holds nothing for our reference. */
-  | { kind: 'none' }
-  /** The id we stored names a record that is not this withdrawal's. It will not fix itself: a person must look. */
-  | { kind: 'foreign'; reason: ReviewReason }
-  /** Anything else: an error, a timeout, an odd answer. Never acted on; looked at again later. */
-  | { kind: 'unclear'; reason: string };
 
 /** What one look at one row decided. Only `retry` rows are looked at again, after a backoff. */
 type Verdict =
@@ -673,7 +662,7 @@ export class WithdrawalReconcilerService {
     now: Date,
     config: ReconcileSettings,
   ): Promise<Verdict> {
-    const view = await this.lookupFiat(row, now);
+    const view = await lookupPayout(this.flutterWave, row, now);
 
     switch (view.kind) {
       case 'found': {
@@ -738,19 +727,17 @@ export class WithdrawalReconcilerService {
     now: Date,
     config: ReconcileSettings,
   ): Promise<Verdict> {
-    const maturesAt = new Date(
-      row.createdAt.getTime() + config.notFoundAfterMs,
-    );
-    if (now < maturesAt) {
+    const doubt = doubtFromRow(row, now, config);
+    if (doubt?.kind === 'young') {
       return {
         kind: 'retry',
         action: 'left-young',
         detail: 'provider=no-record',
-        dueBy: maturesAt,
+        dueBy: doubt.maturesAt,
       };
     }
     const ageHours = `ageHours=${Math.floor((now.getTime() - row.createdAt.getTime()) / 3_600_000)}`;
-    if (row.method !== PayTxMethod.BANK_TRANSFER) {
+    if (doubt) {
       return {
         kind: 'review',
         reason: 'no-record-not-a-bank-transfer',
@@ -764,75 +751,21 @@ export class WithdrawalReconcilerService {
         detail: ageHours,
       };
     }
-    if (!row.providerAccount) {
-      return { kind: 'review', reason: 'provider-account-unknown' };
-    }
-    const currentAccount = await this.flutterWave.accountFingerprint();
-    if (row.providerAccount !== currentAccount) {
-      // Today's keys ask another account or mode: its empty list says nothing about the account the payout went to.
-      return { kind: 'review', reason: 'provider-account-changed' };
+    const account = await doubtFromAccount(this.flutterWave, row);
+    if (account) {
+      return { kind: 'review', reason: `provider-${account.kind}` };
     }
 
-    const closed = await closeFiatWithdrawal(this.settlementDeps(), row, {
-      result: 'failed',
-      message:
-        'Flutterwave has no record of this transfer: it was never received, so the amount was returned',
-    });
+    const closed = await closeFiatWithdrawal(
+      this.settlementDeps(),
+      row,
+      NEVER_RECEIVED,
+    );
     return {
       kind: 'closed',
       action: closed ? 'refunded' : 'already-closed',
       detail: 'reason=provider-has-no-record',
     };
-  }
-
-  /**
-   * By the transfer id when we have it (then a missing transfer is unclear, never "none": it existed, and one naming
-   * another reference is for a person). Otherwise by our reference over an explicit window from a day before the
-   * withdrawal to a day past now (whole UTC days; the margin covers Flutterwave's own time zone). Only that path can say
-   * "none".
-   */
-  private async lookupFiat(
-    row: FiatTransaction,
-    now: Date,
-  ): Promise<ProviderView<FlutterWaveVerifiedTransfer>> {
-    try {
-      if (row.providerTransactionId) {
-        const transfer = await this.flutterWave.getTransfer(
-          row.providerTransactionId,
-        );
-        return isOurTransferReference(transfer.reference, row.reference)
-          ? { kind: 'found', record: transfer }
-          : {
-              kind: 'foreign',
-              reason: 'transfer-id-points-at-another-reference',
-            };
-      }
-      const lookup: FlutterWaveTransferLookup =
-        await this.flutterWave.findTransferByReference(row.reference, {
-          from: new Date(row.createdAt.getTime() - DAY_MS),
-          to: new Date(now.getTime() + DAY_MS),
-        });
-      switch (lookup.kind) {
-        case 'found':
-          return { kind: 'found', record: lookup.transfer };
-        case 'none':
-          return { kind: 'none' };
-        case 'unclear':
-          return {
-            kind: 'unclear',
-            reason: lookup.reason.replace(/\s+/g, '-'),
-          };
-        default: {
-          const unreachable: never = lookup;
-          throw new Error(`Unhandled lookup ${JSON.stringify(unreachable)}`);
-        }
-      }
-    } catch (error) {
-      return {
-        kind: 'unclear',
-        reason: `lookup-error:${redactForLog(error).replace(/\s+/g, '-')}`,
-      };
-    }
   }
 
   private settlementDeps() {

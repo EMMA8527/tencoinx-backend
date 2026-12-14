@@ -41,62 +41,71 @@ export function settleFiatWithdrawal(
   withdrawal: FiatTransaction,
   outcome: FiatWithdrawalOutcome,
 ): Promise<boolean> {
+  return prisma.$transaction((tx) =>
+    settleFiatWithdrawalIn(tx, withdrawal, outcome),
+  );
+}
+
+/** settleFiatWithdrawal inside the caller's transaction, for a settlement that must commit with something else. */
+export async function settleFiatWithdrawalIn(
+  tx: Prisma.TransactionClient,
+  withdrawal: FiatTransaction,
+  outcome: FiatWithdrawalOutcome,
+): Promise<boolean> {
   const completed = outcome.result === 'completed';
   const amountLabel = `${fiatString(withdrawal.amount)} ${withdrawal.currency}`;
 
-  return prisma.$transaction(async (tx) => {
-    // Claim the row first: a duplicate webhook waits on it, then matches nothing and stops.
-    const claimed = await tx.fiatTransaction.updateMany({
-      where: {
-        id: withdrawal.id,
-        type: TransactionType.WITHDRAW,
-        status: {
-          in: [TransactionStatus.PENDING, TransactionStatus.PROCESSING],
-        },
-        confirmedAt: null,
+  // Claim the row first: a duplicate webhook waits on it, then matches nothing and stops.
+  const claimed = await tx.fiatTransaction.updateMany({
+    where: {
+      id: withdrawal.id,
+      type: TransactionType.WITHDRAW,
+      status: {
+        in: [TransactionStatus.PENDING, TransactionStatus.PROCESSING],
       },
-      data: {
-        ...outcome.details,
-        status: completed
-          ? TransactionStatus.COMPLETED
-          : TransactionStatus.FAILED,
-        confirmed: completed,
-        confirmedAt: new Date(),
-        processorResponse: outcome.message,
-      },
-    });
-    if (claimed.count !== 1) return false;
-
-    if (!completed) {
-      await postFiatEntries(tx, [
-        {
-          userId: withdrawal.userId,
-          currency: withdrawal.currency,
-          direction: 'credit',
-          amount: withdrawal.totalAmount,
-          source: TransactionType.WITHDRAW,
-          transactionId: withdrawal.id,
-          transactionGroupId: withdrawal.transactionGroupId,
-          reference: withdrawal.reference,
-          description: `Refund for failed ${withdrawal.description || 'withdrawal'}`,
-          reason: outcome.message,
-        },
-      ]);
-    }
-
-    await logUserActivity(tx, {
-      userId: withdrawal.userId,
-      action: completed
-        ? USER_ACTIVITY.FIAT_WITHDRAWAL_COMPLETED
-        : USER_ACTIVITY.FIAT_WITHDRAWAL_FAILED,
-      description: completed
-        ? `Withdrawal of ${amountLabel} completed successfully`
-        : `Withdrawal of ${amountLabel} failed: ${outcome.message}`,
-      meta: { reference: withdrawal.reference, transactionId: withdrawal.id },
-    });
-
-    return true;
+      confirmedAt: null,
+    },
+    data: {
+      ...outcome.details,
+      status: completed
+        ? TransactionStatus.COMPLETED
+        : TransactionStatus.FAILED,
+      confirmed: completed,
+      confirmedAt: new Date(),
+      processorResponse: outcome.message,
+    },
   });
+  if (claimed.count !== 1) return false;
+
+  if (!completed) {
+    await postFiatEntries(tx, [
+      {
+        userId: withdrawal.userId,
+        currency: withdrawal.currency,
+        direction: 'credit',
+        amount: withdrawal.totalAmount,
+        source: TransactionType.WITHDRAW,
+        transactionId: withdrawal.id,
+        transactionGroupId: withdrawal.transactionGroupId,
+        reference: withdrawal.reference,
+        description: `Refund for failed ${withdrawal.description || 'withdrawal'}`,
+        reason: outcome.message,
+      },
+    ]);
+  }
+
+  await logUserActivity(tx, {
+    userId: withdrawal.userId,
+    action: completed
+      ? USER_ACTIVITY.FIAT_WITHDRAWAL_COMPLETED
+      : USER_ACTIVITY.FIAT_WITHDRAWAL_FAILED,
+    description: completed
+      ? `Withdrawal of ${amountLabel} completed successfully`
+      : `Withdrawal of ${amountLabel} failed: ${outcome.message}`,
+    meta: { reference: withdrawal.reference, transactionId: withdrawal.id },
+  });
+
+  return true;
 }
 
 export type FiatSettlementDeps = {
@@ -116,18 +125,27 @@ export async function closeFiatWithdrawal(
 ): Promise<boolean> {
   const settled = await settleFiatWithdrawal(prisma, withdrawal, outcome);
   if (!settled) return false;
+  await announceFiatWithdrawal(
+    { notifications, logger },
+    withdrawal,
+    outcome.result,
+  );
+  return true;
+}
 
+/** Tells the customer how their withdrawal ended. Only after the transaction that closed it has committed. */
+export async function announceFiatWithdrawal(
+  { notifications, logger }: Omit<FiatSettlementDeps, 'prisma'>,
+  withdrawal: FiatTransaction,
+  result: FiatWithdrawalOutcome['result'],
+): Promise<void> {
   await bestEffort(logger, `Withdrawal notification for ${withdrawal.id}`, () =>
     notifications.notify({
-      kind:
-        outcome.result === 'completed'
-          ? 'withdraw.completed'
-          : 'withdraw.failed',
+      kind: result === 'completed' ? 'withdraw.completed' : 'withdraw.failed',
       userId: withdrawal.userId,
       fiatTransactionId: withdrawal.id,
     }),
   );
-  return true;
 }
 
 export type VerifiedTransferResult =
@@ -139,6 +157,47 @@ export type VerifiedTransferResult =
   /** Closed earlier. `paidAfterRefund`: Flutterwave says paid, but we had refunded it. */
   | { outcome: 'already-closed'; paidAfterRefund: boolean };
 
+/** Whether a transfer is worth exactly what the withdrawal sent. */
+export function isTransferOf(
+  withdrawal: Pick<FiatTransaction, 'amount' | 'currency'>,
+  verified: FlutterWaveVerifiedTransfer,
+): boolean {
+  return (
+    withdrawal.amount.equals(verified.amount) &&
+    withdrawal.currency === verified.currency
+  );
+}
+
+/** What a final transfer writes on the withdrawal. */
+export function outcomeOfTransfer(
+  verified: FlutterWaveVerifiedTransfer,
+  result: FiatWithdrawalOutcome['result'],
+): FiatWithdrawalOutcome {
+  return {
+    result,
+    message:
+      verified.complete_message ??
+      (result === 'completed'
+        ? 'Transaction was successful'
+        : 'Transaction failed'),
+    details: {
+      providerTransactionId: String(verified.id),
+      providerReference: verified.reference,
+      narration: verified.narration,
+      requiresApproval: verified.requires_approval,
+      approved: verified.is_approved,
+      metaData: verified.raw,
+    },
+  };
+}
+
+/** A payout Flutterwave provably never received: the hold goes back. */
+export const NEVER_RECEIVED: FiatWithdrawalOutcome = {
+  result: 'failed',
+  message:
+    'Flutterwave has no record of this transfer: it was never received, so the amount was returned',
+};
+
 /**
  * Applies a transfer fetched from Flutterwave's API to the withdrawal it belongs to. The one path for the transfer webhook
  * and the reconciliation job, so they can never disagree. Only SUCCESSFUL completes and only FAILED refunds; the
@@ -149,10 +208,7 @@ export async function applyVerifiedTransfer(
   withdrawal: FiatTransaction,
   verified: FlutterWaveVerifiedTransfer,
 ): Promise<VerifiedTransferResult> {
-  if (
-    !withdrawal.amount.equals(verified.amount) ||
-    withdrawal.currency !== verified.currency
-  ) {
+  if (!isTransferOf(withdrawal, verified)) {
     deps.logger.error(
       `Flutterwave transfer ${verified.id} does not match withdrawal ${withdrawal.id}: got ${verified.amount} ${verified.currency}`,
     );
@@ -165,20 +221,11 @@ export async function applyVerifiedTransfer(
   }
 
   const completed = status === 'SUCCESSFUL';
-  const settled = await closeFiatWithdrawal(deps, withdrawal, {
-    result: completed ? 'completed' : 'failed',
-    message:
-      verified.complete_message ??
-      (completed ? 'Transaction was successful' : 'Transaction failed'),
-    details: {
-      providerTransactionId: String(verified.id),
-      providerReference: verified.reference,
-      narration: verified.narration,
-      requiresApproval: verified.requires_approval,
-      approved: verified.is_approved,
-      metaData: verified.raw,
-    },
-  });
+  const settled = await closeFiatWithdrawal(
+    deps,
+    withdrawal,
+    outcomeOfTransfer(verified, completed ? 'completed' : 'failed'),
+  );
 
   if (settled) {
     return { outcome: 'settled', result: completed ? 'completed' : 'failed' };
