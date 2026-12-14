@@ -420,6 +420,8 @@ async function adminOperationsChecks(h) {
     const given = await approve(dataOf(approval).id, kycOnly);
     const verified = await kycProfile(kemi);
     check('a second person approves: Dojah is asked again and the customer is verified as the webhook verifies one', given.status === 200 && asked.length === asksAtApproval + 1 && verified.identityVerified && verified.kycStatus === 'VERIFIED' && verified.kycLevel === 2 && !verified.isUnderReview && verified.identityNumberEnc !== null && verified.identityNumber === null && verified.identityVerifiedName !== null, { asks: asked.length - asksAtApproval, verified });
+    const asksOnceVerified = asked.length;
+    check('once they are verified nobody can ask for the name any more, and Dojah is not asked', conflict(await nameOf(kemi.userId)) && asked.length === asksOnceVerified);
     const approvedCheck = dataOf(await look(`/kyc/${kemi.userId}`));
     check('its history keeps what staff overruled', approvedCheck.status === 'VERIFIED' && approvedCheck.history[0].outcome === 'APPROVED' && same(approvedCheck.history[0].reasons, ['name_mismatch']) && !approvedCheck.canApprove, approvedCheck);
 

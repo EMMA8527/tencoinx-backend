@@ -184,6 +184,16 @@ async function recoverPaymentChecks(h) {
   const retriedOpen = await take(retriedRow);
   check('RCV when another try was the one paid, that one is the proof', (await rowOf(retriedRow)).providerTransactionId === String(other.id) && retriedOpen.status === 201 && (await approve(dataOf(retriedOpen).id)).status === 200 && (await rowOf(retriedRow)).status === 'COMPLETED', said(retriedOpen));
 
+  // The id we hold names nothing of ours; our reference finds the payment. Two under our reference: which one is not known.
+  const strayRow = await paidTwice(tomi, 1300);
+  const stranger = bankSays(strayRow, { reference: 'SOMEBODY-ELSE', status: 'FAILED' });
+  await prisma.fiatTransaction.update({ where: { id: strayRow.id }, data: { providerTransactionId: String(stranger.id) } });
+  const twin = bankSays(strayRow, { status: 'FAILED' });
+  const unsure = await take(strayRow);
+  flw.transfers.delete(String(twin.id));
+  const byReference = await take(strayRow);
+  check('RCV when the id we hold proves nothing our reference does, and two under it are a 503', unsure.status === 503 && byReference.status === 201 && (await approve(dataOf(byReference).id)).status === 200 && (await rowOf(strayRow)).providerTransactionId === String(strayRow.transfer.id), said([unsure, byReference]));
+
   // --- Part, then the rest ------------------------------------------------------------------------------------------------------
   const uche = await customer('rcv_uche', 20_000);
   const part = await paidTwice(uche, 8000);
@@ -212,6 +222,12 @@ async function recoverPaymentChecks(h) {
   await waitFor(async () => (await prisma.notification.count({ where: { userId: uche.userId, dedupeKey: { startsWith: 'withdraw.recovered' } } })) === 2);
   const twoNotices = (await prisma.notification.findMany({ where: { userId: uche.userId, dedupeKey: { startsWith: 'withdraw.recovered' } } })).map((n) => n.body);
   check('RCV each part is told, with its own amount', twoNotices.length === 2 && ['2500.50', owed.toFixed(2)].every((amount) => twoNotices.some((body) => body.includes(`${amount} NGN`))), twoNotices);
+
+  // All but one naira: more than the principal, less than the total with our fee.
+  const nearly = await paidTwice(uche, 3000);
+  await spendDownTo(uche, nearly.totalAmount.minus(1));
+  const nearlyDone = await approve((await propose(nearly)).id);
+  check('RCV a part that reaches into our fee counts towards the limits as the principal alone', nearlyDone.status === 200 && (await rowOf(nearly)).recoveredAmount.gt(nearly.amount) && (await rowOf(nearly)).status === 'FAILED' && (await disagreement(uche)) === null, await disagreement(uche));
 
   // --- Beside a withdrawal of the customer ----------------------------------------------------------------------------------------
   const bola = await customer('rcv_bola', 9000);

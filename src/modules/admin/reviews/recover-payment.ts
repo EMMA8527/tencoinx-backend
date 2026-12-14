@@ -58,7 +58,7 @@ export class RecoverPayment implements ProposalHandler {
 
   /**
    * The transfer Flutterwave paid. By the id we noted first; when that one was not paid, by our reference, because the
-   * payment may have been another try of the same withdrawal.
+   * payment may have been another try of the same withdrawal. Only when both answers are clear is it known not to be paid.
    */
   private async paidTransfer(
     row: FiatTransaction,
@@ -68,6 +68,7 @@ export class RecoverPayment implements ProposalHandler {
     if (view.kind === 'found' && isPaymentOf(row, view.record)) {
       return view.record;
     }
+    let unknown = view.kind === 'unclear' ? view.reason : null;
     if (row.providerTransactionId !== null) {
       const byReference = await lookupPayout(
         this.flutterWave,
@@ -80,9 +81,10 @@ export class RecoverPayment implements ProposalHandler {
       ) {
         return byReference.record;
       }
+      if (byReference.kind === 'unclear') unknown ??= byReference.reason;
     }
-    if (view.kind === 'unclear') {
-      this.logger.warn(`withdrawal ${row.id} not looked up: ${view.reason}`);
+    if (unknown !== null) {
+      this.logger.warn(`withdrawal ${row.id} not looked up: ${unknown}`);
       throw unclear();
     }
     throw conflict(
