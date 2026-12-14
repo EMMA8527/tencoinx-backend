@@ -250,7 +250,9 @@ async function adminOperationsChecks(h) {
   check('the queue is oldest first over all sources, and read one by one it is the same', whole.length >= 3 && whole.some((r) => r.source === 'CHARGE') && whole.every((r, n) => n === 0 || whole[n - 1].waitingSince <= r.waitingSince) && same(pages.map((r) => r.id), whole.map((r) => r.id)), whole.map((r) => [r.source, r.waitingSince]));
   check('its counts are those of the list', summary.length === 5 && summary.every((s) => s.count === whole.filter((r) => r.source === s.source).length && s.oldestAt === (whole.find((r) => r.source === s.source)?.waitingSince ?? null)), summary);
   const [byCoin, byReason, byCustomer] = await Promise.all(['currency=usdt', 'reason=UNKNOWN_CUSTOMER', `customerId=${ola.userId}`].map((q) => readAll(`/reviews?${q}&`, 100)));
-  check('it is filtered by currency, reason and customer', byCoin.every((r) => r.currency === 'USDT') && byCoin.some((r) => r.id === coins.id) && byReason.length > 0 && byReason.every((r) => r.reason === 'UNKNOWN_CUSTOMER') && byCustomer.length > 0 && byCustomer.every((r) => r.customer.id === ola.userId));
+  // A trade has two currencies: it is found by either, and shows its money side.
+  const inUsdt = whole.filter((r) => r.source !== 'TRADE' && r.currency === 'USDT').length + (await prisma.cryptoTradeTransaction.count({ where: { needsReview: true, cryptoCurrency: 'USDT' } }));
+  check('it is filtered by currency, reason and customer', byCoin.length === inUsdt && byCoin.every((r) => r.source === 'TRADE' || r.currency === 'USDT') && byCoin.some((r) => r.id === coins.id) && byReason.length > 0 && byReason.every((r) => r.reason === 'UNKNOWN_CUSTOMER') && byCustomer.length > 0 && byCustomer.every((r) => r.customer.id === ola.userId));
   const chargeAgain = await act(`/reviews/CHARGE/${charge.id}/look-again`, { reason: REASON });
   check('a charge that never became final can be asked about again', chargeAgain.status === 200 && (await prisma.pendingCharge.findUnique({ where: { id: charge.id } })).status === 'OPEN', said(chargeAgain));
   await prisma.pendingCharge.delete({ where: { id: charge.id } });
