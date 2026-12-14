@@ -355,6 +355,7 @@ const { quidaxGhanaChecks } = require('./quidax-ghana-checks');
 const { adminLogicChecks, adminChecks } = require('./admin-checks');
 const { adminOperationsLogicChecks, adminOperationsChecks } = require('./admin-operations-checks');
 const { supportLogicChecks, supportChecks, complianceChecks } = require('./admin-support-checks');
+const { supportSessionChecks } = require('./support-session-checks');
 const { identityChecks, holdChecks, pushChecks, pushReachChecks, pinAlertChecks } = require('./identity-hold-push-checks');
 const { unlockChecks, replacedSessionChecks } = require('./unlock-checks');
 
@@ -8376,6 +8377,7 @@ async function main() {
   const d035 = { ...d030, SECRETS, baseUrl, originalFetch, Prisma, flw, stubCharge, deliverCharge, balanceOf, barrier };
   await section('D-035 support: tickets between a customer and staff', () => supportChecks(d035));
   await section('D-035 compliance: cases, who may never learn of one, and closing what went back', () => complianceChecks(d035));
+  await section('D-039 support sign-in: a frozen customer, their support requests and nothing else', () => supportSessionChecks(d035));
 
   await section('Database errors never reach the client', async () => {
     const original = prisma.beneficiary.findMany;

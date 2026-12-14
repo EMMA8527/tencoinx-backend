@@ -52,6 +52,25 @@ export class AuthResultResponseDto extends ApiSuccessResponseDto {
   user: UserAuthEntity;
 }
 
+/** D-039: what `supportOnly: true` answers instead. */
+export class SupportSessionResponseDto extends ApiSuccessResponseDto {
+  @ApiProperty({ description: 'Opens the support requests and sign-out only' })
+  accessToken: string;
+
+  @ApiProperty({
+    type: String,
+    format: 'date-time',
+    description: '24 hours after the sign-in. Never extended',
+  })
+  expiresAt: Date;
+
+  @ApiProperty({ enum: ['SUPPORT'] })
+  scope: 'SUPPORT';
+
+  @ApiProperty({ example: 'Jane' })
+  firstName: string;
+}
+
 class UnlockedSessionDto {
   @ApiProperty({ type: String, format: 'date-time' })
   expiresAt: Date;

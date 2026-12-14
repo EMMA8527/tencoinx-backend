@@ -25,6 +25,7 @@ import {
   UserMeResponseDto,
 } from '../../common/dto/api-response.dto';
 import { AllowExpiredSession, AuthGuard } from '../../common/guards/auth.guard';
+import { AllowSupportSession } from '../../common/guards/support-session.decorator';
 import {
   ChangePasswordDto,
   ChangePinDto,
@@ -94,6 +95,7 @@ export class UserController {
 
   @Post('logout')
   @AllowExpiredSession()
+  @AllowSupportSession()
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Sign out and revoke current session',

@@ -1,3 +1,17 @@
+import { AccountStatus, type SessionScope } from '@prisma/client';
+
+/** D-039: the one state of an account in which a session of each scope is made, and opens anything. */
+export const ACCOUNT_STATUS_FOR: Record<SessionScope, AccountStatus> = {
+  FULL: AccountStatus.ACTIVE,
+  SUPPORT: AccountStatus.FROZEN,
+};
+
+/** D-039: how long a support-only session lasts from when it is made. Nothing extends it. */
+const SUPPORT_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+
+export const supportSessionExpiry = (madeAt: Date): Date =>
+  new Date(madeAt.getTime() + SUPPORT_SESSION_TTL_MS);
+
 export const SIGNIN_SESSION_TTL_HOURS =
   Number(process.env.SIGNIN_SESSION_TTL_HOURS) ||
   6;

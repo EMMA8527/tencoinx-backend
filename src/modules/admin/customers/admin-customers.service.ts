@@ -1,8 +1,9 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import {
-  AccountStatus,
+  type AccountStatus,
   type CryptoWalletAsset,
   Prisma,
+  SessionScope,
   TransactionStatus,
   TransactionType,
 } from '@prisma/client';
@@ -342,9 +343,9 @@ export class AdminCustomersService {
   }
 
   /**
-   * Restricts an account or lifts that. Anything but ACTIVE signs the customer out everywhere and ends their pushes; AuthGuard
-   * refuses a restricted account whatever its sessions say; the money paths check the status again under their own locks
-   * (assertAccountActive). Lifting brings no session back. Money already on its way out is not recalled.
+   * Restricts an account or lifts that. Any change signs the customer out everywhere and ends their pushes: lifting a freeze
+   * ends the support-only sessions it allowed (D-039). AuthGuard refuses a restricted account whatever its sessions say; the
+   * money paths check the status again under their own locks (assertAccountActive). Lifting brings no session back. Money already on its way out is not recalled.
    *
    * Lock order: the admin's own rows (holdActor), then utils/row-locks.util.ts steps 2, 4, 5, 6, as account deletion does.
    */
@@ -368,7 +369,7 @@ export class AdminCustomersService {
       // Not through Prisma: `last_active_at` is @updatedAt there, and the customer did nothing.
       await tx.$executeRaw`
         UPDATE users SET account_status = ${status}::"AccountStatus" WHERE id = ${id}::uuid`;
-      if (status !== AccountStatus.ACTIVE) await this.signOutEverywhere(tx, id);
+      await this.signOutEverywhere(tx, id);
       await this.audit.record(tx, context, {
         action: 'customer.status_changed',
         resource: 'customer',
@@ -434,11 +435,11 @@ export class AdminCustomersService {
     return ended;
   }
 
-  /** When each customer was last seen: their newest session activity. users.last_active_at moves with any update of the row. */
+  /** When each customer was last seen: their newest activity in a full session. users.last_active_at moves with any update of the row. */
   private async lastActive(ids: string[]): Promise<Map<string, Date | null>> {
     const seen = await this.prisma.userSession.groupBy({
       by: ['userId'],
-      where: { userId: { in: ids } },
+      where: { userId: { in: ids }, scope: SessionScope.FULL },
       _max: { lastActiveAt: true },
     });
     return new Map(seen.map((row) => [row.userId, row._max.lastActiveAt]));

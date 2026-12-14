@@ -214,7 +214,7 @@ async function supportChecks(h) {
   const frozen = await read('');
   const whileFrozen = dataOf(await see(`/support/${talkative.id}`));
   const answered = await act(`/support/${talkative.id}/replies`, { message: 'we will look into it' });
-  check('a frozen customer is refused as on every route; their ticket stays with staff, who can answer, and is told only the status', frozen.status === 401 && whileFrozen.customer.status === 'FROZEN' && keysOf(whileFrozen.customer) === 'deleted,fullName,id,status,username' && answered.status === 201, frozen.body);
+  check('a frozen customer\'s full session is refused as on every route; their ticket stays with staff, who can answer, and is told only the status', frozen.status === 401 && whileFrozen.customer.status === 'FROZEN' && keysOf(whileFrozen.customer) === 'deleted,fullName,id,status,username' && answered.status === 201, frozen.body);
   await prisma.user.update({ where: { id: ada.userId }, data: { accountStatus: 'ACTIVE' } });
   check('once active again they read it', dataOf(await read('/unread')).count === 1);
 

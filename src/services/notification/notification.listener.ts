@@ -30,8 +30,9 @@ export class NotificationListener {
     const jobs = [
       ensureQueueJob(this.queue, JOBS.NOTIFICATION_DELIVER, payload, dedupeKey),
     ];
-    // Its own job, so a push that is retried never sends the email again, nor the other way round.
-    if (isSecurityEvent(payload)) {
+    // Its own job, so a push that is retried never sends the email again, nor the other way round. Whether an answer from
+    // support is emailed at all is decided when the job runs.
+    if (isSecurityEvent(payload) || isSupportEvent(payload)) {
       jobs.push(
         ensureQueueJob(
           this.queue,

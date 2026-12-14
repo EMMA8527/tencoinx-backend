@@ -1,4 +1,6 @@
+import { ApiPropertyOptional } from '@nestjs/swagger';
 import {
+  IsBoolean,
   IsEmail,
   IsOptional,
   IsString,
@@ -194,6 +196,14 @@ export class SigninDto {
   @IsString()
   @MinLength(1)
   password: string;
+
+  @ApiPropertyOptional({
+    description:
+      'D-039: sign in to a restricted account for its support requests alone. Sent in both steps.',
+  })
+  @IsOptional()
+  @IsBoolean()
+  supportOnly?: boolean;
 }
 
 export class VerifySigninDto {
@@ -203,6 +213,11 @@ export class VerifySigninDto {
   @IsString()
   @Transform(({ value }) => normalizeOtpCodeInput(value))
   code: string;
+
+  @ApiPropertyOptional({ description: 'As in the first step (D-039).' })
+  @IsOptional()
+  @IsBoolean()
+  supportOnly?: boolean;
 }
 
 export class PinSigninDto {

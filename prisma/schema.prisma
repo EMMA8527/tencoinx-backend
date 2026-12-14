@@ -481,6 +481,14 @@ model UserDevice {
   @@map("user_devices")
 }
 
+/// What a session opens (D-039). Set when the session is made; the trigger user_sessions_keep_scope refuses any change.
+enum SessionScope {
+  /// The whole app, for an ACTIVE account.
+  FULL
+  /// The customer's own support requests and sign-out, for a FROZEN account.
+  SUPPORT
+}
+
 model UserSession {
   id               String            @id @default(uuid(7)) @db.Uuid
   deviceId         String?           @map("device_id") @db.Uuid
@@ -490,6 +498,7 @@ model UserSession {
   platform         String?
   status           SessionStatus     @default(ACTIVE)
   authMethod       SessionAuthMethod @default(OTP) @map("auth_method")
+  scope            SessionScope      @default(FULL)
   createdAt        DateTime          @default(now()) @map("created_at") @db.Timestamptz
   expiresAt        DateTime?         @map("expires_at") @db.Timestamptz
   lastActiveAt     DateTime?         @updatedAt @map("last_active_at") @db.Timestamptz
@@ -2140,8 +2149,10 @@ model SupportMessage {
   body     String
 
   // "<customer or admin id>:<Idempotency-Key>"
-  requestKey String   @unique @map("request_key")
-  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz
+  requestKey String    @unique @map("request_key")
+  // Staff answers: when a frozen customer was sent the email that there is one (D-039). Null: none was sent.
+  emailedAt  DateTime? @map("emailed_at") @db.Timestamptz
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz
 
   @@unique([ticketId, sequence])
   @@index([adminId])
