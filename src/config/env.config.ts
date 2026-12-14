@@ -169,6 +169,14 @@ export function walletDepositCheckConfig() {
 }
 
 /**
+ * B325: how old a price may be and still decide a dollar limit (a crypto send or sale). Older counts as no price, and the
+ * request is refused. Balances are still shown at an older price.
+ */
+export function limitPriceMaxAgeMs(): number {
+  return positiveIntFromEnv('LIMIT_PRICE_MAX_AGE_SECONDS', 300) * 1000;
+}
+
+/**
  * YC2: which Yellow Card this process may call, `sandbox` or `production`; '' when not set, and then it calls neither. Set
  * `production` only on a server whose outgoing addresses are on Yellow Card's whitelist (yellowcard-environment.ts).
  */

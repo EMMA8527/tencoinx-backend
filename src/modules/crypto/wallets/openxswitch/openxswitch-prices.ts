@@ -4,7 +4,10 @@ import { OpenXSwitchClient } from './openxswitch-client';
 
 const CACHE_TTL_MS = 30 * 1000;
 
-/** OpenXSwitch's prices, reused for 30 seconds, and for longer only while it does not answer. */
+/**
+ * OpenXSwitch's prices, reused for 30 seconds, and for longer only while it does not answer: then for ever, unless the
+ * caller sets a limit (B325). OpenXSwitch gives a price no time of its own, so its age counts from when we asked.
+ */
 @Injectable()
 export class OpenXSwitchPrices implements PriceFeed {
   private readonly logger = new Logger(OpenXSwitchPrices.name);
@@ -15,12 +18,15 @@ export class OpenXSwitchPrices implements PriceFeed {
 
   constructor(private readonly client: OpenXSwitchClient) {}
 
-  async getFiatPrices(query?: FiatPriceQuery): Promise<FiatPrices> {
+  async getFiatPrices(
+    query?: FiatPriceQuery,
+    { maxAgeMs = Infinity }: { maxAgeMs?: number } = {},
+  ): Promise<FiatPrices> {
     const base = (query?.baseCurrency || 'USD').toUpperCase();
     const cacheKey = `${base}:${query?.coins || 'ALL'}`;
     const now = Date.now();
     const cached = this.pricesCache.get(cacheKey);
-    if (cached && now - cached.timestamp < CACHE_TTL_MS) {
+    if (cached && now - cached.timestamp < Math.min(CACHE_TTL_MS, maxAgeMs)) {
       return { success: true, baseCurrency: base, data: cached.data };
     }
 
@@ -30,7 +36,8 @@ export class OpenXSwitchPrices implements PriceFeed {
       this.pricesCache.set(cacheKey, { data: fresh.data, timestamp: now });
       return fresh;
     } catch (error: unknown) {
-      if (!cached) throw error;
+      // Read again: the failed request itself may have taken many seconds.
+      if (!cached || Date.now() - cached.timestamp > maxAgeMs) throw error;
       this.logger.warn(
         `Failed to fetch fiat prices from OpenXSwitch, serving cached: ${error instanceof Error ? error.message : 'unknown error'}`,
       );

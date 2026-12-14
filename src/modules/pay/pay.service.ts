@@ -23,7 +23,10 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { FlutterWaveService } from '../../services/flutterwave/flutterwave.service';
 import { PayoutAccountRecord } from '../../common/types/payout-account-delegate.types';
 import { generateReference, maskAccountNumber } from '../../utils/money.util';
-import { assertAccountActive } from '../../utils/row-locks.util';
+import {
+  assertFundsMovable,
+  assertFundsNotLocked,
+} from '../../utils/row-locks.util';
 import {
   BANK_ACCOUNT_NAME_MISMATCH,
   namesMatch,
@@ -555,15 +558,15 @@ export class PayService {
         // Either account was deleted or restricted after the reads above: re-read under a share lock, which the delete's or
         // freeze's UPDATE waits for (or this waits for it), so money never lands in an account closed in between, nor
         // leaves one frozen in between. Both rows in one statement, in id order: step 4 of the lock order.
-        const open = await tx.$queryRaw<{ id: string }[]>`
-          SELECT id FROM users
+        const open = await tx.$queryRaw<{ id: string; fundsLocked: boolean }[]>`
+          SELECT id, funds_locked AS "fundsLocked" FROM users
           WHERE id IN (${userId}::uuid, ${recipient.id}::uuid)
             AND deleted_at IS NULL AND account_status = 'ACTIVE'
           ORDER BY id
           FOR SHARE`;
-        if (!open.some(({ id }) => id === userId)) {
-          throw new UnauthorizedException();
-        }
+        const sender = open.find(({ id }) => id === userId);
+        if (!sender) throw new UnauthorizedException();
+        assertFundsNotLocked(sender);
         if (!open.some(({ id }) => id === recipient.id)) {
           throw new NotFoundException('Recipient not found');
         }
@@ -1028,7 +1031,7 @@ export class PayService {
     return this.prisma.$transaction(async (tx) => {
       // The lock postFiatEntries takes below, taken first so the limit sum cannot change before the debit commits.
       await lockFiatWallets(tx, [{ userId, currency: ctx.currencyCode }]);
-      await assertAccountActive(tx, userId);
+      await assertFundsMovable(tx, userId);
       await assertNoTwin(tx, userId, idempotencyKey);
       await assertWithinKycLimits(tx, {
         userId,
@@ -1337,9 +1340,7 @@ export class PayService {
   }
 
   private assertPayEnabled(ctx: PayUserContext) {
-    if (ctx.fundsLocked) {
-      throw new ForbiddenException('Your funds are currently locked');
-    }
+    assertFundsNotLocked(ctx);
 
     if (ctx.accountStatus !== 'ACTIVE') {
       throw new ForbiddenException('Your account is not active');

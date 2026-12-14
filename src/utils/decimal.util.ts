@@ -73,6 +73,18 @@ export function exactPlus(
   );
 }
 
+/** a x b, exactly: a Decimal(38,18) amount and a price of up to 40 digits fit in EXACT_PRECISION (see exactPlus). */
+export function exactTimes(
+  a: Prisma.Decimal,
+  b: Prisma.Decimal,
+): Prisma.Decimal {
+  return new Prisma.Decimal(
+    new ExactDecimal(a.toFixed())
+      .times(new ExactDecimal(b.toFixed()))
+      .toFixed(),
+  );
+}
+
 /** a - b, exactly (see exactPlus). O(digits). */
 export function exactMinus(
   a: Prisma.Decimal,

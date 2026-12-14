@@ -39,7 +39,6 @@ import {
   CryptoTradeTransaction,
   CryptoTransaction,
   CryptoWallet,
-  CryptoWalletStatus,
   GenericStatus,
   PaymentMethodType,
   PayoutAccount,
@@ -111,11 +110,18 @@ import {
 import {
   decimalString,
   exactMinus,
+  exactTimes,
   parseDecimal,
 } from 'src/utils/decimal.util';
 import { containsIgnoreCase, equalsIgnoreCase } from 'src/utils/query.util';
 import { bestEffort } from 'src/utils/best-effort.util';
-import { assertAccountActive } from '../../utils/row-locks.util';
+import {
+  assertAccountActive,
+  assertFundsMovable,
+  assertFundsNotLocked,
+} from '../../utils/row-locks.util';
+import { limitPriceMaxAgeMs } from '../../config/env.config';
+import { portfolioHoldings, withdrawableLines } from './lib/spendable-balances';
 import { generateReference } from 'src/utils/money.util';
 import { redactForLog } from 'src/utils/text.util';
 import { CRYPTO_TX_STATUS, lockCryptoWallet } from './lib/crypto-wallet-lock';
@@ -141,7 +147,10 @@ import {
 export interface CryptoPortfolioAsset {
   tokenName: string;
   tokenSymbol: string;
+  /** Everything held, on every wallet, what pending withdrawals are about to take included. */
   balance: string;
+  /** B298 (additive): what can be sent or sold now (lib/spendable-balances.ts). Never more than `balance`. */
+  available: string;
   /** Plain decimal, never an exponent (B24): "0.00000001", not "1e-8". */
   balanceInUsd: string;
 }
@@ -278,42 +287,33 @@ export class CryptoService {
 
   /**
    * Crypto holdings grouped by token, valued at live USD prices, in exact Decimal (B24, B31): a balance and a price are
-   * multiplied once, summed exactly, and rounded only for display. Optional token and chain filters (the app's API client
+   * multiplied once, summed exactly, and rounded only for display. `balance` and the totals are what the customer owns;
+   * `available` is what they can send (B298). Optional token and chain filters (the app's API client
    * sends them as query parameters). One grouped query plus one price call; O(tokens).
    */
   async getPortfolio(
     userId: string,
     filter: GetAssetsDto = {},
   ): Promise<CryptoPortfolio> {
-    const holdings = await this.prisma.cryptoWalletAsset.groupBy({
-      by: ['tokenSymbol'],
-      where: {
-        userId,
-        ...(filter.token
-          ? { tokenSymbol: equalsIgnoreCase(filter.token) }
-          : {}),
-        ...(filter.chain
-          ? { chain: await this.chainFilterKey(filter.chain) }
-          : {}),
-      },
-      _sum: { balance: true },
-      _min: { tokenName: true },
-      orderBy: { tokenSymbol: 'asc' },
+    const holdings = await portfolioHoldings(this.prisma, userId, {
+      token: filter.token || null,
+      chain: filter.chain ? await this.chainFilterKey(filter.chain) : null,
     });
 
     const prices = await this.usdPrices();
     let total = new Prisma.Decimal(0);
     const assets: CryptoPortfolioAsset[] = holdings.map((holding) => {
-      const balance = holding._sum.balance ?? new Prisma.Decimal(0);
+      const { balance } = holding;
       // No price (feed down, or a token it does not list): valued at 0, never guessed.
       const value = balance.times(
         prices.get(holding.tokenSymbol.toUpperCase()) ?? 0,
       );
       total = total.plus(value);
       return {
-        tokenName: holding._min.tokenName ?? holding.tokenSymbol,
+        tokenName: holding.tokenName,
         tokenSymbol: holding.tokenSymbol,
         balance: decimalString(balance),
+        available: decimalString(holding.available),
         balanceInUsd: usdString(value),
       };
     });
@@ -329,13 +329,18 @@ export class CryptoService {
 
   /**
    * USD price per token from the price feed, as exact Decimals; stablecoins fall back to 1. A price that is not a positive
-   * plain number is dropped. Empty (stablecoins only) when the feed is down. O(tokens).
+   * plain number is dropped. Empty (stablecoins only) when the feed is down, or has only prices older than `maxAgeMs`.
+   * O(tokens).
    */
   private async usdPrices(
     coins?: string,
+    maxAgeMs?: number,
   ): Promise<Map<string, Prisma.Decimal>> {
     const response = await this.priceFeed
-      .getFiatPrices({ baseCurrency: 'USD', ...(coins ? { coins } : {}) })
+      .getFiatPrices(
+        { baseCurrency: 'USD', ...(coins ? { coins } : {}) },
+        { maxAgeMs },
+      )
       .catch((error: unknown) => {
         this.logger.warn(`USD price feed unavailable: ${redactForLog(error)}`);
         return null;
@@ -350,6 +355,28 @@ export class CryptoService {
       }
     }
     return prices;
+  }
+
+  /**
+   * Holds an amount of a token to limits in USD, at a recent price (B325), compared exactly. No price means no check, so a
+   * refusal (503): never priced at a guess. Returns the price used.
+   */
+  private async assertWithinUsdLimit(
+    amount: Prisma.Decimal,
+    token: string,
+    min: number,
+    max: number,
+  ): Promise<Prisma.Decimal> {
+    const price = (await this.usdPrices(token, limitPriceMaxAgeMs())).get(
+      token,
+    );
+    if (!price) {
+      throw new ServiceUnavailableException(
+        `We cannot price ${token} right now. Please try again shortly.`,
+      );
+    }
+    this.assertWithinLimit(exactTimes(amount, price), min, max, 'USD');
+    return price;
   }
 
   /** D-030: an address to receive crypto is given out, and a wallet made, only for a verified identity. */
@@ -483,20 +510,15 @@ export class CryptoService {
    * only receives are in the portfolio but not here, because a withdrawal would be refused: it leaves from the active
    * wallet. Each chain entry keeps `name` (the stored slug, which the
    * app sends back as the withdrawal's chain) and, B2.3 F4 (additive), `chainName`: OpenXSwitch's display name for it,
-   * or the slug when the list is unavailable or does not resolve it (chainDisplayNames never fails).
+   * or the slug when the list is unavailable or does not resolve it (chainDisplayNames never fails). B253: `balance` is
+   * what is held there, which the app also shows as a holding; `available` (additive) is what can be sent now, the
+   * figure for "Max".
    */
   async getWithdrawableAssets(req: AuthRequest) {
     const user = req.user;
 
     const [assets, chainName] = await Promise.all([
-      this.prisma.cryptoWalletAsset.findMany({
-        where: {
-          userId: user.id,
-          balance: { not: 0 },
-          cryptoWallet: { status: CryptoWalletStatus.ACTIVE },
-        },
-        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-      }),
+      withdrawableLines(this.prisma, user.id),
       this.chainDisplayNames(),
     ]);
 
@@ -507,7 +529,12 @@ export class CryptoService {
         symbol: string;
         name: string;
         decimals: number;
-        blockchains: { name: string; chainName: string; balance: string }[];
+        blockchains: {
+          name: string;
+          chainName: string;
+          balance: string;
+          available: string;
+        }[];
       }
     >();
     for (const asset of assets) {
@@ -522,6 +549,7 @@ export class CryptoService {
         name: asset.chain,
         chainName: chainName(asset.chain),
         balance: decimalString(asset.balance),
+        available: decimalString(asset.available),
       });
     }
 
@@ -559,9 +587,20 @@ export class CryptoService {
     }
     // B69: let through without the 2-minute slot as a replay, but the first withdrawal was released in between.
     if (req.withdrawalReplayOnly) throw withdrawalReplayGone();
+    assertFundsNotLocked(user);
 
     const wallet = await findActiveWallet(this.prisma, user.id, chainKey);
     if (!wallet) throw new BadRequestException('Wallet not found');
+
+    // B250: in USD, as the sale's are. Before the hold, after the replay: an accepted send keeps its answer whatever the
+    // price or the settings do next. A sale's own send does not come this way; the sale has its limits.
+    const { cryptoSendMin, cryptoSendMax } = req.platformSettings;
+    await this.assertWithinUsdLimit(
+      amount,
+      tokenSymbol,
+      cryptoSendMin,
+      cryptoSendMax,
+    );
 
     // B62: before the hold. With no key configured this refuses (503) and nothing is held.
     const source = await this.sendingSource(wallet);
@@ -827,7 +866,7 @@ export class CryptoService {
     try {
       return await this.prisma.$transaction(async (tx) => {
         await lockCryptoWallet(tx, wallet.id);
-        await assertAccountActive(tx, userId);
+        await assertFundsMovable(tx, userId);
 
         const duplicate = await tx.cryptoTransaction.findUnique({
           where: { userId_idempotencyKey: { userId, idempotencyKey } },
@@ -1758,6 +1797,7 @@ export class CryptoService {
     });
     if (prior) return this.replaySale(prior, sellAmount, token, chainKey);
     if (req.withdrawalReplayOnly) throw withdrawalReplayGone();
+    assertFundsNotLocked(user);
     // YC1: a new sale, so the route picks its provider. After the replay: a sale already placed is answered whatever the
     // route says now.
     const payoutMethod = await this.salePayoutMethod(
@@ -1772,19 +1812,12 @@ export class CryptoService {
       payoutMethod,
     );
 
-    // The sell limits are in USD. No price means no check, so no sell: never priced at a guess.
-    const tokenUsdPrice = (await this.usdPrices(token)).get(token);
-    if (!tokenUsdPrice) {
-      throw new ServiceUnavailableException(
-        `We cannot price ${token} right now. Please try again shortly.`,
-      );
-    }
     const { cryptoSellMin, cryptoSellMax } = req.platformSettings;
-    this.assertWithinLimit(
-      sellAmount.times(tokenUsdPrice),
+    const tokenUsdPrice = await this.assertWithinUsdLimit(
+      sellAmount,
+      token,
       cryptoSellMin,
       cryptoSellMax,
-      'USD',
     );
 
     const verifiedName = await this.verifiedNameForSale(userId);

@@ -1088,7 +1088,7 @@ export async function applyWalletEvent(
     return {
       kind: 'moved',
       transaction,
-      ours: Boolean(existing),
+      startedByUs: existing !== null && startedByUs(existing),
       sale,
     } as const;
   });
@@ -1102,7 +1102,7 @@ export async function applyWalletEvent(
     return { kind: 'moved', transaction };
   }
 
-  const kind = notificationKind(event, result.ours);
+  const kind = notificationKind(event, result.startedByUs);
   if (kind) {
     await bestEffort(
       logger,
@@ -1170,14 +1170,14 @@ async function recordDepositConflict(
 /** Deposits on success; our own withdrawals when they finish. Pending moves and foreign withdrawals say nothing. */
 function notificationKind(
   event: WalletEvent,
-  ours: boolean,
+  startedByUs: boolean,
 ): CryptoNotificationKind | null {
   if (event.type === TransactionType.DEPOSIT) {
     return event.status === CRYPTO_TX_STATUS.SUCCESS
       ? 'crypto.deposit.credited'
       : null;
   }
-  if (!ours) return null;
+  if (!startedByUs) return null;
   switch (event.status) {
     case CRYPTO_TX_STATUS.SUCCESS:
       return 'crypto.withdraw.completed';
@@ -1224,6 +1224,16 @@ async function findTransaction(
     canonicalTokenSymbol(existing.tokenSymbol) ===
       canonicalTokenSymbol(event.token.symbol);
   return { kind: agrees ? 'found' : 'conflict', transaction: existing };
+}
+
+/**
+ * B300: whether the customer asked us for this withdrawal. Having a row is not enough: one made at the company itself gets
+ * a row from its first event. recordWithdrawal alone stores a key and the sending account; a refusal frees the key only.
+ */
+function startedByUs(transaction: CryptoTransaction): boolean {
+  return (
+    transaction.providerAccount !== null || transaction.idempotencyKey !== null
+  );
 }
 
 /** B2.3 F3: flagged because two verified answers disagree about it; only a person clears that (review.ts). */
