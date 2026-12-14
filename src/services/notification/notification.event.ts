@@ -51,11 +51,27 @@ export const TRADE_NOTIFICATION_KINDS = [
   'crypto.sell.failed_after_resume',
 ] as const;
 
+/**
+ * About the account's security. Built from the UserAuditLog row of what happened. Always sent: the customer's
+ * notification switches do not apply, and an email goes with the in-app row and the push (D-030).
+ */
+export const SECURITY_NOTIFICATION_KINDS = ['security.pin_reset'] as const;
+
 export type FiatNotificationKind = (typeof FIAT_NOTIFICATION_KINDS)[number];
 export type CryptoNotificationKind = (typeof CRYPTO_NOTIFICATION_KINDS)[number];
 export type TradeNotificationKind = (typeof TRADE_NOTIFICATION_KINDS)[number];
 
+export type SecurityNotificationKind =
+  (typeof SECURITY_NOTIFICATION_KINDS)[number];
+
+export type SecurityNotificationEvent = {
+  kind: SecurityNotificationKind;
+  userId: string;
+  auditLogId: string;
+};
+
 export type UserNotificationEvent =
+  | SecurityNotificationEvent
   | { kind: FiatNotificationKind; userId: string; fiatTransactionId: string }
   | {
       kind: CryptoNotificationKind;
@@ -64,12 +80,19 @@ export type UserNotificationEvent =
     }
   | { kind: TradeNotificationKind; userId: string; tradeId: string };
 
+export function isSecurityEvent(
+  event: UserNotificationEvent,
+): event is SecurityNotificationEvent {
+  return 'auditLogId' in event;
+}
+
 export type NotificationKind = UserNotificationEvent['kind'];
 
 /** The id of the record the event is about. */
 export function notificationSubjectId(event: UserNotificationEvent): string {
   if ('fiatTransactionId' in event) return event.fiatTransactionId;
   if ('cryptoTransactionId' in event) return event.cryptoTransactionId;
+  if (isSecurityEvent(event)) return event.auditLogId;
   return event.tradeId;
 }
 
@@ -86,6 +109,7 @@ const ALL_KINDS: ReadonlySet<string> = new Set<string>([
   ...FIAT_NOTIFICATION_KINDS,
   ...CRYPTO_NOTIFICATION_KINDS,
   ...TRADE_NOTIFICATION_KINDS,
+  ...SECURITY_NOTIFICATION_KINDS,
 ]);
 
 function isKindOf<K extends string>(
@@ -129,6 +153,9 @@ export function parseUserNotificationEvent(
   }
   if (isKindOf(TRADE_NOTIFICATION_KINDS, kind)) {
     return { kind, userId, tradeId: id('tradeId') };
+  }
+  if (isKindOf(SECURITY_NOTIFICATION_KINDS, kind)) {
+    return { kind, userId, auditLogId: id('auditLogId') };
   }
   throw new Error(`Unhandled notification kind: ${kind}`);
 }

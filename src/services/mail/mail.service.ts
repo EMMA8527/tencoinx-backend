@@ -102,6 +102,18 @@ export class MailService {
     );
   }
 
+  /** A security alert (notification-content.ts writes the text). Throws when it could not be sent. */
+  async sendSecurityAlert(
+    email: string,
+    displayName: string,
+    subject: string,
+    body: string,
+  ): Promise<void> {
+    const text = [`Hi ${displayName},`, '', body].join('\n');
+
+    await this.sendEmail(email, `TenCoinX: ${subject}`, text, 'security alert');
+  }
+
   /** False when email is not set up, so nothing was sent. Throws when sending failed. */
   private async sendEmail(
     to: string,
@@ -122,12 +134,12 @@ export class MailService {
         this.logger.error(
           `failed to send ${purpose} email: ${redactForLog(message)}`,
         );
-        throw new Error(`could not send ${purpose} code`);
+        throw new Error(`could not send ${purpose} email`);
       }
     }
 
     this.logger.warn(
-      `[dev mail] ${purpose} code was not sent (configure SMTP_* and MAIL_FROM to send via Mailtrap)`,
+      `[dev mail] ${purpose} email was not sent (configure SMTP_* and MAIL_FROM to send via Mailtrap)`,
     );
     return false;
 
@@ -174,6 +186,10 @@ export class MailService {
       port: Number.isFinite(port) ? port : 2525,
       // secure: 'false',
       auth: { user, pass },
+      // nodemailer waits minutes by default; the codes are sent while the customer waits.
+      connectionTimeout: 10_000,
+      greetingTimeout: 10_000,
+      socketTimeout: 20_000,
     });
 
     return this.transporter;

@@ -6,14 +6,18 @@ import {
   HttpStatus,
   Post,
   Req,
+  UseGuards,
 } from '@nestjs/common';
 import {
   ApiBadRequestResponse,
+  ApiBearerAuth,
   ApiConflictResponse,
   ApiCreatedResponse,
+  ApiForbiddenResponse,
   ApiOkResponse,
   ApiOperation,
   ApiTags,
+  ApiTooManyRequestsResponse,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
 import {
@@ -22,6 +26,7 @@ import {
   MessageResponseDto,
   SigninOtpResponseDto,
   SignupResponseDto,
+  UnlockResponseDto,
 } from '../../common/dto/api-response.dto';
 import { AuthenticationService } from './authentication.service';
 import {
@@ -30,10 +35,15 @@ import {
   ResetPasswordDto,
   SigninDto,
   SignupDto,
+  UnlockDto,
   VerifySigninDto,
 } from './dto/auth.dto';
 import { type AuthRequest } from 'src/common/types/guards.types';
-import { clientContextFromRequest } from 'src/utils/request-context.util';
+import {
+  bearerToken,
+  clientContextFromRequest,
+} from 'src/utils/request-context.util';
+import { AuthGuard } from '../../common/guards/auth.guard';
 
 @ApiTags('auth')
 @Controller('auth')
@@ -104,7 +114,7 @@ export class AuthenticationController {
   @ApiOperation({
     summary: 'Sign in with transaction PIN',
     description:
-      'Alternative sign-in using a 4-digit PIN. Returns a session token on success.',
+      'Alternative sign-in using a 4-digit PIN. Returns a session token on success. Send the session token the app still holds as `Authorization: Bearer` and that session ends with the sign-in.',
   })
   @ApiOkResponse({
     description: 'Signed in successfully',
@@ -115,7 +125,44 @@ export class AuthenticationController {
     type: ApiErrorResponseDto,
   })
   signinWithPin(@Body() dto: PinSigninDto, @Req() req: AuthRequest) {
-    return this.authService.signinWithPin(dto, clientContextFromRequest(req));
+    return this.authService.signinWithPin(
+      dto,
+      clientContextFromRequest(req),
+      bearerToken(req.headers.authorization),
+    );
+  }
+
+  // No AuthThrottle: those budgets count every request, and a correct unlock must never be refused for being frequent.
+  // Wrong PINs are what is limited, in PinAttemptService; the per-IP default throttle still applies.
+  @Post('unlock')
+  @UseGuards(AuthGuard)
+  @HttpCode(HttpStatus.OK)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'Unlock the app with the PIN, on the current session',
+    description:
+      'Opens no new session. Wrong PINs count towards both the money PIN lockout and the PIN sign-in lockout; a 403 means PIN sign-in is locked and the customer signs in with password and email code.',
+  })
+  @ApiOkResponse({ type: UnlockResponseDto })
+  @ApiBadRequestResponse({
+    description: 'No PIN is set',
+    type: ApiErrorResponseDto,
+  })
+  @ApiUnauthorizedResponse({
+    description:
+      '`Incorrect transaction PIN`, or `Unauthorized` when the session has ended',
+    type: ApiErrorResponseDto,
+  })
+  @ApiForbiddenResponse({
+    description: 'PIN sign-in is locked',
+    type: ApiErrorResponseDto,
+  })
+  @ApiTooManyRequestsResponse({
+    description: 'Too many incorrect PINs, or too many checks at once',
+    type: ApiErrorResponseDto,
+  })
+  unlock(@Body() dto: UnlockDto, @Req() req: AuthRequest) {
+    return this.authService.unlock(req, dto.pin);
   }
 
   @Post('forgot-password')

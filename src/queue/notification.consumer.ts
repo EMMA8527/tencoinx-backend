@@ -2,12 +2,18 @@ import { Logger } from '@nestjs/common';
 import { Process, Processor } from '@nestjs/bull';
 import type { Job } from 'bull';
 import { NotificationDeliveryService } from '../services/notification/notification-delivery.service';
-import { parseUserNotificationEvent } from '../services/notification/notification.event';
+import {
+  isSecurityEvent,
+  parseUserNotificationEvent,
+} from '../services/notification/notification.event';
 import { BaseQueueConsumer } from './base-queue.consumer';
 import { JOBS, QUEUES } from './bull-job';
 
 /** Few jobs per second at our volume; 5 in parallel keeps a burst (a busy deposit minute) from queueing up. */
 const NOTIFICATION_CONCURRENCY = 5;
+
+/** Security emails are rare; their own slots, so a slow SMTP server never holds up a push. */
+const EMAIL_CONCURRENCY = 2;
 
 @Processor(QUEUES.NOTIFICATION)
 export class NotificationConsumer extends BaseQueueConsumer {
@@ -27,6 +33,17 @@ export class NotificationConsumer extends BaseQueueConsumer {
   })
   async deliver(job: Job<unknown>) {
     return this.delivery.deliver(parseUserNotificationEvent(job.data), {
+      attempt: job.attemptsMade + 1,
+    });
+  }
+
+  @Process({ name: JOBS.NOTIFICATION_EMAIL, concurrency: EMAIL_CONCURRENCY })
+  async email(job: Job<unknown>) {
+    const event = parseUserNotificationEvent(job.data);
+    if (!isSecurityEvent(event)) {
+      throw new Error(`Notification ${event.kind} has no email`);
+    }
+    return this.delivery.emailSecurityAlert(event, {
       attempt: job.attemptsMade + 1,
     });
   }

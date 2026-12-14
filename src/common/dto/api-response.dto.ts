@@ -1,5 +1,8 @@
 import { ApiProperty } from '@nestjs/swagger';
-import { UserAuthEntity, UserEntity } from '../../modules/user/entity/user.entity';
+import {
+  UserAuthEntity,
+  UserEntity,
+} from '../../modules/user/entity/user.entity';
 
 export class ApiSuccessResponseDto {
   @ApiProperty({ example: true })
@@ -12,7 +15,9 @@ export class MessageResponseDto extends ApiSuccessResponseDto {
 }
 
 export class SignupResponseDto extends ApiSuccessResponseDto {
-  @ApiProperty({ example: 'Your account has been created successfully. Sign in to continue.' })
+  @ApiProperty({
+    example: 'Your account has been created successfully. Sign in to continue.',
+  })
   message: string;
 
   @ApiProperty({ type: UserAuthEntity })
@@ -47,6 +52,16 @@ export class AuthResultResponseDto extends ApiSuccessResponseDto {
   user: UserAuthEntity;
 }
 
+class UnlockedSessionDto {
+  @ApiProperty({ type: String, format: 'date-time' })
+  expiresAt: Date;
+}
+
+export class UnlockResponseDto extends ApiSuccessResponseDto {
+  @ApiProperty({ type: UnlockedSessionDto })
+  data: UnlockedSessionDto;
+}
+
 export class UserMeResponseDto extends UserEntity {
   @ApiProperty({ example: true })
   success: boolean;
@@ -68,7 +83,10 @@ export class PayoutAccountDto {
   @ApiProperty({ example: 'NGN' })
   currency: string;
 
-  @ApiProperty({ example: 'BANK_TRANSFER', enum: ['BANK_TRANSFER', 'MOBILE_MONEY'] })
+  @ApiProperty({
+    example: 'BANK_TRANSFER',
+    enum: ['BANK_TRANSFER', 'MOBILE_MONEY'],
+  })
   paymentMethod: string;
 
   @ApiProperty({ example: '507f1f77bcf86cd799439012' })

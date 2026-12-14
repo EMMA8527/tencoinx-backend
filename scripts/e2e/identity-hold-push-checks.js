@@ -111,7 +111,7 @@ async function holdChecks(h) {
     words.every(([ms, text]) => formatTimeLeft(ms) === text) && left(0) === 12 * HOUR && left(12 * HOUR - 1) === 1 && left(12 * HOUR) === 0 && left(13 * HOUR) === 0 && holdRemainingMs(null, 12, at) === 0, words.map(([ms]) => formatTimeLeft(ms)));
 
   const peer = await signUpAndIn('holdpeer_e2e', 'ng_ngn');
-  const pia = await signUpAndIn('pia_e2e', 'ng_ngn', { verifiedAs: 'E2E Tester' });
+  const pia = await signUpAndIn('holdpia_e2e', 'ng_ngn', { verifiedAs: 'E2E Tester' });
   const payout = await addPayoutAccount(pia.userId);
   await deposit(pia.email, 50_000);
   const wallet = await prisma.cryptoWallet.create({ data: { userId: pia.userId, refId: 'ref-pia', walletId: 'oxs-wallet-pia', chain: 'tron', protocol: 'TRC20', address: 'TPiaAddress' } });
@@ -394,4 +394,143 @@ async function pushReachChecks(h) {
   check('D-030 reach: the migration clears the tokens of phones with no live session and keeps the others', kept.join('|') === 'own|own,other|own', kept);
 }
 
-module.exports = { identityChecks, holdChecks, pushChecks, pushReachChecks };
+async function pinAlertChecks(h) {
+  const { app, api, check, prisma, dist, signUpAndIn, signIn, signInCodes, resetLimits, capturedLogs, withPatched, fcm, smtp, notifyEvents, notificationQueueIdle, waitFor, getQueueToken, PIN } = h;
+  const KIND = 'security.pin_reset';
+  const UA = { own: 'TencoinX/2.1 (iPhone17,1) e2e-alert-own', other: 'TencoinX/2.1 (Pixel 9) e2e-alert-other' };
+  const queue = app.get(getQueueToken('notification-queue'), { strict: false });
+  const ada = await signUpAndIn('alertada_e2e', 'ng_ngn', { userAgent: UA.own, verifyPhone: false });
+  const own = { token: ada.token, userAgent: UA.own };
+  const other = { token: (await signIn(ada.email, UA.other)).token, userAgent: UA.other };
+  const tokens = ['e2e-alert-own', 'e2e-alert-other'];
+  for (const [i, phone] of [own, other].entries()) {
+    const r = await api('POST', '/profile/push-notification-token', { ...phone, body: { token: tokens[i] } });
+    if (r.status !== 200) throw new Error(`register: ${JSON.stringify(r.body)}`);
+  }
+  // The other phone's session has run out, and every notification switch is off.
+  await prisma.userSession.updateMany({ where: { userId: ada.userId, device: { deviceId: JSON.stringify(UA.other) } }, data: { status: 'EXPIRED' } });
+  await prisma.userProfile.update({ where: { userId: ada.userId }, data: { pushNotificationEnable: false, pushPreferenceSetAt: new Date(), emailNotificationEnable: false, transactionNotificationEnable: false, loginNotificationEnable: false } });
+
+  let code;
+  const askCode = async () => { await resetLimits(); await api('POST', '/user/forgot-pin', { ...own, body: { email: ada.email } }); code = signInCodes.get(ada.email); };
+  const submit = (pin, sent = code) => api('POST', '/user/reset-pin', { ...own, body: { email: ada.email, code: sent, pin, confirmPin: pin } });
+  const reset = async (pin) => { await askCode(); return submit(pin); };
+  /** What went out since `mark()`: in-app rows, pushes, emails, events. */
+  const mark = async () => ({ push: fcm.sent.length, mail: smtp.sent.length, event: notifyEvents.length, rows: await prisma.notification.count({ where: { userId: ada.userId } }) });
+  const since = async (m) => ({
+    rows: (await prisma.notification.findMany({ where: { userId: ada.userId }, orderBy: { createdAt: 'asc' } })).slice(m.rows),
+    pushes: fcm.sent.slice(m.push).filter((p) => tokens.includes(p.token)), mails: smtp.sent.slice(m.mail), events: notifyEvents.slice(m.event),
+  });
+  const onceEach = (out) => out.rows.length === 1 && out.pushes.map((p) => p.token).sort().join() === [...tokens].sort().join() && out.mails.length === 1;
+  const nothing = (out) => [out.rows, out.pushes, out.mails, out.events].every((list) => list.length === 0);
+
+  // Nothing is sent for what is not a completed reset.
+  let start = await mark();
+  const changed = await api('POST', '/user/pin/change', { ...own, body: { currentPin: PIN, newPin: '8520', confirmNewPin: '8520' } });
+  await askCode();
+  const wrong = await submit('9630', code === '000000' ? '111111' : '000000');
+  await prisma.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION e2e_fail_pin_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'e2e: commit refused'; END $$`);
+  await prisma.$executeRawUnsafe(`CREATE CONSTRAINT TRIGGER e2e_fail_pin_commit AFTER INSERT ON user_audit_logs DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.action = 'PIN_RESET_COMPLETED') EXECUTE FUNCTION e2e_fail_pin_commit()`);
+  let uncommitted;
+  try {
+    uncommitted = await submit('9630');
+  } finally {
+    await prisma.$executeRawUnsafe('DROP TRIGGER IF EXISTS e2e_fail_pin_commit ON user_audit_logs');
+    await prisma.$executeRawUnsafe('DROP FUNCTION IF EXISTS e2e_fail_pin_commit()');
+  }
+  await notificationQueueIdle();
+  const quiet = await since(start);
+  check('D-030 alert: an ordinary PIN change, a wrong code and a reset whose COMMIT fails announce nothing', ok(changed) && wrong.status === 400 && uncommitted.status === 500 && nothing(quiet), { changed, wrong, uncommitted: uncommitted.status, quiet });
+
+  start = await mark();
+  const done = await reset('9630');
+  await notificationQueueIdle();
+  const told = await since(start);
+  const audit = await prisma.userAuditLog.findFirstOrThrow({ where: { userId: ada.userId, action: 'PIN_RESET_COMPLETED' }, orderBy: { createdAt: 'desc' } });
+  const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sept', 'Oct', 'Nov', 'Dec'];
+  const at = audit.createdAt;
+  const two = (n) => String(n).padStart(2, '0');
+  const text = `Your PIN was reset on ${at.getUTCDate()} ${MONTHS[at.getUTCMonth()]} ${at.getUTCFullYear()}, ${two(at.getUTCHours())}:${two(at.getUTCMinutes())} UTC. Withdrawals, sends and sales are locked for 12 hours. If this was not you, change your password now and contact support: support@tencoinx.com`;
+  const [row] = told.rows;
+  const [email] = told.mails;
+  check('D-030 alert: one reset sends one in-app row, one email and one push to each phone (the one that did it and one whose session has expired), with every notification switch off', ok(done) && onceEach(told), { done, told });
+  check('D-030 alert: the in-app row is a SYSTEM one with the time and zone, the lock and what to do',
+    row?.type === 'SYSTEM' && row.title === 'Your PIN was reset' && row.body === text && JSON.stringify(row.metaData) === JSON.stringify({ event: KIND }) && row.dedupeKey === `${KIND}:${audit.id}`, { row, text });
+  check('D-030 alert: the push has the same text, inside the 200 characters the app shows, and data { event, reference: "" }',
+    text.length <= 200 && told.pushes.every((p) => p.notification.title === row.title && p.notification.body === text && JSON.stringify(p.data) === JSON.stringify({ event: KIND, reference: '' })), [text.length, told.pushes]);
+  check('D-030 alert: the email goes to the customer\'s own address with the same text', email?.to === ada.email && email.subject === 'TenCoinX: Your PIN was reset' && email.text.startsWith('Hi ') && email.text.endsWith(`,\n\n${text}`), email);
+  const sentText = JSON.stringify([row, told.pushes.map((p) => [p.notification, p.data]), email]);
+  check('D-030 alert: no IP address, code or PIN is in any of them', Boolean(audit.ipAddress) && ![audit.ipAddress, `"${code}"`, ` ${code}`, '9630'].some((secret) => sentText.replaceAll(audit.id, '').replaceAll(row.id, '').replaceAll(ada.userId, '').replaceAll(row.createdAt.toISOString(), '').includes(secret)), sentText);
+  const announced = { kind: KIND, userId: ada.userId, auditLogId: audit.id };
+  check('D-030 alert: the event holds ids only', told.events.length === 1 && JSON.stringify(told.events[0]) === JSON.stringify(announced), told.events);
+
+  // A job can only describe the customer's own reset, and only a completed one.
+  start = await mark();
+  const delivery = app.get(dist('services/notification/notification-delivery.service').NotificationDeliveryService, { strict: false });
+  const asked = await prisma.userAuditLog.findFirstOrThrow({ where: { userId: ada.userId, action: 'PIN_RESET_REQUESTED' } });
+  const bystander = await prisma.user.findFirstOrThrow({ where: { id: { not: ada.userId } } });
+  const wrongRecords = [{ ...announced, userId: bystander.id }, { ...announced, auditLogId: asked.id }];
+  const dropped = [];
+  for (const event of wrongRecords) dropped.push((await delivery.deliver(event, { attempt: 3 })).status, (await delivery.emailSecurityAlert(event, { attempt: 3 })).status);
+  const early = await delivery.emailSecurityAlert(wrongRecords[0], { attempt: 1 }).then(() => 'sent', (error) => error.name);
+  check('D-030 alert: another customer\'s audit row, or one that is not a completed reset, sends nothing; a missing row is retried first',
+    dropped.join() === 'skipped,record-missing,skipped,record-missing' && early === 'NotificationRecordMissingError' && nothing(await since(start)), { dropped, early });
+
+  // Whatever else rides on an event, the queue in Redis gets the ids.
+  const { NotificationListener } = dist('services/notification/notification.listener');
+  const added = [];
+  await withPatched(queue, 'add', async (name, data) => { added.push([name, data]); }, () =>
+    app.get(NotificationListener, { strict: false }).onUserNotification({ ...announced, auditLogId: bystander.id, email: ada.email }));
+  const ids = JSON.stringify({ ...announced, auditLogId: bystander.id });
+  check('D-030 alert: only the ids reach the queue, in two jobs', added.map(([name]) => name).sort().join() === 'notification.deliver,notification.email' && added.every(([, data]) => JSON.stringify(data) === ids), added);
+
+  // FCM down, then SMTP down: each is retried on its own and the other is not sent twice.
+  start = await mark();
+  fcm.failAll = true;
+  const pushDown = await reset('7410');
+  const pushRetried = await waitFor(async () => (await queue.getJobs(['delayed', 'waiting', 'active'])).some((job) => job?.name === 'notification.deliver' && job.attemptsMade >= 1 && job.data.kind === KIND));
+  const payloads = (await queue.getJobs(['delayed', 'waiting', 'active'])).filter((job) => job?.data.kind === KIND).map((job) => Object.keys(job.data).sort().join());
+  fcm.failAll = false;
+  await notificationQueueIdle(15_000);
+  const afterPush = await since(start);
+  check('D-030 alert: an FCM outage is retried: still one row, one email, one push to each phone; the job holds ids only', ok(pushDown) && pushRetried && onceEach(afterPush) && payloads.length > 0 && payloads.every((keys) => keys === 'auditLogId,kind,userId'), { pushDown, afterPush, payloads });
+
+  start = await mark();
+  const from = capturedLogs.length;
+  const tries = smtp.tries;
+  smtp.failAll = true;
+  const mailDown = await reset('6540');
+  await waitFor(() => smtp.tries >= tries + 2);
+  smtp.failAll = false;
+  await notificationQueueIdle(15_000);
+  const afterMail = await since(start);
+  check('D-030 alert: an SMTP outage does not fail the reset and is retried: one email in the end, the pushes and the row not repeated, no address logged',
+    ok(mailDown) && smtp.tries >= tries + 3 && onceEach(afterMail) && !capturedLogs.slice(from).join('\n').includes(ada.email), { mailDown, tries: smtp.tries - tries, afterMail });
+
+  // The queue cannot be reached: the reset stands.
+  start = await mark();
+  const logged = capturedLogs.length;
+  const queueDown = await withPatched(queue, 'getJob', async () => { throw new Error('e2e: Redis is down'); }, () => reset('3570'));
+  const user = await prisma.user.findUniqueOrThrow({ where: { id: ada.userId } });
+  const changedAfter = await api('POST', '/user/pin/change', { ...own, body: { currentPin: '3570', newPin: '1590', confirmNewPin: '1590' } });
+  const lost = await since(start);
+  check('D-030 alert: when the alert cannot be queued the reset still succeeds, with its hold, and the failure is logged',
+    ok(queueDown) && ok(changedAfter) && Date.now() - user.pinRecoveredAt.getTime() < 60_000 && lost.rows.length === 0 && capturedLogs.slice(logged).some((l) => l.includes(`PIN reset alert for user ${ada.userId} failed`)), { queueDown, changedAfter });
+
+  // A thief who resets the PIN and deletes the account at once: the email still goes, the pushes do not.
+  start = await mark();
+  await queue.pause();
+  let last;
+  try {
+    last = await reset('2580');
+    await prisma.user.update({ where: { id: ada.userId }, data: { deletedAt: new Date() } });
+  } finally {
+    await queue.resume();
+  }
+  await waitFor(() => smtp.sent.length > start.mail);
+  await notificationQueueIdle();
+  const gone = await since(start);
+  check('D-030 alert: an account deleted before the alert goes out is still emailed, and gets no push', ok(last) && gone.mails.length === 1 && gone.mails[0].to === ada.email && gone.pushes.length === 0, gone);
+}
+
+module.exports = { identityChecks, holdChecks, pushChecks, pushReachChecks, pinAlertChecks };

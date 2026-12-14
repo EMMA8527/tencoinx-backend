@@ -8,11 +8,14 @@ import {
   PayNotificationType,
   PayTxMethod,
 } from '../../modules/pay/constants/pay.enums';
+import { SUPPORT_EMAIL } from '../../common/constants/general';
+import { PIN_RESET_WITHDRAW_LOCK_HOURS } from '../../modules/pay/constants/pay.constants';
 import { decimalString, fiatString } from '../../utils/decimal.util';
 import { formatUserName } from '../../utils/user-name.util';
 import type {
   CryptoNotificationKind,
   FiatNotificationKind,
+  SecurityNotificationKind,
   TradeNotificationKind,
 } from './notification.event';
 
@@ -320,6 +323,39 @@ export function tradeNotificationContent(
     default: {
       const unreachable: never = kind;
       throw new Error(`Unhandled trade notification ${String(unreachable)}`);
+    }
+  }
+}
+
+const UTC_TIME = new Intl.DateTimeFormat('en-GB', {
+  dateStyle: 'medium',
+  timeStyle: 'short',
+  timeZone: 'UTC',
+});
+
+/**
+ * What a security alert says, the same in the app, the push and the email (D-030). Plain facts and what to do: no IP
+ * address, no code. The app's toast shows 200 characters.
+ */
+export function securityNotificationContent(
+  kind: SecurityNotificationKind,
+  happenedAt: Date,
+): NotificationContent {
+  switch (kind) {
+    case 'security.pin_reset': {
+      const title = 'Your PIN was reset';
+      const body = `Your PIN was reset on ${UTC_TIME.format(happenedAt)} UTC. Withdrawals, sends and sales are locked for ${PIN_RESET_WITHDRAW_LOCK_HOURS} hours. If this was not you, change your password now and contact support: ${SUPPORT_EMAIL}`;
+      return {
+        type: PayNotificationType.SYSTEM,
+        title,
+        body,
+        metaData: { event: kind },
+        push: sameForPush(title, body),
+      };
+    }
+    default: {
+      const unreachable: never = kind;
+      throw new Error(`Unhandled security notification ${String(unreachable)}`);
     }
   }
 }

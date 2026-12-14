@@ -60,6 +60,8 @@ import { formatMoney, parseMoney } from 'src/utils/money.util';
 import { PayService } from '../pay/pay.service';
 import { CryptoService } from '../crypto/crypto.service';
 import { applyBuyFeeToRate } from '../crypto/utils/trade-rate.util';
+import { NotificationService } from '../../services/notification/notification.service';
+import { bestEffort } from '../../utils/best-effort.util';
 import { PinAttemptService } from '../../common/security/pin-attempts.service';
 
 /** D-019: refusals for a name change once the identity is verified, and while a verification is being decided (409). */
@@ -90,6 +92,7 @@ export class UserService {
     private readonly cryptoService: CryptoService,
     private readonly exchangeRateService: ExchangeRateService,
     private readonly pinAttempts: PinAttemptService,
+    private readonly notifications: NotificationService,
   ) {}
 
   async getMe(userId: string): Promise<UserEntity> {
@@ -417,7 +420,7 @@ export class UserService {
     const context = clientContextFromRequest(req);
 
     if (!user?.pinHash) {
-      throw new BadRequestException('No PIN is set for this account.');
+      throw new BadRequestException(API_MESSAGES.NO_PIN_SET);
     }
 
     // Signed in: the money-PIN counter, never the PIN sign-in one.
@@ -525,7 +528,7 @@ export class UserService {
     const pinHash = await hashSecret(dto.pin);
     const now = new Date();
 
-    await this.prisma.$transaction(async (tx) => {
+    const audit = await this.prisma.$transaction(async (tx) => {
       // B63: spend the code in the same transaction as the new PIN, so one code resets the PIN once.
       if (!(await this.otpService.consume(otp.id, tx))) {
         throw new BadRequestException(API_MESSAGES.INVALID_VERIFICATION_CODE);
@@ -543,15 +546,25 @@ export class UserService {
         },
       });
 
-      await tx.userAuditLog.create({
+      return tx.userAuditLog.create({
         data: {
           userId: user.id,
           action: 'PIN_RESET_COMPLETED',
           description: 'PIN reset via app code',
           ipAddress: context.ipAddress,
         },
+        select: { id: true },
       });
     });
+
+    // Committed. The owner hears of it on every phone and by email; failing to tell them never fails the reset.
+    await bestEffort(this.logger, `PIN reset alert for user ${user.id}`, () =>
+      this.notifications.notify({
+        kind: 'security.pin_reset',
+        userId: user.id,
+        auditLogId: audit.id,
+      }),
+    );
 
     await this.pinAttempts.clearAllCounters(user.id);
 
