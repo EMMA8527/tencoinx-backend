@@ -4283,9 +4283,9 @@ async function main() {
     await prisma.cryptoWalletAsset.create({ data: { userId: fn.userId, cryptoWalletId: fnWallet.id, ticker: 'USDT-bsc', tokenName: 'Tether', tokenSymbol: 'USDT', chain: 'bsc', decimals: 6, balance: '12.5', balanceAsOf: new Date() } });
     const fnAssets = await api('GET', '/crypto/withdraw/assets', { token: fn.token });
     const fnUsdt = fnAssets.body?.data?.find((t) => t.symbol === 'USDT');
-    check('F4: withdrawable assets keep each chain\'s "name" (the slug, "bsc") and "balance", and add "chainName" ("BNB Smart Chain") for display',
+    check('F4: withdrawable assets keep each chain\'s "name" (the slug, "bsc") and "balance", and add "chainName" ("BNB Smart Chain") for display and "available" to send',
       fnWalletRes.status === 201 && fnAssets.status === 201 && fnUsdt?.blockchains?.length === 1 && fnUsdt.blockchains[0].name === 'bsc' && fnUsdt.blockchains[0].balance === '12.5' && fnUsdt.blockchains[0].chainName === 'BNB Smart Chain'
-        && Object.keys(fnUsdt.blockchains[0]).sort().join(',') === 'balance,chainName,name',
+        && Object.keys(fnUsdt.blockchains[0]).sort().join(',') === 'available,balance,chainName,name' && fnUsdt.blockchains[0].available === '12.5',
       { status: fnAssets.status, usdt: fnUsdt });
   });
 

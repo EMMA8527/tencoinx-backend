@@ -175,10 +175,14 @@ async function sendLimitChecks(h) {
     const other = await signUpAndIn('limoth', 'ng_ngn', { verifiedAs: 'E2E Tester' });
     const amountOf = () => new Prisma.Decimal(`${int(30)}.${String(int(1e9)).padStart(9, '0')}${String(int(1e9)).padStart(9, '0')}`);
     const total = (values) => Prisma.Decimal.clone({ precision: 80 }).sum(0, ...values.map((v) => v.toFixed())).toFixed();
+    const clear = async () => {
+      const where = { userId: { in: [eve.userId, other.userId] } };
+      await prisma.cryptoTransaction.deleteMany({ where });
+      await prisma.cryptoWalletAsset.deleteMany({ where });
+      await prisma.cryptoWallet.deleteMany({ where });
+    };
     for (; worlds < 40; worlds++) {
-      await prisma.cryptoTransaction.deleteMany({ where: { userId: { in: [eve.userId, other.userId] } } });
-      await prisma.cryptoWalletAsset.deleteMany({ where: { userId: { in: [eve.userId, other.userId] } } });
-      await prisma.cryptoWallet.deleteMany({ where: { userId: { in: [eve.userId, other.userId] } } });
+      await clear();
       const lines = [];
       for (const wallet of [await walletOn(eve.userId, 'tron'), await walletOn(eve.userId, 'bsc'), await walletOn(eve.userId, 'tron', 'RECEIVE_ONLY'), await walletOn(other.userId, 'tron')]) {
         for (const tokenSymbol of ['USDT', 'USDC']) if (int(4)) lines.push({ wallet, tokenSymbol, row: await holding(wallet, tokenSymbol, int(5) ? amountOf() : 0, 18) });
@@ -201,6 +205,7 @@ async function sendLimitChecks(h) {
         && JSON.stringify(shown(onTron)) === JSON.stringify(grouped(mine.filter((l) => l.tokenSymbol === 'USDT' && l.wallet.chain === 'tron')));
       if (!ok) bad.push({ flat, expectedFlat, portfolio: shown(portfolio), expected: grouped(mine), onTron: shown(onTron) });
     }
+    await clear(); // these worlds hold coins no balance lists, which later checks over every customer would meet
     check(`B253, B298: in ${worlds} random worlds (wallets that send and only receive, pending, settled and failed sends in any spelling, another customer's) \`available\` is the withdrawal path's own rule on all three screens, to the last of 18 decimals; \`balance\` is still the total`, bad.length === 0, bad.slice(0, 2));
 
     const max = (await api('GET', '/crypto/withdraw/assets', { token: ann.token })).body.data.find((t) => t.symbol === 'USDT').blockchains[0];
