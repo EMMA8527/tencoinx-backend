@@ -187,9 +187,9 @@ async function yellowCardCatalogChecks(h) {
     const older = await catalog.fetchAndApply('sandbox', false);
     await prisma.providerCatalogSync.update({ where: { provider }, data: { syncedAt: new Date() } });
     check('YC3 catalog: should two ever overlap, rows are never doubled and the one that asked earlier is dropped', noLock.every((r) => ['applied', 'superseded'].includes(r.kind)) && noLock.some((r) => r.kind === 'applied') && rowsAfter === 5 && older.kind === 'superseded', { noLock: noLock.map((r) => r.kind), older, rowsAfter });
-    await redis.set(`tcx-e2e:yellowcard:catalog-sync:lock`, 'someone', 'PX', 5_000);
+    await redis.set(`${process.env.REDIS_KEY_PREFIX}yellowcard:catalog-sync:lock`, 'someone', 'PX', 5_000);
     const held = await catalog.sync();
-    await redis.del(`tcx-e2e:yellowcard:catalog-sync:lock`);
+    await redis.del(`${process.env.REDIS_KEY_PREFIX}yellowcard:catalog-sync:lock`);
     check('YC3 catalog: while another instance holds the lease nothing is asked', held.kind === 'busy', held);
 
     // The ways out, and another environment.

@@ -41,6 +41,7 @@ import {
   CryptoTradeTransaction,
   CryptoTransaction,
   CryptoWallet,
+  CryptoWalletStatus,
   GenericStatus,
   PaymentMethodType,
   PayoutAccount,
@@ -50,6 +51,7 @@ import {
   TransactionStatus,
   TransactionType,
   User,
+  WalletProviderId,
 } from '@prisma/client';
 import { AuthRequest } from 'src/common/types/guards.types';
 import { OpenXSwitchService } from 'src/services/openxswitch/openxswitch.service';
@@ -84,11 +86,12 @@ import {
   freshSaleMerchantReference,
   merchantReference,
 } from './lib/merchant-reference';
-import { createHash } from 'node:crypto';
 import type Redis from 'ioredis';
 import { REDIS_CLIENT } from 'src/redis/redis.constants';
 import { acquireLease } from 'src/redis/redis-lock';
+import { findActiveWallet } from './lib/active-wallet';
 import { canonicalChain, canonicalTokenSymbol } from './lib/chains';
+import { walletIdempotencyKey } from './lib/wallet-provider-keys';
 import {
   withdrawalReplayFailed,
   withdrawalReplayGone,
@@ -167,20 +170,6 @@ const USD_PEGGED: ReadonlySet<string> = new Set(['USDT', 'USDC', 'USD']);
 const WALLET_CREATE_LEASE_MS = 45_000;
 const WALLET_CREATE_WAIT_MS = 40_000;
 const WALLET_CREATE_POLL_MS = 150;
-
-/**
- * The idempotency key sent to OpenXSwitch for a customer's wallet on a chain (B74): the same for every request, so a
- * retry or a race on another instance gets the wallet OpenXSwitch already made, never a second one. `chain` is the
- * chain's OpenXSwitch slug (B83/L3), so "Tron", "TRON" and "tron" give one key. UUID-shaped (version nibble 5, RFC 4122
- * variant) from SHA-256, since OpenXSwitch's examples use UUIDs. Pure.
- */
-export function walletIdempotencyKey(userId: string, chain: string): string {
-  const hex = createHash('sha256')
-    .update(`tcx:crypto-wallet:${userId}:${canonicalChain(chain)}`)
-    .digest('hex');
-  const variant = ((parseInt(hex[16], 16) & 0x3) | 0x8).toString(16);
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
-}
 
 const limitText = (limit: Prisma.Decimal | number): string =>
   typeof limit === 'number' ? limit.toLocaleString() : decimalString(limit);
@@ -355,7 +344,7 @@ export class CryptoService {
   async getWallets(req: AuthRequest, payload: GetWalletsDto) {
     this.requireIdentity(req.user, VERIFY_BEFORE.cryptoReceive, 'Receiving');
     return {
-      data: await this.ensureWallet(req.user, payload.chain),
+      data: toWalletResponse(await this.ensureWallet(req.user, payload.chain)),
     };
   }
 
@@ -366,7 +355,7 @@ export class CryptoService {
    *    not hold a database connection.
    * 2. The OpenXSwitch call carries a key derived from (customer, chain), so even a second call (a lease that expired
    *    mid-call, Redis flushed) gets the wallet OpenXSwitch already made.
-   * 3. The unique (user_id, chain) index is the last word: a losing insert reads the winner's row.
+   * 3. The unique (user_id, chain) index on active wallets is the last word: a losing insert reads the winner's row.
    * Redis being down refuses (503) rather than skipping step 1; steps 2 and 3 would still hold.
    *
    * B83/L3: whatever the app sends ("Tron", "TRON", "tron", or a chain's display name) is resolved to OpenXSwitch's slug
@@ -375,10 +364,7 @@ export class CryptoService {
   async ensureWallet(user: User, rawChain: string): Promise<CryptoWallet> {
     const identity = await this.requireChain(rawChain);
     const chain = canonicalChain(identity.slug);
-    const find = () =>
-      this.prisma.cryptoWallet.findUnique({
-        where: { userId_chain: { userId: user.id, chain } },
-      });
+    const find = () => findActiveWallet(this.prisma, user.id, chain);
 
     const existing = await find();
     if (existing) return existing;
@@ -424,19 +410,21 @@ export class CryptoService {
     chain: string,
     slug: string,
   ): Promise<CryptoWallet> {
+    const provider = WalletProviderId.OPENXSWITCH;
     const userId = user.id;
     const refId = user.walletRefId;
 
     const created = await this.openXSwitchLib.createWallet({
       refId,
       blockchain: slug,
-      idempotencyKey: walletIdempotencyKey(userId, chain),
+      idempotencyKey: walletIdempotencyKey(provider, userId, chain),
     });
 
     let wallet: CryptoWallet;
     try {
       wallet = await this.prisma.cryptoWallet.create({
         data: {
+          provider,
           refId,
           walletId: created.id,
           chain,
@@ -452,9 +440,7 @@ export class CryptoService {
         error instanceof Prisma.PrismaClientKnownRequestError &&
         error.code === 'P2002'
       ) {
-        const winner = await this.prisma.cryptoWallet.findUnique({
-          where: { userId_chain: { userId, chain } },
-        });
+        const winner = await findActiveWallet(this.prisma, userId, chain);
         if (winner) return winner;
       }
       throw error;
@@ -470,7 +456,10 @@ export class CryptoService {
   }
 
   /**
-   * The customer's non-zero balance lines, grouped by token. Each chain entry keeps `name` (the stored slug, which the
+   * What the customer can send: the non-zero balance lines of their active wallets, grouped by token. There is one such
+   * line per token and chain (one active wallet per chain, one line per wallet and token). Coins still on a wallet that
+   * only receives are in the portfolio but not here, because a withdrawal would be refused: it leaves from the active
+   * wallet. Each chain entry keeps `name` (the stored slug, which the
    * app sends back as the withdrawal's chain) and, B2.3 F4 (additive), `chainName`: OpenXSwitch's display name for it,
    * or the slug when the list is unavailable or does not resolve it (chainDisplayNames never fails).
    */
@@ -482,7 +471,9 @@ export class CryptoService {
         where: {
           userId: user.id,
           balance: { not: 0 },
+          cryptoWallet: { status: CryptoWalletStatus.ACTIVE },
         },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
       }),
       this.chainDisplayNames(),
     ]);
@@ -498,25 +489,18 @@ export class CryptoService {
       }
     >();
     for (const asset of assets) {
-      if (!tokensMap.has(asset.tokenSymbol)) {
-        tokensMap.set(asset.tokenSymbol, {
-          symbol: asset.tokenSymbol,
-          name: asset.tokenName,
-          decimals: asset.decimals,
-          blockchains: [],
-        });
-      }
-      const token = tokensMap.get(asset.tokenSymbol);
-      const isBlockchainAlreadyAdded = token?.blockchains.some(
-        (x) => x.name === asset.chain,
-      );
-      if (!isBlockchainAlreadyAdded) {
-        token?.blockchains.push({
-          name: asset.chain,
-          chainName: chainName(asset.chain),
-          balance: decimalString(asset.balance),
-        });
-      }
+      const token = tokensMap.get(asset.tokenSymbol) ?? {
+        symbol: asset.tokenSymbol,
+        name: asset.tokenName,
+        decimals: asset.decimals,
+        blockchains: [],
+      };
+      tokensMap.set(asset.tokenSymbol, token);
+      token.blockchains.push({
+        name: asset.chain,
+        chainName: chainName(asset.chain),
+        balance: decimalString(asset.balance),
+      });
     }
 
     return {
@@ -555,10 +539,7 @@ export class CryptoService {
     // B69: let through without the 2-minute slot as a replay, but the first withdrawal was released in between.
     if (req.withdrawalReplayOnly) throw withdrawalReplayGone();
 
-    const wallet = await this.prisma.cryptoWallet.findUnique({
-      where: { userId_chain: { userId: user.id, chain: chainKey } },
-    });
-
+    const wallet = await findActiveWallet(this.prisma, user.id, chainKey);
     if (!wallet) throw new BadRequestException('Wallet not found');
 
     // B62: before the hold. With no key configured this refuses (503) and nothing is held.
@@ -844,6 +825,7 @@ export class CryptoService {
         const withdrawal = await tx.cryptoTransaction.create({
           data: {
             reference: generateReference('CWD'),
+            provider: wallet.provider,
             idempotencyKey,
             tokenName: asset.tokenName,
             tokenSymbol,
@@ -897,7 +879,7 @@ export class CryptoService {
   /**
    * What the customer can still spend: OpenXSwitch's last reported balance minus withdrawals not yet settled. Only a
    * figure to act on when read under the wallet lock. M-2: the hold is every pending withdrawal of the token from this
-   * wallet. A wallet is one chain (unique user_id, chain), so no chain text is compared: a hold recorded under any
+   * wallet. A wallet is one chain, so no chain text is compared: a hold recorded under any
    * spelling of the chain still counts.
    */
   private async availableBalance(
@@ -956,14 +938,7 @@ export class CryptoService {
       throw new BadRequestException('Amount must be greater than zero');
 
     const chain = await this.requireChain(payload.chain);
-    const wallet = await this.prisma.cryptoWallet.findUnique({
-      where: {
-        userId_chain: {
-          userId: req.user.id,
-          chain: canonicalChain(chain.slug),
-        },
-      },
-    });
+    const wallet = await findActiveWallet(this.prisma, req.user.id, chain.slug);
     if (!wallet) throw new BadRequestException('Wallet not found');
 
     let estimate: OpenXSwitchFeeEstimate;
@@ -1801,9 +1776,7 @@ export class CryptoService {
       throw new BadRequestException(saleNameMismatch(payoutMethod));
     }
 
-    const wallet = await this.prisma.cryptoWallet.findUnique({
-      where: { userId_chain: { userId, chain: chainKey } },
-    });
+    const wallet = await findActiveWallet(this.prisma, userId, chainKey);
     if (!wallet) {
       throw new BadRequestException('You have no wallet on this network');
     }
@@ -2768,6 +2741,22 @@ function flowTotals(rows: FlowRow[]): Record<string, FlowTotal> {
   }
   return out;
 }
+
+/** A wallet as the app has always been given it: who holds it and which of several it is are ours to know. */
+const toWalletResponse = (wallet: CryptoWallet) => ({
+  id: wallet.id,
+  refId: wallet.refId,
+  walletId: wallet.walletId,
+  chain: wallet.chain,
+  name: wallet.name,
+  isEvmCompatible: wallet.isEvmCompatible,
+  protocol: wallet.protocol,
+  address: wallet.address,
+  memo: wallet.memo,
+  createdAt: wallet.createdAt,
+  updatedAt: wallet.updatedAt,
+  userId: wallet.userId,
+});
 
 /** The answer to an accepted crypto withdrawal, first time or replayed (the app reads nothing from it). */
 const CRYPTO_WITHDRAWAL_ACCEPTED = { data: {} } as const;

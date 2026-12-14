@@ -15,7 +15,7 @@
 'use strict';
 
 /** The throwaway databases, one per worktree that runs this at the same time as another. */
-const ALLOWED_DATABASE_URLS = ['tencoinx', 'tencoinx_admin'].map((name) => `postgresql://tcx@127.0.0.1:55432/${name}`);
+const ALLOWED_DATABASE_URLS = ['tencoinx', 'tencoinx_admin', 'tencoinx_wallet'].map((name) => `postgresql://tcx@127.0.0.1:55432/${name}`);
 if (!ALLOWED_DATABASE_URLS.includes(process.env.DATABASE_URL)) {
   console.error(`Refusing to run: DATABASE_URL must be exactly ${ALLOWED_DATABASE_URLS.join(' or ')}`);
   process.exit(2);
@@ -256,9 +256,10 @@ const kycNameCols = (first, middle, last) => ({ identityVerifiedName: [first, mi
 const kycNameColsOf = (full) => { const w = full.split(' '); return kycNameCols(w[0], w.length > 2 ? w.slice(1, -1).join(' ') : null, w[w.length - 1]); };
 const NO_KYC_NAME = { identityVerifiedName: null, identityVerifiedFirstName: null, identityVerifiedMiddleName: null, identityVerifiedLastName: null };
 
-// Redis: the dev server on 56379 (NOTES.md), database 15 and a prefix of our own, flushed at the start of each run.
-const E2E_REDIS_URL = 'redis://127.0.0.1:56379/15';
-const E2E_REDIS_PREFIX = 'tcx-e2e:';
+// Redis: the dev server on 56379 (NOTES.md), a database and a prefix of our own, flushed at the start of each run. The
+// wallet worktree has its own, so a run there cannot flush one from another worktree.
+const [E2E_REDIS_DB, E2E_REDIS_PREFIX] = process.env.DATABASE_URL.endsWith('/tencoinx_wallet') ? [13, 'tcx-e2e-wallet:'] : [15, 'tcx-e2e:'];
+const E2E_REDIS_URL = `redis://127.0.0.1:56379/${E2E_REDIS_DB}`;
 Object.assign(process.env, {
   REDIS_URL: E2E_REDIS_URL,
   REDIS_KEY_PREFIX: E2E_REDIS_PREFIX,
@@ -324,8 +325,11 @@ const { PushService } = dist('services/notification/push.service');
 const { WithdrawalReconcilerService, reconcileBackoffMs } = dist('modules/reconciliation/withdrawal-reconciler.service');
 const { NotificationListener } = dist('services/notification/notification.listener');
 const { ReconcileConsumer } = dist('queue/reconcile.consumer');
+const { CryptoBalanceConsumer } = dist('queue/crypto-balance.consumer');
 const Bull = require('bull');
 const { recordQuidaxTrading } = require('./quidax-recording');
+const { recordWallets } = require('./wallet-recording');
+const { walletLogicChecks, walletChecks } = require('./wallet-checks');
 const { yellowCardChecks } = require('./yellowcard-checks');
 const { yellowCardCatalogChecks } = require('./yellowcard-catalog-checks');
 const { yellowCardReplayChecks } = require('./yellowcard-replay-checks');
@@ -3405,7 +3409,7 @@ async function main() {
     } catch (error) {
       duplicateRefused = error?.code === 'P2002';
     }
-    check('B74: the database refuses a second wallet for the same customer and chain (unique user_id, chain)', duplicateRefused);
+    check('B74: the database refuses a second active wallet for the same customer and chain', duplicateRefused);
     // B83/L3: OpenXSwitch is asked with the chain's slug from its own list, whatever the client sent ("Tron").
     const wn = await signUpAndIn('wn_e2e', 'ng_ngn', { verifiedAs: 'E2E Tester' });
     const namedBefore = oxs.walletCreates.length;
@@ -3566,7 +3570,7 @@ async function main() {
 
   await section('Chains: one canonical identity (B83, L3, L4), every page of the list (B85), deposits matched by wallet id and chain (B81), failed replays (L1)', async () => {
     await resetLimits();
-    const { walletIdempotencyKey } = dist('modules/crypto/crypto.service');
+    const { walletIdempotencyKey } = dist('modules/crypto/lib/wallet-provider-keys');
     const chains = app.get(OpenXSwitchChains);
     const wallets = (user, chain) => api('GET', `/crypto/wallets?chain=${encodeURIComponent(chain)}`, { token: user.token });
 
@@ -3582,9 +3586,10 @@ async function main() {
       [...tronAnswers, ...bscAnswers].every((r) => r.status === 201) && cwRows.map((r) => r.chain).join(',') === 'bsc,tron' && cwCalls.length === 2 && new Set(tronAnswers.map((r) => r.body.data.id)).size === 1 && bscAnswers[0].body.data.id === bscAnswers[1].body.data.id,
       { statuses: [...tronAnswers, ...bscAnswers].map((r) => r.status), rows: cwRows.map((r) => r.chain), calls: cwCalls });
     check('B83: each chain gets one body (its slug) and one key, derived from the slug',
-      cwCalls.map((c) => c.blockchain).sort().join(',') === 'bsc,tron' && cwCalls.every((c) => c.idempotencyKey === walletIdempotencyKey(cw.userId, c.blockchain)) && walletIdempotencyKey(cw.userId, 'tron') !== walletIdempotencyKey(cw.userId, 'bsc'),
+      cwCalls.map((c) => c.blockchain).sort().join(',') === 'bsc,tron' && cwCalls.every((c) => c.idempotencyKey === walletIdempotencyKey('OPENXSWITCH', cw.userId, c.blockchain)) && walletIdempotencyKey('OPENXSWITCH', cw.userId, 'tron') !== walletIdempotencyKey('OPENXSWITCH', cw.userId, 'bsc'),
       cwCalls);
-    const rowKeys = Object.keys(JSON.parse(JSON.stringify(cwRows.find((r) => r.chain === 'tron')))).sort().join(',');
+    // The app's contract, written out: the row has more (its company and status), which the app is not told.
+    const rowKeys = 'address,chain,createdAt,id,isEvmCompatible,memo,name,protocol,refId,updatedAt,userId,walletId';
     check('B83: the wallet response keeps its shape (the stored wallet row, chain = the slug)', Object.keys(tronAnswers[0].body.data).sort().join(',') === rowKeys && tronAnswers[0].body.data.chain === 'tron', { got: Object.keys(tronAnswers[0].body.data), rowKeys });
     const unknownBefore = oxs.walletCreates.length;
     const unknownChain = await wallets(cw, 'Solana');
@@ -3642,7 +3647,7 @@ async function main() {
       return tx;
     };
     const hook81 = (tx) => openxswitchWebhook({ requestId: '', method: 'wallets:deposit.success', params: { id: tx.id } });
-    const rowFor = (tx) => prisma.cryptoTransaction.findUnique({ where: { providerTransactionId: tx.id } });
+    const rowFor = (tx) => prisma.cryptoTransaction.findFirst({ where: { providerTransactionId: tx.id } });
 
     const byName = deposit81(bscWallet, 'BNB Smart Chain', '11');
     const byNameRes = await hook81(byName);
@@ -3806,11 +3811,11 @@ async function main() {
     const pfPending = await hook(pfTx.id, 'wallets:deposit.pending');
     Object.assign(pfTx, { status: 'success', blockchain: 'bitcoin' });
     const pfWrong = await hook(pfTx.id);
-    const pfRowWrong = await prisma.cryptoTransaction.findUnique({ where: { providerTransactionId: pfTx.id } });
+    const pfRowWrong = await prisma.cryptoTransaction.findFirst({ where: { providerTransactionId: pfTx.id } });
     const pfHidden = await history(pf);
     pfTx.blockchain = 'tron';
     const pfRight = await hook(pfTx.id);
-    const pfRowRight = await prisma.cryptoTransaction.findUnique({ where: { providerTransactionId: pfTx.id } });
+    const pfRowRight = await prisma.cryptoTransaction.findFirst({ where: { providerTransactionId: pfTx.id } });
     const pfParked = await prisma.unmatchedDeposit.findMany({ where: { providerTransactionId: pfTx.id } });
     const pfShown = await history(pf);
     check('M-1(b): a pending deposit whose success arrives on another chain is flagged (hidden, still pending, no balance) and parked; the delivery on its own chain settles it, lifts that flag, resolves the suspense row and shows it',
@@ -5620,7 +5625,7 @@ async function main() {
 
     const initsBefore = quidax.buyInits.length;
     const plain = await buy();
-    const kimWallet = await prisma.cryptoWallet.findUnique({ where: { userId_chain: { userId: kim.userId, chain: 'tron' } } });
+    const kimWallet = await prisma.cryptoWallet.findFirst({ where: { userId: kim.userId, chain: 'tron' } });
     const placed = quidax.buyInits.slice(initsBefore);
     const [firstTrade] = await kimTrades();
     check('B97: a buy with no destination is placed for the buyer\'s own wallet on that chain, found by user id (created on first use); the order and the stored trade carry its address',
@@ -5967,7 +5972,7 @@ async function main() {
     const posted = [];
     const capturePost = async (route, body) => { posted.push(body); throw { status: 400, message: { status: 'bad_request', message: 'stop here', data: null } }; };
     const first = await buy();
-    const niaWallet = await prisma.cryptoWallet.findUniqueOrThrow({ where: { userId_chain: { userId: nia.userId, chain: 'tron' } } });
+    const niaWallet = await prisma.cryptoWallet.findFirstOrThrow({ where: { userId: nia.userId, chain: 'tron' } });
     await prisma.cryptoWallet.update({ where: { id: niaWallet.id }, data: { address: `  ${niaWallet.address}\t` } });
     const padded = await withPatched(qdx, 'initiateBuy', RealQuidax.prototype.initiateBuy, () => withPatched(qdx.client, 'post', capturePost, () => buy()));
     await prisma.cryptoWallet.update({ where: { id: niaWallet.id }, data: { address: niaWallet.address } });
@@ -6030,7 +6035,7 @@ async function main() {
       chains.retryAt = 0;
       await prisma.tradeableAssetBlockchain.delete({ where: { id: polygonRow.id } });
     }
-    const maticWallet = await prisma.cryptoWallet.findUnique({ where: { userId_chain: { userId: nia.userId, chain: 'matic' } } });
+    const maticWallet = await prisma.cryptoWallet.findFirst({ where: { userId: nia.userId, chain: 'matic' } });
     check('B97 (B27.1): a network named differently from its slug but on the same Quidax network (polygon / matic) buys; the order is placed with the wallet\'s slug and address',
       renamed.response.status === 201 && renamed.orders.length === 1 && maticWallet && renamed.orders[0].network === 'matic' && renamed.orders[0].walletAddress === maticWallet.address,
       { status: renamed.response.status, body: renamed.response.body, orders: renamed.orders.map((o) => ({ network: o.network, walletAddress: o.walletAddress })), wallet: maticWallet?.address });
@@ -8106,7 +8111,7 @@ async function main() {
     const sellKey = randomUUID();
     await resetLimits();
     const bought = await buy(ada, { idempotencyKey: buyKey });
-    const wallet = await prisma.cryptoWallet.findUniqueOrThrow({ where: { userId_chain: { userId: ada.userId, chain: 'tron' } } });
+    const wallet = await prisma.cryptoWallet.findFirstOrThrow({ where: { userId: ada.userId, chain: 'tron' } });
     await prisma.cryptoWalletAsset.create({ data: { userId: ada.userId, cryptoWalletId: wallet.id, ticker: 'USDT-tron', tokenName: 'Tether', tokenSymbol: 'USDT', chain: 'tron', decimals: 6, balance: '1000', balanceAsOf: new Date() } });
     const sold = await sell(ada, { idempotencyKey: sellKey });
     const [openBuy, openSale] = [await tradeOf(bought), await tradeOf(sold)];
@@ -8199,6 +8204,38 @@ async function main() {
     const spelled = await app.get(TradeRoutes, { strict: false }).providerForNewTrade({ userId: alice.userId, countryCode: ' ng ', direction: 'BUY', paymentMethod: 'BANK_TRANSFER' });
     const back = await inTurn([() => buy(ada)]);
     check('YC1: with the routes back, Nigeria buys from Quidax again; a profile country in another spelling finds the same route', back[0].status === 201 && (await tradeOf(back[0])).provider === 'QUIDAX' && spelled.id === 'QUIDAX', back[0].body);
+  });
+
+  await section('W1 logic: our chains, and the keys that never change', () => walletLogicChecks({ check, dist, quidax: app.get(QuidaxService) }));
+  await section('W1 wallets: one active wallet per customer and chain, an old one that still receives', () => walletChecks({ check, prisma, api, app, dist, PIN, oxs, resetLimits, signUpAndIn, openxswitchWebhook }));
+
+  await section('W2 recording: the OpenXSwitch requests, answers and stored rows are those of ca62210', async () => {
+    const openx = app.get(OpenXSwitchService);
+    const recording = await recordWallets({
+      prisma, api, PIN, lib: openx.client, priceFeed: openx, chains: app.get(OpenXSwitchChains), apiKey: SECRETS.openxswitchApiKey,
+      reconciler: app.get(WithdrawalReconcilerService, { strict: false }), balanceQueue: app.get(getQueueToken('crypto-balance-queue'), { strict: false }),
+      refreshBalance: (cryptoTransactionId) => app.get(CryptoBalanceConsumer, { strict: false }).refresh({ data: { cryptoTransactionId } }),
+      signUpAndIn, addPayoutAccount, resetLimits, openxswitchWebhook, notifyEvents,
+    });
+    if (process.env.E2E_RECORD_WALLETS) {
+      fs.writeFileSync(process.env.E2E_RECORD_WALLETS, `${JSON.stringify(recording, null, 2)}\n`);
+      print(`      recorded ${recording.steps.length} steps to ${process.env.E2E_RECORD_WALLETS}`);
+      return;
+    }
+    const baseline = require('./fixtures/wallet-recording.ca62210.json');
+    const differing = (part) => baseline.steps.flatMap((was, i) => (util.isDeepStrictEqual(was[part], recording.steps[i]?.[part]) ? [] : [{ name: was.name, was: was[part], is: recording.steps[i]?.[part] }]));
+    const requests = baseline.steps.flatMap((s) => s.requests).length;
+    check(`W2: the same ${requests} OpenXSwitch requests (method, path, body, parameters, headers, key, timeout) in the same order as ca62210`,
+      requests > 60 && util.isDeepStrictEqual(baseline.steps.map((s) => s.name), recording.steps.map((s) => s.name)) && differing('requests').length === 0, differing('requests').slice(0, 2));
+    check(`W2: the same API answers (status, fields, messages), reconciler and job outcomes for all ${baseline.steps.length} steps as ca62210`, differing('answer').length === 0, differing('answer').slice(0, 2));
+    check('W2: the same notifications as ca62210', differing('notified').length === 0, differing('notified').slice(0, 2));
+    // Every column ca62210 had; a column added since is not one of them.
+    const rows = Object.keys(baseline.stored).flatMap((part) => baseline.stored[part].flatMap((was, i) => {
+      const is = recording.stored[part][i] ?? {};
+      return Object.keys(was).filter((column) => !util.isDeepStrictEqual(was[column], is[column])).map((column) => ({ part, i, column, was: was[column], is: is[column] }));
+    }));
+    check('W2: the stored wallets, transactions, balances and parked deposits are the same, column by column, as ca62210',
+      Object.keys(baseline.stored).every((part) => baseline.stored[part].length > 0 && baseline.stored[part].length === recording.stored[part].length) && rows.length === 0, rows.slice(0, 5));
   });
 
   await section('YC1 recording: the Quidax requests, answers and stored rows are those of ad8616f', async () => {

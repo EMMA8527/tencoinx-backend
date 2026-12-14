@@ -4,6 +4,7 @@ import {
   type TradeProviderId,
   TransactionStatus,
   TransactionType,
+  type WalletProviderId,
 } from '@prisma/client';
 import { decimalString } from '../../../utils/decimal.util';
 import { getBlockExplorerUrl } from '../../crypto/utils/crypto-transaction-history.util';
@@ -55,7 +56,7 @@ export type TransactionRow = {
 const FIAT_DECIMALS = 2;
 const fiat = (value: Prisma.Decimal) => decimalString(value, FIAT_DECIMALS);
 
-/** crypto_transactions.status is OpenXSwitch's word, not our enum. */
+/** crypto_transactions.status is text (crypto-wallet-lock.ts), not our enum. */
 export const CRYPTO_STATUS: ReadonlyMap<TransactionStatus, string> = new Map([
   [TransactionStatus.PENDING, 'pending'],
   [TransactionStatus.COMPLETED, 'success'],
@@ -69,6 +70,9 @@ const NOT_STORED = 'UNKNOWN';
 const PROVIDER_NAMES: Record<string, string> = {
   flutterwave: 'Flutterwave',
   tencoinx: 'TenCoinX',
+};
+const WALLET_PROVIDER_NAMES: Record<WalletProviderId, string> = {
+  OPENXSWITCH: 'OpenXSwitch',
 };
 const TRADE_PROVIDER_NAMES: Record<TradeProviderId, string> = {
   QUIDAX: 'Quidax',
@@ -119,7 +123,7 @@ export function cryptoRow(row: CryptoRow): TransactionRow {
     counterCurrency: null,
     fee: row.platformFee && decimalString(row.platformFee),
     feeCurrency: row.platformFee && row.tokenSymbol,
-    provider: 'OpenXSwitch',
+    provider: WALLET_PROVIDER_NAMES[row.provider],
     needsReview: row.needsReview,
     createdAt: row.createdAt.toISOString(),
   };

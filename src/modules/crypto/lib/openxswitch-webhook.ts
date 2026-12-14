@@ -10,6 +10,7 @@ import {
   TransactionType,
   UnmatchedDepositReason,
   UnmatchedDepositStatus,
+  WalletProviderId,
 } from '@prisma/client';
 import { isUUID } from 'class-validator';
 import { PrismaService } from '../../../prisma/prisma.service';
@@ -44,6 +45,7 @@ import {
 } from './openxswitch-verified';
 import type { OpenXSwitchLib } from './openxswitchlib';
 import { walletForChain, type ChainDirectory } from './wallet-chain';
+import { depositLockKey, suspenseProvider } from './wallet-provider-keys';
 import {
   applySaleSendOutcome,
   notifySaleSendOutcome,
@@ -74,8 +76,9 @@ export type OpenXSwitchWebhookDeps = WebhookDeps & {
 /** At most this many of our wallets can share one OpenXSwitch wallet id (one per EVM chain); more is a data problem. */
 const MAX_WALLETS_PER_PROVIDER_WALLET = 50;
 
+const PROVIDER = WalletProviderId.OPENXSWITCH;
 /** UnmatchedDeposit.provider for OpenXSwitch crypto deposits (M-1); Flutterwave's is FLUTTERWAVE in charge-deposit.ts. */
-export const OPENXSWITCH_PROVIDER = 'openXSwitch';
+const SUSPENSE_PROVIDER = suspenseProvider(PROVIDER);
 
 type Json = Record<string, unknown>;
 
@@ -195,7 +198,7 @@ export async function handleOpenXSwitchWebhook(
     retryLater('no wallet on the transaction');
 
   const candidates = await prisma.cryptoWallet.findMany({
-    where: { walletId: tx.walletId },
+    where: { provider: PROVIDER, walletId: tx.walletId },
     orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     take: MAX_WALLETS_PER_PROVIDER_WALLET,
   });
@@ -304,7 +307,12 @@ export async function handleOpenXSwitchWebhook(
     const deposit =
       recorded ??
       (await prisma.cryptoTransaction.findUnique({
-        where: { providerTransactionId: event.providerId },
+        where: {
+          provider_providerTransactionId: {
+            provider: PROVIDER,
+            providerTransactionId: event.providerId,
+          },
+        },
         select: { id: true },
       }));
     if (deposit) {
@@ -348,7 +356,7 @@ function recordedAmong(
 ) {
   const rowId = tx.outgoing ? ourRowId(tx.idempotencyKey) : null;
   const ids: Prisma.CryptoTransactionWhereInput[] = [
-    { providerTransactionId: tx.id },
+    { provider: PROVIDER, providerTransactionId: tx.id },
     ...(rowId ? [{ id: rowId }] : []),
   ];
   return db.cryptoTransaction.findFirst({
@@ -500,7 +508,7 @@ export async function lockOpenXSwitchDeposit(
   db: Prisma.TransactionClient,
   providerTransactionId: string,
 ): Promise<void> {
-  const key = `oxs-deposit:${providerTransactionId}`;
+  const key = depositLockKey(PROVIDER, providerTransactionId);
   await db.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
 }
 
@@ -605,14 +613,18 @@ async function parkCryptoDeposit(
 ): Promise<string | null> {
   const { providerTransactionId } = deposit;
   const settled = await db.cryptoTransaction.findFirst({
-    where: { providerTransactionId, status: CRYPTO_TX_STATUS.SUCCESS },
+    where: {
+      provider: PROVIDER,
+      providerTransactionId,
+      status: CRYPTO_TX_STATUS.SUCCESS,
+    },
     select: { id: true },
   });
   if (settled) return null;
   await db.unmatchedDeposit.createMany({
     data: [
       {
-        provider: OPENXSWITCH_PROVIDER,
+        provider: SUSPENSE_PROVIDER,
         providerTransactionId,
         providerReference: deposit.providerReference,
         amount: deposit.amount,
@@ -627,7 +639,7 @@ async function parkCryptoDeposit(
   if (replaced.length > 0) {
     await db.unmatchedDeposit.updateMany({
       where: {
-        provider: OPENXSWITCH_PROVIDER,
+        provider: SUSPENSE_PROVIDER,
         providerTransactionId,
         status: UnmatchedDepositStatus.NEEDS_REVIEW,
         reason: { in: [...replaced] },
@@ -638,7 +650,7 @@ async function parkCryptoDeposit(
   const row = await db.unmatchedDeposit.findUniqueOrThrow({
     where: {
       provider_providerTransactionId: {
-        provider: OPENXSWITCH_PROVIDER,
+        provider: SUSPENSE_PROVIDER,
         providerTransactionId,
       },
     },
@@ -678,7 +690,7 @@ async function recordSettledConflict(
   const prior = await db.unmatchedDeposit.findUnique({
     where: {
       provider_providerTransactionId: {
-        provider: OPENXSWITCH_PROVIDER,
+        provider: SUSPENSE_PROVIDER,
         providerTransactionId,
       },
     },
@@ -693,7 +705,7 @@ async function recordSettledConflict(
   });
   if (!prior) {
     const created = await db.unmatchedDeposit.create({
-      data: { provider: OPENXSWITCH_PROVIDER, providerTransactionId, ...facts },
+      data: { provider: SUSPENSE_PROVIDER, providerTransactionId, ...facts },
       select: { id: true },
     });
     return created.id;
@@ -730,7 +742,7 @@ async function flagUnknownStatus(
 ) {
   const status = tx.rawStatus ?? 'none';
   const ids: Prisma.CryptoTransactionWhereInput[] = [
-    { providerTransactionId: tx.id },
+    { provider: PROVIDER, providerTransactionId: tx.id },
   ];
   const rowId = tx.outgoing ? ourRowId(tx.idempotencyKey) : null;
   if (rowId) ids.push({ id: rowId });
@@ -890,7 +902,7 @@ export async function applyWalletEvent(
       const parked = await tx.unmatchedDeposit.findUnique({
         where: {
           provider_providerTransactionId: {
-            provider: OPENXSWITCH_PROVIDER,
+            provider: SUSPENSE_PROVIDER,
             providerTransactionId: event.providerId,
           },
         },
@@ -935,7 +947,7 @@ export async function applyWalletEvent(
       // row still NEEDS_REVIEW with a chain reason (checked above under the deposit lock; the WHERE repeats it).
       const resolved = await tx.unmatchedDeposit.updateMany({
         where: {
-          provider: OPENXSWITCH_PROVIDER,
+          provider: SUSPENSE_PROVIDER,
           providerTransactionId: event.providerId,
           status: UnmatchedDepositStatus.NEEDS_REVIEW,
           reason: { in: [...SETTLED_BY_A_MATCHING_DELIVERY] },
@@ -1105,7 +1117,7 @@ async function findTransaction(
   event: WalletEvent,
 ): Promise<RecordedTransaction> {
   const ids: Prisma.CryptoTransactionWhereInput[] = [
-    { providerTransactionId: event.providerId },
+    { provider: wallet.provider, providerTransactionId: event.providerId },
   ];
   const rowId =
     event.type === TransactionType.WITHDRAW
@@ -1186,6 +1198,7 @@ function createTransaction(
   const { params, token } = event;
   return tx.cryptoTransaction.create({
     data: {
+      provider: wallet.provider,
       reference: event.reference,
       tokenName: token.name,
       tokenSymbol: token.symbol,

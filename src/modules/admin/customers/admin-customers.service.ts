@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import {
   AccountStatus,
+  type CryptoWalletAsset,
   Prisma,
   TransactionStatus,
   TransactionType,
@@ -10,7 +11,11 @@ import {
   IDENTITY_NUMBER_SELECT,
   IdentityVault,
 } from '../../../services/identity-vault/identity-vault.service';
-import { decimalString, fiatString } from '../../../utils/decimal.util';
+import {
+  decimalString,
+  exactPlus,
+  fiatString,
+} from '../../../utils/decimal.util';
 import { holdRemainingMs } from '../../../utils/hold.util';
 import { formatUserName } from '../../../utils/user-name.util';
 import {
@@ -72,6 +77,29 @@ const ROW_SELECT = {
   },
 } satisfies Prisma.UserSelect;
 type RowRecord = Prisma.UserGetPayload<{ select: typeof ROW_SELECT }>;
+
+/**
+ * One balance per token and network, which is how the admin shows them: a customer moved to another wallet company can
+ * have coins on two wallets of one network. O(lines), in the order given.
+ */
+function perTokenAndChain(
+  lines: readonly Pick<
+    CryptoWalletAsset,
+    'tokenSymbol' | 'chain' | 'balance'
+  >[],
+) {
+  const totals = new Map<string, (typeof lines)[number]>();
+  for (const line of lines) {
+    const key = JSON.stringify([line.tokenSymbol, line.chain]);
+    const { balance } = totals.get(key) ?? { balance: new Prisma.Decimal(0) };
+    totals.set(key, { ...line, balance: exactPlus(balance, line.balance) });
+  }
+  return [...totals.values()].map((total) => ({
+    token: total.tokenSymbol,
+    network: total.chain,
+    balance: decimalString(total.balance),
+  }));
+}
 
 const iso = (time: Date | null | undefined) => time?.toISOString() ?? null;
 const countryOf = (text: string | null | undefined) =>
@@ -196,11 +224,7 @@ export class AdminCustomersService {
       displayName: formatUserName(customer) || null,
       phoneVerified: customer.phoneVerified,
       balances,
-      cryptoBalances: customer.cryptoWalletAssets.map((asset) => ({
-        token: asset.tokenSymbol,
-        network: asset.chain,
-        balance: decimalString(asset.balance),
-      })),
+      cryptoBalances: perTokenAndChain(customer.cryptoWalletAssets),
       payoutAccounts: customer.payoutAccounts.map((account) => ({
         id: account.id,
         bank: account.bankName,

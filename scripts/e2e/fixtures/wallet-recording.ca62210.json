@@ -1,0 +1,5742 @@
+{
+  "steps": [
+    {
+      "name": "token list: two pages",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/chains/tokens-with-chains",
+          "body": null,
+          "params": {
+            "pageNo": 1,
+            "pageLimit": 100
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": 5000,
+          "rest": []
+        },
+        {
+          "method": "GET",
+          "path": "/v2/chains/tokens-with-chains",
+          "body": null,
+          "params": {
+            "pageNo": 2,
+            "pageLimit": 100
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": 5000,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "data": [
+            {
+              "name": "Tether",
+              "symbol": "USDT",
+              "decimals": 6,
+              "isNative": false,
+              "standards": [
+                "TRC20"
+              ],
+              "media": {
+                "logo": "x"
+              },
+              "features": [],
+              "blockchains": [
+                {
+                  "slug": "tron",
+                  "name": "Tron",
+                  "symbol": "TRX"
+                },
+                {
+                  "slug": "bsc",
+                  "name": "BNB Smart Chain",
+                  "symbol": "BNB"
+                }
+              ]
+            },
+            {
+              "name": "Bitcoin",
+              "symbol": "BTC",
+              "decimals": 8,
+              "isNative": true,
+              "standards": [],
+              "media": {},
+              "features": [],
+              "blockchains": [
+                {
+                  "slug": "bitcoin",
+                  "name": "Bitcoin",
+                  "symbol": "BTC"
+                }
+              ]
+            },
+            {
+              "name": "USD Coin",
+              "symbol": "USDC",
+              "decimals": 6,
+              "isNative": false,
+              "standards": [],
+              "media": {},
+              "features": [],
+              "blockchains": [
+                {
+                  "slug": "eth",
+                  "name": "Ethereum",
+                  "symbol": "ETH"
+                },
+                {
+                  "slug": "base-mainnet",
+                  "name": "Base",
+                  "symbol": "ETH"
+                },
+                {
+                  "slug": "twin-a",
+                  "name": "Twin",
+                  "symbol": "TWA"
+                },
+                {
+                  "slug": "twin-b",
+                  "name": "Twin",
+                  "symbol": "TWB"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "token list on one chain, from the cached copy",
+      "requests": [],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "data": [
+            {
+              "name": "Tether",
+              "symbol": "USDT",
+              "decimals": 6,
+              "isNative": false,
+              "standards": [
+                "TRC20"
+              ],
+              "media": {
+                "logo": "x"
+              },
+              "features": [],
+              "blockchains": [
+                {
+                  "slug": "bsc",
+                  "name": "BNB Smart Chain",
+                  "symbol": "BNB"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "first wallet",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v2/wallets",
+          "body": {
+            "idempotencyKey": "<uuid 1>",
+            "accountId": "oxs-account-e2e",
+            "refId": "<uuid 2>",
+            "blockchain": "tron"
+          },
+          "params": null,
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "data": {
+            "id": "<uuid 3>",
+            "refId": "<uuid 2>",
+            "walletId": "<uuid 4>",
+            "chain": "tron",
+            "name": "tron wallet",
+            "isEvmCompatible": false,
+            "protocol": "TRON",
+            "address": "<address 1>",
+            "memo": null,
+            "createdAt": "<time>",
+            "updatedAt": "<time>",
+            "userId": "<uuid 5>"
+          }
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "the same wallet by display name",
+      "requests": [],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "data": {
+            "id": "<uuid 3>",
+            "refId": "<uuid 2>",
+            "walletId": "<uuid 4>",
+            "chain": "tron",
+            "name": "tron wallet",
+            "isEvmCompatible": false,
+            "protocol": "TRON",
+            "address": "<address 1>",
+            "memo": null,
+            "createdAt": "<time>",
+            "updatedAt": "<time>",
+            "userId": "<uuid 5>"
+          }
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "a wallet by display name",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v2/wallets",
+          "body": {
+            "idempotencyKey": "<uuid 6>",
+            "accountId": "oxs-account-e2e",
+            "refId": "<uuid 2>",
+            "blockchain": "bsc"
+          },
+          "params": null,
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "data": {
+            "id": "<uuid 7>",
+            "refId": "<uuid 2>",
+            "walletId": "<uuid 8>",
+            "chain": "bsc",
+            "name": "bsc wallet",
+            "isEvmCompatible": true,
+            "protocol": "EVM",
+            "address": "<address 2>",
+            "memo": null,
+            "createdAt": "<time>",
+            "updatedAt": "<time>",
+            "userId": "<uuid 5>"
+          }
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "a wallet on a chain with a long slug",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v2/wallets",
+          "body": {
+            "idempotencyKey": "<uuid 9>",
+            "accountId": "oxs-account-e2e",
+            "refId": "<uuid 2>",
+            "blockchain": "base-mainnet"
+          },
+          "params": null,
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "data": {
+            "id": "<uuid 10>",
+            "refId": "<uuid 2>",
+            "walletId": "<uuid 11>",
+            "chain": "base-mainnet",
+            "name": "base-mainnet wallet",
+            "isEvmCompatible": true,
+            "protocol": "EVM",
+            "address": "<address 3>",
+            "memo": null,
+            "createdAt": "<time>",
+            "updatedAt": "<time>",
+            "userId": "<uuid 5>"
+          }
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "an unknown chain",
+      "requests": [],
+      "answer": {
+        "status": 400,
+        "body": {
+          "statusCode": 400,
+          "timestamp": "<time>",
+          "path": "/api/crypto/wallets",
+          "message": "Unsupported chain: narnia"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "an ambiguous chain",
+      "requests": [],
+      "answer": {
+        "status": 400,
+        "body": {
+          "statusCode": 400,
+          "timestamp": "<time>",
+          "path": "/api/crypto/wallets",
+          "message": "Chain \"twin\" matches more than one network. Send the network's slug instead."
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "an unverified customer",
+      "requests": [],
+      "answer": {
+        "status": 400,
+        "body": {
+          "statusCode": 400,
+          "timestamp": "<time>",
+          "path": "/api/crypto/wallets",
+          "message": "Verify your identity before receiving crypto"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "wallet creation times out",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v2/wallets",
+          "body": {
+            "idempotencyKey": "<uuid 12>",
+            "accountId": "oxs-account-e2e",
+            "refId": "<uuid 2>",
+            "blockchain": "bitcoin"
+          },
+          "params": null,
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 500,
+        "body": {
+          "statusCode": 500,
+          "timestamp": "<time>",
+          "path": "/api/crypto/wallets",
+          "message": "Something went wrong. Please try again."
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "wallet creation is refused",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v2/wallets",
+          "body": {
+            "idempotencyKey": "<uuid 12>",
+            "accountId": "oxs-account-e2e",
+            "refId": "<uuid 2>",
+            "blockchain": "bitcoin"
+          },
+          "params": null,
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 500,
+        "body": {
+          "statusCode": 500,
+          "timestamp": "<time>",
+          "path": "/api/crypto/wallets",
+          "message": "Something went wrong. Please try again."
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "wallet creation after both",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v2/wallets",
+          "body": {
+            "idempotencyKey": "<uuid 12>",
+            "accountId": "oxs-account-e2e",
+            "refId": "<uuid 2>",
+            "blockchain": "bitcoin"
+          },
+          "params": null,
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "data": {
+            "id": "<uuid 13>",
+            "refId": "<uuid 2>",
+            "walletId": "<uuid 14>",
+            "chain": "bitcoin",
+            "name": "bitcoin wallet",
+            "isEvmCompatible": false,
+            "protocol": "TRON",
+            "address": "<address 4>",
+            "memo": null,
+            "createdAt": "<time>",
+            "updatedAt": "<time>",
+            "userId": "<uuid 5>"
+          }
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "deposit webhook: the fetch times out",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions",
+          "body": null,
+          "params": {
+            "transactionId": "<uuid 15>"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 502,
+        "body": {
+          "statusCode": 502,
+          "timestamp": "<time>",
+          "path": "/api/webhooks/crypto",
+          "message": "OpenXSwitch could not confirm this transaction yet (lookup failed); please retry"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "deposit webhook: the balance fetch fails",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions",
+          "body": null,
+          "params": {
+            "transactionId": "<uuid 15>"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        },
+        {
+          "method": "GET",
+          "path": "/v2/wallets/balances",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "token": "USDT",
+            "blockchain": "tron"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 502,
+        "body": {
+          "statusCode": 502,
+          "timestamp": "<time>",
+          "path": "/api/webhooks/crypto",
+          "message": "OpenXSwitch could not confirm this transaction yet (balance lookup failed); please retry"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "deposit webhook: credited",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions",
+          "body": null,
+          "params": {
+            "transactionId": "<uuid 15>"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        },
+        {
+          "method": "GET",
+          "path": "/v2/wallets/balances",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "token": "USDT",
+            "blockchain": "tron"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "message": "Webhook processed successfully"
+        }
+      },
+      "notified": [
+        "crypto.deposit.credited"
+      ]
+    },
+    {
+      "name": "the same deposit webhook again",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions",
+          "body": null,
+          "params": {
+            "transactionId": "<uuid 15>"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        },
+        {
+          "method": "GET",
+          "path": "/v2/wallets/balances",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "token": "USDT",
+            "blockchain": "tron"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "message": "Webhook already processed"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "a webhook for an unknown transaction",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions",
+          "body": null,
+          "params": {
+            "transactionId": "<uuid 16>"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 502,
+        "body": {
+          "statusCode": 502,
+          "timestamp": "<time>",
+          "path": "/api/webhooks/crypto",
+          "message": "OpenXSwitch could not confirm this transaction yet (lookup failed); please retry"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "a webhook without an id",
+      "requests": [],
+      "answer": {
+        "status": 400,
+        "body": {
+          "statusCode": 400,
+          "timestamp": "<time>",
+          "path": "/api/webhooks/crypto",
+          "message": "Invalid webhook payload: id"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "a webhook we do not act on",
+      "requests": [],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "message": "Event ignored"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "a webhook with no params",
+      "requests": [],
+      "answer": {
+        "status": 400,
+        "body": {
+          "statusCode": 400,
+          "timestamp": "<time>",
+          "path": "/api/webhooks/crypto",
+          "message": "Invalid webhook payload — body must include method and params"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "a wrongly signed webhook",
+      "requests": [],
+      "answer": {
+        "status": 401,
+        "body": {
+          "statusCode": 401,
+          "message": "Invalid webhook signature"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "deposit webhook: an unreadable answer",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions",
+          "body": null,
+          "params": {
+            "transactionId": "<uuid 15>"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 502,
+        "body": {
+          "statusCode": 502,
+          "timestamp": "<time>",
+          "path": "/api/webhooks/crypto",
+          "message": "OpenXSwitch could not confirm this transaction yet (unreadable transaction); please retry"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "deposit webhook: another transaction comes back",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions",
+          "body": null,
+          "params": {
+            "transactionId": "<uuid 15>"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 502,
+        "body": {
+          "statusCode": 502,
+          "timestamp": "<time>",
+          "path": "/api/webhooks/crypto",
+          "message": "OpenXSwitch could not confirm this transaction yet (a different transaction came back); please retry"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "deposit to a wallet that is not a customer's",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions",
+          "body": null,
+          "params": {
+            "transactionId": "<uuid 17>"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "message": "Event ignored"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "deposit on another chain",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions",
+          "body": null,
+          "params": {
+            "transactionId": "<uuid 18>"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "message": "Event flagged for review"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "deposit on an unknown chain",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions",
+          "body": null,
+          "params": {
+            "transactionId": "<uuid 19>"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        },
+        {
+          "method": "GET",
+          "path": "/v2/chains/tokens-with-chains",
+          "body": null,
+          "params": {
+            "pageNo": 1,
+            "pageLimit": 100
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": 5000,
+          "rest": []
+        },
+        {
+          "method": "GET",
+          "path": "/v2/chains/tokens-with-chains",
+          "body": null,
+          "params": {
+            "pageNo": 2,
+            "pageLimit": 100
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": 5000,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 502,
+        "body": {
+          "statusCode": 502,
+          "timestamp": "<time>",
+          "path": "/api/webhooks/crypto",
+          "message": "OpenXSwitch could not confirm this transaction yet (chain not in the chain list yet); please retry"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "deposit on an ambiguous chain",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions",
+          "body": null,
+          "params": {
+            "transactionId": "<uuid 20>"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "message": "Event flagged for review"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "deposit pending, then credited",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions",
+          "body": null,
+          "params": {
+            "transactionId": "<uuid 21>"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        },
+        {
+          "method": "GET",
+          "path": "/v2/transactions",
+          "body": null,
+          "params": {
+            "transactionId": "<uuid 21>"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        },
+        {
+          "method": "GET",
+          "path": "/v2/wallets/balances",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "token": "USDT",
+            "blockchain": "tron"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": [
+        {
+          "status": 200,
+          "body": {
+            "success": true,
+            "message": "Webhook processed successfully"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "success": true,
+            "message": "Webhook processed successfully"
+          }
+        }
+      ],
+      "notified": [
+        "crypto.deposit.credited"
+      ]
+    },
+    {
+      "name": "deposit in a status we do not know",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions",
+          "body": null,
+          "params": {
+            "transactionId": "<uuid 22>"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "message": "Event ignored: unknown status"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "deposit before its balance is listed",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions",
+          "body": null,
+          "params": {
+            "transactionId": "<uuid 23>"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        },
+        {
+          "method": "GET",
+          "path": "/v2/wallets/balances",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "token": "JST",
+            "blockchain": "tron"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "message": "Webhook processed successfully"
+        }
+      },
+      "notified": [
+        "crypto.deposit.credited"
+      ]
+    },
+    {
+      "name": "the balance job: still not listed",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/wallets/balances",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "token": "JST",
+            "blockchain": "tron"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "error": "BalanceNotListedYet: OpenXSwitch lists no JST balance on tron for deposit <uuid 24> yet"
+      },
+      "notified": []
+    },
+    {
+      "name": "the balance job: listed by display name",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/wallets/balances",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "token": "JST",
+            "blockchain": "tron"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "outcome": "saved"
+      },
+      "notified": []
+    },
+    {
+      "name": "portfolio",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v1/markets/prices",
+          "body": null,
+          "params": {
+            "baseCurrency": "USD"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "data": {
+            "assets": [
+              {
+                "tokenName": "Just",
+                "tokenSymbol": "JST",
+                "balance": "7",
+                "balanceInUsd": "0"
+              },
+              {
+                "tokenName": "Tether",
+                "tokenSymbol": "USDT",
+                "balance": "500.5",
+                "balanceInUsd": "500.6001"
+              }
+            ],
+            "totalInUsd": 500.6,
+            "totalInUsdExact": "500.6001"
+          }
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "portfolio on one chain and token",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v1/markets/prices",
+          "body": null,
+          "params": {
+            "baseCurrency": "USD"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "data": {
+            "assets": [
+              {
+                "tokenName": "Tether",
+                "tokenSymbol": "USDT",
+                "balance": "500.5",
+                "balanceInUsd": "500.6001"
+              }
+            ],
+            "totalInUsd": 500.6,
+            "totalInUsdExact": "500.6001"
+          }
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "portfolio without prices",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v1/markets/prices",
+          "body": null,
+          "params": {
+            "baseCurrency": "USD"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "data": {
+            "assets": [
+              {
+                "tokenName": "Just",
+                "tokenSymbol": "JST",
+                "balance": "7",
+                "balanceInUsd": "0"
+              },
+              {
+                "tokenName": "Tether",
+                "tokenSymbol": "USDT",
+                "balance": "500.5",
+                "balanceInUsd": "500.5"
+              }
+            ],
+            "totalInUsd": 500.5,
+            "totalInUsdExact": "500.5"
+          }
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "market prices, twice within 30 seconds",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v1/markets/prices",
+          "body": null,
+          "params": {
+            "baseCurrency": "USD"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": [
+        {
+          "status": 200,
+          "body": {
+            "success": true,
+            "baseCurrency": "USD",
+            "data": {
+              "USDT": "1.0002",
+              "BTC": "90000.5",
+              "USDC": "1"
+            }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "success": true,
+            "baseCurrency": "USD",
+            "data": {
+              "USDT": "1.0002",
+              "BTC": "90000.5",
+              "USDC": "1"
+            }
+          }
+        }
+      ],
+      "notified": []
+    },
+    {
+      "name": "market prices in naira for two coins",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v1/markets/prices",
+          "body": null,
+          "params": {
+            "baseCurrency": "ngn",
+            "coins": "BTC,USDT"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "baseCurrency": "ngn",
+          "data": {
+            "USDT": "1.0002",
+            "BTC": "90000.5",
+            "USDC": "1"
+          }
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "market prices unavailable",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v1/markets/prices",
+          "body": null,
+          "params": {
+            "baseCurrency": "ghs"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 500,
+        "body": {
+          "statusCode": 500,
+          "timestamp": "<time>",
+          "path": "/api/market/prices",
+          "message": "Something went wrong. Please try again."
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "withdrawable assets",
+      "requests": [],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "data": [
+            {
+              "symbol": "USDT",
+              "name": "Tether",
+              "decimals": 6,
+              "blockchains": [
+                {
+                  "name": "tron",
+                  "chainName": "Tron",
+                  "balance": "500.5"
+                }
+              ]
+            },
+            {
+              "symbol": "JST",
+              "name": "Just",
+              "decimals": 6,
+              "blockchains": [
+                {
+                  "name": "tron",
+                  "chainName": "Tron",
+                  "balance": "7"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "fee estimate",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions/estimate-fee",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "token": "USDT",
+            "blockchain": "tron",
+            "amount": "10",
+            "toAddress": "TDestination"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "data": {
+            "token": "USDT",
+            "chain": "tron",
+            "amount": 10,
+            "fee": 1.25,
+            "feeToken": "USDT",
+            "feeInUsd": 1.2501,
+            "receiveAmount": 8.75,
+            "totalDeduction": 10,
+            "amountExact": "10",
+            "feeExact": "1.25",
+            "feeInUsdExact": "1.2501",
+            "receiveAmountExact": "8.75"
+          }
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "fee estimate on a chain without a wallet",
+      "requests": [],
+      "answer": {
+        "status": 400,
+        "body": {
+          "statusCode": 400,
+          "timestamp": "<time>",
+          "path": "/api/crypto/withdraw/estimate-fee",
+          "message": "Wallet not found"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "fee estimate refused",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions/estimate-fee",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "token": "USDT",
+            "blockchain": "tron",
+            "amount": "10",
+            "toAddress": "TDestination"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 400,
+        "body": {
+          "statusCode": 400,
+          "timestamp": "<time>",
+          "path": "/api/crypto/withdraw/estimate-fee",
+          "message": "Destination address is not valid"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "fee estimate times out",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions/estimate-fee",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "token": "USDT",
+            "blockchain": "tron",
+            "amount": "10",
+            "toAddress": "TDestination"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 400,
+        "body": {
+          "statusCode": 400,
+          "timestamp": "<time>",
+          "path": "/api/crypto/withdraw/estimate-fee",
+          "message": "timeout of 30000ms exceeded"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "fee estimate unreadable",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions/estimate-fee",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "token": "USDT",
+            "blockchain": "tron",
+            "amount": "10",
+            "toAddress": "TDestination"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "data": {
+            "token": "USDT",
+            "chain": "tron",
+            "amount": 10,
+            "fee": 0,
+            "feeToken": "USDT",
+            "feeInUsd": 0,
+            "receiveAmount": 10,
+            "totalDeduction": 10,
+            "amountExact": "10",
+            "feeExact": "0",
+            "feeInUsdExact": "0",
+            "receiveAmountExact": "10"
+          }
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "fee estimate in another token",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions/estimate-fee",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "token": "USDT",
+            "blockchain": "tron",
+            "amount": "10",
+            "toAddress": "TDestination"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "data": {
+            "token": "USDT",
+            "chain": "tron",
+            "amount": 10,
+            "fee": 3.5,
+            "feeToken": "TRX",
+            "feeInUsd": 1,
+            "receiveAmount": 10,
+            "totalDeduction": 10,
+            "amountExact": "10",
+            "feeExact": "3.5",
+            "feeInUsdExact": "1",
+            "receiveAmountExact": "10"
+          }
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "withdrawal",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v2/transactions/withdraw",
+          "body": {
+            "idempotencyKey": "<uuid 25>",
+            "refId": "<withdrawal 1>",
+            "walletId": "<uuid 4>",
+            "amount": "10",
+            "withdrawalAddress": "TDestination",
+            "token": "USDT",
+            "blockchain": "tron"
+          },
+          "params": null,
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "data": {}
+        }
+      },
+      "notified": [
+        "crypto.withdraw.initiated"
+      ]
+    },
+    {
+      "name": "the same withdrawal again replays",
+      "requests": [],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "data": {}
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "the key again for another amount",
+      "requests": [],
+      "answer": {
+        "status": 409,
+        "body": {
+          "statusCode": 409,
+          "timestamp": "<time>",
+          "path": "/api/crypto/withdraw",
+          "message": "This request key was already used for a different transaction"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "withdrawal above the balance",
+      "requests": [],
+      "answer": {
+        "status": 400,
+        "body": {
+          "statusCode": 400,
+          "timestamp": "<time>",
+          "path": "/api/crypto/withdraw",
+          "message": "Insufficient balance"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "withdrawal with no wallet",
+      "requests": [],
+      "answer": {
+        "status": 400,
+        "body": {
+          "statusCode": 400,
+          "timestamp": "<time>",
+          "path": "/api/crypto/withdraw",
+          "message": "Wallet not found"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "withdrawal: refused with a reason",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v2/transactions/withdraw",
+          "body": {
+            "idempotencyKey": "<uuid 26>",
+            "refId": "<withdrawal 2>",
+            "walletId": "<uuid 4>",
+            "amount": "12",
+            "withdrawalAddress": "TDestination",
+            "token": "USDT",
+            "blockchain": "tron"
+          },
+          "params": null,
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 400,
+        "body": {
+          "statusCode": 400,
+          "timestamp": "<time>",
+          "path": "/api/crypto/withdraw",
+          "message": "Insufficient balance on wallet"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "withdrawal: refused 422",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v2/transactions/withdraw",
+          "body": {
+            "idempotencyKey": "<uuid 27>",
+            "refId": "<withdrawal 3>",
+            "walletId": "<uuid 4>",
+            "amount": "12",
+            "withdrawalAddress": "TDestination",
+            "token": "USDT",
+            "blockchain": "tron"
+          },
+          "params": null,
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 400,
+        "body": {
+          "statusCode": 400,
+          "timestamp": "<time>",
+          "path": "/api/crypto/withdraw",
+          "message": "Amount too small"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "withdrawal: refused 401",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v2/transactions/withdraw",
+          "body": {
+            "idempotencyKey": "<uuid 28>",
+            "refId": "<withdrawal 4>",
+            "walletId": "<uuid 4>",
+            "amount": "12",
+            "withdrawalAddress": "TDestination",
+            "token": "USDT",
+            "blockchain": "tron"
+          },
+          "params": null,
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 400,
+        "body": {
+          "statusCode": 400,
+          "timestamp": "<time>",
+          "path": "/api/crypto/withdraw",
+          "message": "Unable to process this withdrawal. Please try again later."
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "withdrawal: refused 429",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v2/transactions/withdraw",
+          "body": {
+            "idempotencyKey": "<uuid 29>",
+            "refId": "<withdrawal 5>",
+            "walletId": "<uuid 4>",
+            "amount": "12",
+            "withdrawalAddress": "TDestination",
+            "token": "USDT",
+            "blockchain": "tron"
+          },
+          "params": null,
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 400,
+        "body": {
+          "statusCode": 400,
+          "timestamp": "<time>",
+          "path": "/api/crypto/withdraw",
+          "message": "Unable to process this withdrawal. Please try again later."
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "withdrawal: refused 409",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v2/transactions/withdraw",
+          "body": {
+            "idempotencyKey": "<uuid 30>",
+            "refId": "<withdrawal 6>",
+            "walletId": "<uuid 4>",
+            "amount": "12",
+            "withdrawalAddress": "TDestination",
+            "token": "USDT",
+            "blockchain": "tron"
+          },
+          "params": null,
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "data": {}
+        }
+      },
+      "notified": [
+        "crypto.withdraw.initiated"
+      ]
+    },
+    {
+      "name": "withdrawal: a 400 with no body",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v2/transactions/withdraw",
+          "body": {
+            "idempotencyKey": "<uuid 31>",
+            "refId": "<withdrawal 7>",
+            "walletId": "<uuid 4>",
+            "amount": "12",
+            "withdrawalAddress": "TDestination",
+            "token": "USDT",
+            "blockchain": "tron"
+          },
+          "params": null,
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "data": {}
+        }
+      },
+      "notified": [
+        "crypto.withdraw.initiated"
+      ]
+    },
+    {
+      "name": "withdrawal: the answer times out",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v2/transactions/withdraw",
+          "body": {
+            "idempotencyKey": "<uuid 32>",
+            "refId": "<withdrawal 8>",
+            "walletId": "<uuid 4>",
+            "amount": "13",
+            "withdrawalAddress": "TDestination",
+            "token": "USDT",
+            "blockchain": "tron"
+          },
+          "params": null,
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "data": {}
+        }
+      },
+      "notified": [
+        "crypto.withdraw.initiated"
+      ]
+    },
+    {
+      "name": "withdrawal: a 502",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v2/transactions/withdraw",
+          "body": {
+            "idempotencyKey": "<uuid 33>",
+            "refId": "<withdrawal 9>",
+            "walletId": "<uuid 4>",
+            "amount": "14",
+            "withdrawalAddress": "TDestination",
+            "token": "USDT",
+            "blockchain": "tron"
+          },
+          "params": null,
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "data": {}
+        }
+      },
+      "notified": [
+        "crypto.withdraw.initiated"
+      ]
+    },
+    {
+      "name": "withdrawal: the key changes before it is sent",
+      "requests": [],
+      "answer": {
+        "status": 400,
+        "body": {
+          "statusCode": 400,
+          "timestamp": "<time>",
+          "path": "/api/crypto/withdraw",
+          "message": "Crypto services were reconfigured. Please try again."
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "withdrawal with no key set",
+      "requests": [],
+      "answer": {
+        "status": 503,
+        "body": {
+          "statusCode": 503,
+          "timestamp": "<time>",
+          "path": "/api/crypto/withdraw",
+          "message": "Crypto withdrawals are unavailable right now. Please try again later."
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "withdrawal webhook: pending",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions",
+          "body": null,
+          "params": {
+            "transactionId": "<uuid 34>"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "message": "Webhook already processed"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "withdrawal webhook: succeeded with no balance line yet",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions",
+          "body": null,
+          "params": {
+            "transactionId": "<uuid 34>"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        },
+        {
+          "method": "GET",
+          "path": "/v2/wallets/balances",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "token": "USDT",
+            "blockchain": "tron"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 502,
+        "body": {
+          "statusCode": 502,
+          "timestamp": "<time>",
+          "path": "/api/webhooks/crypto",
+          "message": "OpenXSwitch could not confirm this transaction yet (no balance for the token yet); please retry"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "withdrawal webhook: succeeded",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions",
+          "body": null,
+          "params": {
+            "transactionId": "<uuid 34>"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        },
+        {
+          "method": "GET",
+          "path": "/v2/wallets/balances",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "token": "USDT",
+            "blockchain": "tron"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "message": "Webhook processed successfully"
+        }
+      },
+      "notified": [
+        "crypto.withdraw.completed"
+      ]
+    },
+    {
+      "name": "withdraw for the webhook to fail",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v2/transactions/withdraw",
+          "body": {
+            "idempotencyKey": "<uuid 35>",
+            "refId": "<withdrawal 10>",
+            "walletId": "<uuid 4>",
+            "amount": "16",
+            "withdrawalAddress": "TDestination",
+            "token": "USDT",
+            "blockchain": "tron"
+          },
+          "params": null,
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "data": {}
+        }
+      },
+      "notified": [
+        "crypto.withdraw.initiated"
+      ]
+    },
+    {
+      "name": "withdrawal webhook: cancelled",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions",
+          "body": null,
+          "params": {
+            "transactionId": "<uuid 36>"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "message": "Webhook processed successfully"
+        }
+      },
+      "notified": [
+        "crypto.withdraw.failed"
+      ]
+    },
+    {
+      "name": "withdraw for an unknown status",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v2/transactions/withdraw",
+          "body": {
+            "idempotencyKey": "<uuid 37>",
+            "refId": "<withdrawal 11>",
+            "walletId": "<uuid 4>",
+            "amount": "17",
+            "withdrawalAddress": "TDestination",
+            "token": "USDT",
+            "blockchain": "tron"
+          },
+          "params": null,
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "data": {}
+        }
+      },
+      "notified": [
+        "crypto.withdraw.initiated"
+      ]
+    },
+    {
+      "name": "withdrawal webhook: unknown status",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions",
+          "body": null,
+          "params": {
+            "transactionId": "<uuid 38>"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "message": "Event flagged for review"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "a withdrawal we did not start",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions",
+          "body": null,
+          "params": {
+            "transactionId": "<uuid 39>"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        },
+        {
+          "method": "GET",
+          "path": "/v2/wallets/balances",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "token": "USDT",
+            "blockchain": "tron"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "message": "Webhook processed successfully"
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "sale",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v1/markets/prices",
+          "body": null,
+          "params": {
+            "baseCurrency": "USD",
+            "coins": "USDT"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        },
+        {
+          "method": "GET",
+          "path": "/v2/transactions/estimate-fee",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "token": "USDT",
+            "blockchain": "tron",
+            "amount": "20",
+            "toAddress": "TQuidaxSettlementAddr"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        },
+        {
+          "method": "GET",
+          "path": "/v2/transactions/estimate-fee",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "token": "USDT",
+            "blockchain": "tron",
+            "amount": "21.25",
+            "toAddress": "TQuidaxSettlementAddr"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        },
+        {
+          "method": "POST",
+          "path": "/v2/transactions/withdraw",
+          "body": {
+            "idempotencyKey": "<uuid 40>",
+            "refId": "<withdrawal 12>",
+            "walletId": "<uuid 4>",
+            "amount": "21.25",
+            "withdrawalAddress": "TQuidaxSettlementAddr",
+            "token": "USDT",
+            "blockchain": "tron"
+          },
+          "params": null,
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "message": "Sell crypto initiated successfully",
+          "data": {
+            "reference": "QDX-<uuid 41>",
+            "type": "SELL_CRYPTO",
+            "status": "PENDING",
+            "fiatAmount": "31000.00",
+            "fiatCurrency": "NGN",
+            "fee": "0",
+            "cryptoAmount": "20",
+            "cryptoCurrency": "USDT",
+            "cryptoNetwork": "TRON",
+            "rate": null,
+            "createdAt": "<time>",
+            "bankInfo": {
+              "status": "active",
+              "metadata": {
+                "bank_code": "058",
+                "account_name": "E2E Tester",
+                "account_number": "******6789"
+              },
+              "bank_name": "Test Bank",
+              "public_id": "acct-<tcx-sell 1>"
+            },
+            "settlementAddress": "TQuidaxSettlementAddr",
+            "settlementInfo": {
+              "tag": null,
+              "status": "pending",
+              "address": "TQuidaxSettlementAddr",
+              "network": "trc20",
+              "currency": "usdt",
+              "public_id": "qdx-<uuid 42>",
+              "reference": "QDX-<uuid 41>",
+              "to_amount": "31000",
+              "from_amount": "20",
+              "to_currency": "ngn",
+              "addressStatus": "assigned",
+              "from_currency": "usdt",
+              "blockchain_fee": "0.000000000000000001",
+              "merchant_reference": "<tcx-sell 1>"
+            },
+            "saleState": "SENDING",
+            "settlementNetwork": "trc20",
+            "destinationTag": null,
+            "sendAmount": "21.25",
+            "networkFee": "1.25",
+            "needsReview": false
+          }
+        }
+      },
+      "notified": [
+        "crypto.sell.initiated"
+      ]
+    },
+    {
+      "name": "the same sale again replays",
+      "requests": [],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "message": "Sell crypto initiated successfully",
+          "data": {
+            "reference": "QDX-<uuid 41>",
+            "type": "SELL_CRYPTO",
+            "status": "PENDING",
+            "fiatAmount": "31000.00",
+            "fiatCurrency": "NGN",
+            "fee": "0",
+            "cryptoAmount": "20",
+            "cryptoCurrency": "USDT",
+            "cryptoNetwork": "TRON",
+            "rate": null,
+            "createdAt": "<time>",
+            "bankInfo": {
+              "status": "active",
+              "metadata": {
+                "bank_code": "058",
+                "account_name": "E2E Tester",
+                "account_number": "******6789"
+              },
+              "bank_name": "Test Bank",
+              "public_id": "acct-<tcx-sell 1>"
+            },
+            "settlementAddress": "TQuidaxSettlementAddr",
+            "settlementInfo": {
+              "tag": null,
+              "status": "pending",
+              "address": "TQuidaxSettlementAddr",
+              "network": "trc20",
+              "currency": "usdt",
+              "public_id": "qdx-<uuid 42>",
+              "reference": "QDX-<uuid 41>",
+              "to_amount": "31000",
+              "from_amount": "20",
+              "to_currency": "ngn",
+              "addressStatus": "assigned",
+              "from_currency": "usdt",
+              "blockchain_fee": "0.000000000000000001",
+              "merchant_reference": "<tcx-sell 1>"
+            },
+            "saleState": "SENDING",
+            "settlementNetwork": "trc20",
+            "destinationTag": null,
+            "sendAmount": "21.25",
+            "networkFee": "1.25",
+            "needsReview": false
+          }
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "sale: the fee times out",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v1/markets/prices",
+          "body": null,
+          "params": {
+            "baseCurrency": "USD",
+            "coins": "USDT"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        },
+        {
+          "method": "GET",
+          "path": "/v2/transactions/estimate-fee",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "token": "USDT",
+            "blockchain": "tron",
+            "amount": "21",
+            "toAddress": "TQuidaxSettlementAddr"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 503,
+        "body": {
+          "statusCode": 503,
+          "timestamp": "<time>",
+          "path": "/api/crypto/sell",
+          "message": "We cannot get the network fee right now. Please try again shortly."
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "sale: the fee is in another token",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v1/markets/prices",
+          "body": null,
+          "params": {
+            "baseCurrency": "USD",
+            "coins": "USDT"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        },
+        {
+          "method": "GET",
+          "path": "/v2/transactions/estimate-fee",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "token": "USDT",
+            "blockchain": "tron",
+            "amount": "21",
+            "toAddress": "TQuidaxSettlementAddr"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 400,
+        "body": {
+          "statusCode": 400,
+          "timestamp": "<time>",
+          "path": "/api/crypto/sell",
+          "message": "This network charges its fee in another token. Selling USDT on it is not available yet."
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "sale: the fee moves",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v1/markets/prices",
+          "body": null,
+          "params": {
+            "baseCurrency": "USD",
+            "coins": "USDT"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        },
+        {
+          "method": "GET",
+          "path": "/v2/transactions/estimate-fee",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "token": "USDT",
+            "blockchain": "tron",
+            "amount": "21",
+            "toAddress": "TQuidaxSettlementAddr"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        },
+        {
+          "method": "GET",
+          "path": "/v2/transactions/estimate-fee",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "token": "USDT",
+            "blockchain": "tron",
+            "amount": "22",
+            "toAddress": "TQuidaxSettlementAddr"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 503,
+        "body": {
+          "statusCode": 503,
+          "timestamp": "<time>",
+          "path": "/api/crypto/sell",
+          "message": "The network fee is changing. Please try again."
+        }
+      },
+      "notified": []
+    },
+    {
+      "name": "sale: the send is refused",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v1/markets/prices",
+          "body": null,
+          "params": {
+            "baseCurrency": "USD",
+            "coins": "USDT"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        },
+        {
+          "method": "GET",
+          "path": "/v2/transactions/estimate-fee",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "token": "USDT",
+            "blockchain": "tron",
+            "amount": "22",
+            "toAddress": "TQuidaxSettlementAddr"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        },
+        {
+          "method": "GET",
+          "path": "/v2/transactions/estimate-fee",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "token": "USDT",
+            "blockchain": "tron",
+            "amount": "23.25",
+            "toAddress": "TQuidaxSettlementAddr"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        },
+        {
+          "method": "POST",
+          "path": "/v2/transactions/withdraw",
+          "body": {
+            "idempotencyKey": "<uuid 43>",
+            "refId": "<withdrawal 13>",
+            "walletId": "<uuid 4>",
+            "amount": "23.25",
+            "withdrawalAddress": "TQuidaxSettlementAddr",
+            "token": "USDT",
+            "blockchain": "tron"
+          },
+          "params": null,
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 400,
+        "body": {
+          "statusCode": 400,
+          "timestamp": "<time>",
+          "path": "/api/crypto/sell",
+          "message": "Insufficient balance on wallet"
+        }
+      },
+      "notified": [
+        "crypto.sell.failed"
+      ]
+    },
+    {
+      "name": "sale: prices down, a pegged coin",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v1/markets/prices",
+          "body": null,
+          "params": {
+            "baseCurrency": "USD",
+            "coins": "USDT"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        },
+        {
+          "method": "GET",
+          "path": "/v2/transactions/estimate-fee",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "token": "USDT",
+            "blockchain": "tron",
+            "amount": "23",
+            "toAddress": "TQuidaxSettlementAddr"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        },
+        {
+          "method": "GET",
+          "path": "/v2/transactions/estimate-fee",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "token": "USDT",
+            "blockchain": "tron",
+            "amount": "24.25",
+            "toAddress": "TQuidaxSettlementAddr"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        },
+        {
+          "method": "POST",
+          "path": "/v2/transactions/withdraw",
+          "body": {
+            "idempotencyKey": "<uuid 44>",
+            "refId": "<withdrawal 14>",
+            "walletId": "<uuid 4>",
+            "amount": "24.25",
+            "withdrawalAddress": "TQuidaxSettlementAddr",
+            "token": "USDT",
+            "blockchain": "tron"
+          },
+          "params": null,
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "message": "Sell crypto initiated successfully",
+          "data": {
+            "reference": "QDX-<uuid 45>",
+            "type": "SELL_CRYPTO",
+            "status": "PENDING",
+            "fiatAmount": "35650.00",
+            "fiatCurrency": "NGN",
+            "fee": "0",
+            "cryptoAmount": "23",
+            "cryptoCurrency": "USDT",
+            "cryptoNetwork": "TRON",
+            "rate": null,
+            "createdAt": "<time>",
+            "bankInfo": {
+              "status": "active",
+              "metadata": {
+                "bank_code": "058",
+                "account_name": "E2E Tester",
+                "account_number": "******6789"
+              },
+              "bank_name": "Test Bank",
+              "public_id": "acct-<tcx-sell 2>"
+            },
+            "settlementAddress": "TQuidaxSettlementAddr",
+            "settlementInfo": {
+              "tag": null,
+              "status": "pending",
+              "address": "TQuidaxSettlementAddr",
+              "network": "trc20",
+              "currency": "usdt",
+              "public_id": "qdx-<uuid 46>",
+              "reference": "QDX-<uuid 45>",
+              "to_amount": "35650",
+              "from_amount": "23",
+              "to_currency": "ngn",
+              "addressStatus": "assigned",
+              "from_currency": "usdt",
+              "blockchain_fee": "0.000000000000000001",
+              "merchant_reference": "<tcx-sell 2>"
+            },
+            "saleState": "SENDING",
+            "settlementNetwork": "trc20",
+            "destinationTag": null,
+            "sendAmount": "24.25",
+            "networkFee": "1.25",
+            "needsReview": false
+          }
+        }
+      },
+      "notified": [
+        "crypto.sell.initiated"
+      ]
+    },
+    {
+      "name": "reconciler: nothing found, still young",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions/list",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "refId": "<withdrawal 8>",
+            "txType": "outgoing",
+            "pageNo": "1",
+            "pageLimit": "10"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        },
+        {
+          "method": "GET",
+          "path": "/v2/transactions/list",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "refId": "<withdrawal 9>",
+            "txType": "outgoing",
+            "pageNo": "1",
+            "pageLimit": "10"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "ran": true,
+        "fiat": {},
+        "crypto": {
+          "left-young": 2
+        },
+        "buy": {},
+        "sale": {},
+        "charge": {},
+        "stopped": null
+      },
+      "notified": []
+    },
+    {
+      "name": "reconciler: one lookup times out, one is found by reference",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions/list",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "refId": "<withdrawal 8>",
+            "txType": "outgoing",
+            "pageNo": "1",
+            "pageLimit": "10"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        },
+        {
+          "method": "GET",
+          "path": "/v2/transactions/list",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "refId": "<withdrawal 9>",
+            "txType": "outgoing",
+            "pageNo": "1",
+            "pageLimit": "10"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        },
+        {
+          "method": "GET",
+          "path": "/v2/wallets/balances",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "token": "USDT",
+            "blockchain": "tron"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "ran": true,
+        "fiat": {},
+        "crypto": {
+          "left-unclear": 1,
+          "completed": 1
+        },
+        "buy": {},
+        "sale": {},
+        "charge": {},
+        "stopped": null
+      },
+      "notified": [
+        "crypto.withdraw.completed"
+      ]
+    },
+    {
+      "name": "reconciler: nothing found, asked with another key",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions/list",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "refId": "<withdrawal 8>",
+            "txType": "outgoing",
+            "pageNo": "1",
+            "pageLimit": "10"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key B",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "ran": true,
+        "fiat": {},
+        "crypto": {
+          "left-needs-review": 1
+        },
+        "buy": {},
+        "sale": {},
+        "charge": {},
+        "stopped": null
+      },
+      "notified": []
+    },
+    {
+      "name": "reconciler: nothing found, the same key",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions/list",
+          "body": null,
+          "params": {
+            "walletId": "<uuid 4>",
+            "refId": "<withdrawal 8>",
+            "txType": "outgoing",
+            "pageNo": "1",
+            "pageLimit": "10"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "ran": true,
+        "fiat": {},
+        "crypto": {
+          "failed": 1
+        },
+        "buy": {},
+        "sale": {},
+        "charge": {},
+        "stopped": null
+      },
+      "notified": [
+        "crypto.withdraw.failed"
+      ]
+    },
+    {
+      "name": "withdraw for the reconciler",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v2/transactions/withdraw",
+          "body": {
+            "idempotencyKey": "<uuid 47>",
+            "refId": "<withdrawal 15>",
+            "walletId": "<uuid 4>",
+            "amount": "18",
+            "withdrawalAddress": "TDestination",
+            "token": "USDT",
+            "blockchain": "tron"
+          },
+          "params": null,
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "data": {}
+        }
+      },
+      "notified": [
+        "crypto.withdraw.initiated"
+      ]
+    },
+    {
+      "name": "reconciler: found by id, still open",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions",
+          "body": null,
+          "params": {
+            "transactionId": "<uuid 48>"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "ran": true,
+        "fiat": {},
+        "crypto": {
+          "left-open": 1
+        },
+        "buy": {},
+        "sale": {},
+        "charge": {},
+        "stopped": null
+      },
+      "notified": []
+    },
+    {
+      "name": "reconciler: found by id on another chain",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions",
+          "body": null,
+          "params": {
+            "transactionId": "<uuid 48>"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "ran": true,
+        "fiat": {},
+        "crypto": {
+          "left-needs-review": 1
+        },
+        "buy": {},
+        "sale": {},
+        "charge": {},
+        "stopped": null
+      },
+      "notified": []
+    },
+    {
+      "name": "withdraw for a foreign answer",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v2/transactions/withdraw",
+          "body": {
+            "idempotencyKey": "<uuid 49>",
+            "refId": "<withdrawal 16>",
+            "walletId": "<uuid 4>",
+            "amount": "19",
+            "withdrawalAddress": "TDestination",
+            "token": "USDT",
+            "blockchain": "tron"
+          },
+          "params": null,
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "status": 201,
+        "body": {
+          "success": true,
+          "data": {}
+        }
+      },
+      "notified": [
+        "crypto.withdraw.initiated"
+      ]
+    },
+    {
+      "name": "reconciler: the id names something else",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v2/transactions",
+          "body": null,
+          "params": {
+            "transactionId": "<uuid 50>"
+          },
+          "headers": [
+            "Authorization"
+          ],
+          "key": "key A",
+          "timeout": null,
+          "rest": []
+        }
+      ],
+      "answer": {
+        "ran": true,
+        "fiat": {},
+        "crypto": {
+          "left-needs-review": 1
+        },
+        "buy": {},
+        "sale": {},
+        "charge": {},
+        "stopped": null
+      },
+      "notified": []
+    },
+    {
+      "name": "history",
+      "requests": [],
+      "answer": {
+        "status": 200,
+        "body": {
+          "success": true,
+          "data": {
+            "items": [
+              {
+                "id": "<uuid 44>",
+                "refId": "<withdrawal 14>",
+                "reference": "<withdrawal 14>",
+                "type": "withdraw",
+                "txType": "outgoing",
+                "icon": "withdraw",
+                "title": "Withdrawal USDT",
+                "status": "pending",
+                "statusLabel": "Pending",
+                "amountLocal": "24.25",
+                "totalAmount": "24.25",
+                "amount": "24.25",
+                "fee": "1.25",
+                "networkFee": "1.25",
+                "gasFee": "1.25",
+                "platformFee": null,
+                "direction": "debit",
+                "currency": "USDT",
+                "symbol": "USDT",
+                "tokenSymbol": "USDT",
+                "tokenName": "Tether",
+                "tokenTicker": "Tether_tron",
+                "blockchain": "tron",
+                "blockchainName": "Tron",
+                "network": "tron",
+                "protocol": "TRON",
+                "isNative": false,
+                "decimals": 6,
+                "contractAddress": "TContract",
+                "fromAddress": "<address 1>",
+                "toAddress": "TQuidaxSettlementAddr",
+                "toAddresss": "TQuidaxSettlementAddr",
+                "senderAddress": "<address 1>",
+                "receiverAddress": "TQuidaxSettlementAddr",
+                "txHash": null,
+                "hash": null,
+                "explorerUrl": null,
+                "confirmation": "0",
+                "confirmed": false,
+                "confirmedAt": null,
+                "note": "Crypto sale QDX-<uuid 45>",
+                "formattedAmount": "-24.25 USDT",
+                "hasReceipt": true,
+                "createdAt": "<time>",
+                "completedAt": "<time>"
+              },
+              {
+                "id": "<uuid 43>",
+                "refId": "<withdrawal 13>",
+                "reference": "<withdrawal 13>",
+                "type": "withdraw",
+                "txType": "outgoing",
+                "icon": "withdraw",
+                "title": "Withdrawal USDT",
+                "status": "failed",
+                "statusLabel": "Failed",
+                "amountLocal": "23.25",
+                "totalAmount": "23.25",
+                "amount": "23.25",
+                "fee": "0",
+                "networkFee": "0",
+                "gasFee": "0",
+                "platformFee": null,
+                "direction": "debit",
+                "currency": "USDT",
+                "symbol": "USDT",
+                "tokenSymbol": "USDT",
+                "tokenName": "Tether",
+                "tokenTicker": "Tether_tron",
+                "blockchain": "tron",
+                "blockchainName": "Tron",
+                "network": "tron",
+                "protocol": "TRON",
+                "isNative": false,
+                "decimals": 6,
+                "contractAddress": "TContract",
+                "fromAddress": "<address 1>",
+                "toAddress": "TQuidaxSettlementAddr",
+                "toAddresss": "TQuidaxSettlementAddr",
+                "senderAddress": "<address 1>",
+                "receiverAddress": "TQuidaxSettlementAddr",
+                "txHash": null,
+                "hash": null,
+                "explorerUrl": null,
+                "confirmation": "0",
+                "confirmed": false,
+                "confirmedAt": null,
+                "note": "Crypto sale QDX-<uuid 51>",
+                "formattedAmount": "-23.25 USDT",
+                "hasReceipt": true,
+                "createdAt": "<time>",
+                "completedAt": "<time>"
+              },
+              {
+                "id": "<uuid 40>",
+                "refId": "<withdrawal 12>",
+                "reference": "<withdrawal 12>",
+                "type": "withdraw",
+                "txType": "outgoing",
+                "icon": "withdraw",
+                "title": "Withdrawal USDT",
+                "status": "pending",
+                "statusLabel": "Pending",
+                "amountLocal": "21.25",
+                "totalAmount": "21.25",
+                "amount": "21.25",
+                "fee": "1.25",
+                "networkFee": "1.25",
+                "gasFee": "1.25",
+                "platformFee": null,
+                "direction": "debit",
+                "currency": "USDT",
+                "symbol": "USDT",
+                "tokenSymbol": "USDT",
+                "tokenName": "Tether",
+                "tokenTicker": "Tether_tron",
+                "blockchain": "tron",
+                "blockchainName": "Tron",
+                "network": "tron",
+                "protocol": "TRON",
+                "isNative": false,
+                "decimals": 6,
+                "contractAddress": "TContract",
+                "fromAddress": "<address 1>",
+                "toAddress": "TQuidaxSettlementAddr",
+                "toAddresss": "TQuidaxSettlementAddr",
+                "senderAddress": "<address 1>",
+                "receiverAddress": "TQuidaxSettlementAddr",
+                "txHash": null,
+                "hash": null,
+                "explorerUrl": null,
+                "confirmation": "0",
+                "confirmed": false,
+                "confirmedAt": null,
+                "note": "Crypto sale QDX-<uuid 41>",
+                "formattedAmount": "-21.25 USDT",
+                "hasReceipt": true,
+                "createdAt": "<time>",
+                "completedAt": "<time>"
+              },
+              {
+                "id": "<uuid 52>",
+                "refId": "<uuid 39>",
+                "reference": "<uuid 39>",
+                "type": "withdraw",
+                "txType": "outgoing",
+                "icon": "withdraw",
+                "title": "Withdrawal USDT",
+                "status": "completed",
+                "statusLabel": "Completed",
+                "amountLocal": "3",
+                "totalAmount": "3",
+                "amount": "3",
+                "fee": "0",
+                "networkFee": "0",
+                "gasFee": "0",
+                "platformFee": null,
+                "direction": "debit",
+                "currency": "USDT",
+                "symbol": "USDT",
+                "tokenSymbol": "USDT",
+                "tokenName": "Tether",
+                "tokenTicker": "USDT_TRX",
+                "blockchain": "tron",
+                "blockchainName": "Tron",
+                "network": "tron",
+                "protocol": "TRON",
+                "isNative": false,
+                "decimals": 6,
+                "contractAddress": "TContract",
+                "fromAddress": "TSender",
+                "toAddress": "<address 1>",
+                "toAddresss": "<address 1>",
+                "senderAddress": "TSender",
+                "receiverAddress": "<address 1>",
+                "txHash": "0x11",
+                "hash": "0x11",
+                "explorerUrl": "https://tronscan.org/#/transaction/0x11",
+                "confirmation": "20",
+                "confirmed": true,
+                "confirmedAt": "<time>",
+                "note": null,
+                "formattedAmount": "-3 USDT",
+                "hasReceipt": true,
+                "createdAt": "<time>",
+                "completedAt": "<time>"
+              },
+              {
+                "id": "<uuid 37>",
+                "refId": "<withdrawal 11>",
+                "reference": "<withdrawal 11>",
+                "type": "withdraw",
+                "txType": "outgoing",
+                "icon": "withdraw",
+                "title": "Withdrawal USDT",
+                "status": "pending",
+                "statusLabel": "Pending",
+                "amountLocal": "17",
+                "totalAmount": "17",
+                "amount": "17",
+                "fee": "1.25",
+                "networkFee": "1.25",
+                "gasFee": "1.25",
+                "platformFee": null,
+                "direction": "debit",
+                "currency": "USDT",
+                "symbol": "USDT",
+                "tokenSymbol": "USDT",
+                "tokenName": "Tether",
+                "tokenTicker": "Tether_tron",
+                "blockchain": "tron",
+                "blockchainName": "Tron",
+                "network": "tron",
+                "protocol": "TRON",
+                "isNative": false,
+                "decimals": 6,
+                "contractAddress": "TContract",
+                "fromAddress": "<address 1>",
+                "toAddress": "TDestination",
+                "toAddresss": "TDestination",
+                "senderAddress": "<address 1>",
+                "receiverAddress": "TDestination",
+                "txHash": null,
+                "hash": null,
+                "explorerUrl": null,
+                "confirmation": "0",
+                "confirmed": false,
+                "confirmedAt": null,
+                "note": null,
+                "formattedAmount": "-17 USDT",
+                "hasReceipt": true,
+                "createdAt": "<time>",
+                "completedAt": "<time>"
+              },
+              {
+                "id": "<uuid 35>",
+                "refId": "<withdrawal 10>",
+                "reference": "<withdrawal 10>",
+                "type": "withdraw",
+                "txType": "outgoing",
+                "icon": "withdraw",
+                "title": "Withdrawal USDT",
+                "status": "failed",
+                "statusLabel": "Failed",
+                "amountLocal": "16",
+                "totalAmount": "16",
+                "amount": "16",
+                "fee": "1.25",
+                "networkFee": "1.25",
+                "gasFee": "1.25",
+                "platformFee": null,
+                "direction": "debit",
+                "currency": "USDT",
+                "symbol": "USDT",
+                "tokenSymbol": "USDT",
+                "tokenName": "Tether",
+                "tokenTicker": "Tether_tron",
+                "blockchain": "tron",
+                "blockchainName": "Tron",
+                "network": "tron",
+                "protocol": "TRON",
+                "isNative": false,
+                "decimals": 6,
+                "contractAddress": "TContract",
+                "fromAddress": "<address 1>",
+                "toAddress": "TDestination",
+                "toAddresss": "TDestination",
+                "senderAddress": "<address 1>",
+                "receiverAddress": "TDestination",
+                "txHash": null,
+                "hash": null,
+                "explorerUrl": null,
+                "confirmation": "0",
+                "confirmed": false,
+                "confirmedAt": null,
+                "note": null,
+                "formattedAmount": "-16 USDT",
+                "hasReceipt": true,
+                "createdAt": "<time>",
+                "completedAt": "<time>"
+              },
+              {
+                "id": "<uuid 53>",
+                "refId": "<withdrawal 17>",
+                "reference": "<withdrawal 17>",
+                "type": "withdraw",
+                "txType": "outgoing",
+                "icon": "withdraw",
+                "title": "Withdrawal USDT",
+                "status": "failed",
+                "statusLabel": "Failed",
+                "amountLocal": "15",
+                "totalAmount": "15",
+                "amount": "15",
+                "fee": "0",
+                "networkFee": "0",
+                "gasFee": "0",
+                "platformFee": null,
+                "direction": "debit",
+                "currency": "USDT",
+                "symbol": "USDT",
+                "tokenSymbol": "USDT",
+                "tokenName": "Tether",
+                "tokenTicker": "Tether_tron",
+                "blockchain": "tron",
+                "blockchainName": "Tron",
+                "network": "tron",
+                "protocol": "TRON",
+                "isNative": false,
+                "decimals": 6,
+                "contractAddress": "TContract",
+                "fromAddress": "<address 1>",
+                "toAddress": "TDestination",
+                "toAddresss": "TDestination",
+                "senderAddress": "<address 1>",
+                "receiverAddress": "TDestination",
+                "txHash": null,
+                "hash": null,
+                "explorerUrl": null,
+                "confirmation": "0",
+                "confirmed": false,
+                "confirmedAt": null,
+                "note": null,
+                "formattedAmount": "-15 USDT",
+                "hasReceipt": true,
+                "createdAt": "<time>",
+                "completedAt": "<time>"
+              },
+              {
+                "id": "<uuid 31>",
+                "refId": "<withdrawal 7>",
+                "reference": "<withdrawal 7>",
+                "type": "withdraw",
+                "txType": "outgoing",
+                "icon": "withdraw",
+                "title": "Withdrawal USDT",
+                "status": "pending",
+                "statusLabel": "Pending",
+                "amountLocal": "12",
+                "totalAmount": "12",
+                "amount": "12",
+                "fee": "0",
+                "networkFee": "0",
+                "gasFee": "0",
+                "platformFee": null,
+                "direction": "debit",
+                "currency": "USDT",
+                "symbol": "USDT",
+                "tokenSymbol": "USDT",
+                "tokenName": "Tether",
+                "tokenTicker": "Tether_tron",
+                "blockchain": "tron",
+                "blockchainName": "Tron",
+                "network": "tron",
+                "protocol": "TRON",
+                "isNative": false,
+                "decimals": 6,
+                "contractAddress": "TContract",
+                "fromAddress": "<address 1>",
+                "toAddress": "TDestination",
+                "toAddresss": "TDestination",
+                "senderAddress": "<address 1>",
+                "receiverAddress": "TDestination",
+                "txHash": null,
+                "hash": null,
+                "explorerUrl": null,
+                "confirmation": "0",
+                "confirmed": false,
+                "confirmedAt": null,
+                "note": null,
+                "formattedAmount": "-12 USDT",
+                "hasReceipt": true,
+                "createdAt": "<time>",
+                "completedAt": "<time>"
+              },
+              {
+                "id": "<uuid 30>",
+                "refId": "<withdrawal 6>",
+                "reference": "<withdrawal 6>",
+                "type": "withdraw",
+                "txType": "outgoing",
+                "icon": "withdraw",
+                "title": "Withdrawal USDT",
+                "status": "pending",
+                "statusLabel": "Pending",
+                "amountLocal": "12",
+                "totalAmount": "12",
+                "amount": "12",
+                "fee": "0",
+                "networkFee": "0",
+                "gasFee": "0",
+                "platformFee": null,
+                "direction": "debit",
+                "currency": "USDT",
+                "symbol": "USDT",
+                "tokenSymbol": "USDT",
+                "tokenName": "Tether",
+                "tokenTicker": "Tether_tron",
+                "blockchain": "tron",
+                "blockchainName": "Tron",
+                "network": "tron",
+                "protocol": "TRON",
+                "isNative": false,
+                "decimals": 6,
+                "contractAddress": "TContract",
+                "fromAddress": "<address 1>",
+                "toAddress": "TDestination",
+                "toAddresss": "TDestination",
+                "senderAddress": "<address 1>",
+                "receiverAddress": "TDestination",
+                "txHash": null,
+                "hash": null,
+                "explorerUrl": null,
+                "confirmation": "0",
+                "confirmed": false,
+                "confirmedAt": null,
+                "note": null,
+                "formattedAmount": "-12 USDT",
+                "hasReceipt": true,
+                "createdAt": "<time>",
+                "completedAt": "<time>"
+              },
+              {
+                "id": "<uuid 29>",
+                "refId": "<withdrawal 5>",
+                "reference": "<withdrawal 5>",
+                "type": "withdraw",
+                "txType": "outgoing",
+                "icon": "withdraw",
+                "title": "Withdrawal USDT",
+                "status": "failed",
+                "statusLabel": "Failed",
+                "amountLocal": "12",
+                "totalAmount": "12",
+                "amount": "12",
+                "fee": "0",
+                "networkFee": "0",
+                "gasFee": "0",
+                "platformFee": null,
+                "direction": "debit",
+                "currency": "USDT",
+                "symbol": "USDT",
+                "tokenSymbol": "USDT",
+                "tokenName": "Tether",
+                "tokenTicker": "Tether_tron",
+                "blockchain": "tron",
+                "blockchainName": "Tron",
+                "network": "tron",
+                "protocol": "TRON",
+                "isNative": false,
+                "decimals": 6,
+                "contractAddress": "TContract",
+                "fromAddress": "<address 1>",
+                "toAddress": "TDestination",
+                "toAddresss": "TDestination",
+                "senderAddress": "<address 1>",
+                "receiverAddress": "TDestination",
+                "txHash": null,
+                "hash": null,
+                "explorerUrl": null,
+                "confirmation": "0",
+                "confirmed": false,
+                "confirmedAt": null,
+                "note": null,
+                "formattedAmount": "-12 USDT",
+                "hasReceipt": true,
+                "createdAt": "<time>",
+                "completedAt": "<time>"
+              },
+              {
+                "id": "<uuid 28>",
+                "refId": "<withdrawal 4>",
+                "reference": "<withdrawal 4>",
+                "type": "withdraw",
+                "txType": "outgoing",
+                "icon": "withdraw",
+                "title": "Withdrawal USDT",
+                "status": "failed",
+                "statusLabel": "Failed",
+                "amountLocal": "12",
+                "totalAmount": "12",
+                "amount": "12",
+                "fee": "0",
+                "networkFee": "0",
+                "gasFee": "0",
+                "platformFee": null,
+                "direction": "debit",
+                "currency": "USDT",
+                "symbol": "USDT",
+                "tokenSymbol": "USDT",
+                "tokenName": "Tether",
+                "tokenTicker": "Tether_tron",
+                "blockchain": "tron",
+                "blockchainName": "Tron",
+                "network": "tron",
+                "protocol": "TRON",
+                "isNative": false,
+                "decimals": 6,
+                "contractAddress": "TContract",
+                "fromAddress": "<address 1>",
+                "toAddress": "TDestination",
+                "toAddresss": "TDestination",
+                "senderAddress": "<address 1>",
+                "receiverAddress": "TDestination",
+                "txHash": null,
+                "hash": null,
+                "explorerUrl": null,
+                "confirmation": "0",
+                "confirmed": false,
+                "confirmedAt": null,
+                "note": null,
+                "formattedAmount": "-12 USDT",
+                "hasReceipt": true,
+                "createdAt": "<time>",
+                "completedAt": "<time>"
+              },
+              {
+                "id": "<uuid 27>",
+                "refId": "<withdrawal 3>",
+                "reference": "<withdrawal 3>",
+                "type": "withdraw",
+                "txType": "outgoing",
+                "icon": "withdraw",
+                "title": "Withdrawal USDT",
+                "status": "failed",
+                "statusLabel": "Failed",
+                "amountLocal": "12",
+                "totalAmount": "12",
+                "amount": "12",
+                "fee": "0",
+                "networkFee": "0",
+                "gasFee": "0",
+                "platformFee": null,
+                "direction": "debit",
+                "currency": "USDT",
+                "symbol": "USDT",
+                "tokenSymbol": "USDT",
+                "tokenName": "Tether",
+                "tokenTicker": "Tether_tron",
+                "blockchain": "tron",
+                "blockchainName": "Tron",
+                "network": "tron",
+                "protocol": "TRON",
+                "isNative": false,
+                "decimals": 6,
+                "contractAddress": "TContract",
+                "fromAddress": "<address 1>",
+                "toAddress": "TDestination",
+                "toAddresss": "TDestination",
+                "senderAddress": "<address 1>",
+                "receiverAddress": "TDestination",
+                "txHash": null,
+                "hash": null,
+                "explorerUrl": null,
+                "confirmation": "0",
+                "confirmed": false,
+                "confirmedAt": null,
+                "note": null,
+                "formattedAmount": "-12 USDT",
+                "hasReceipt": true,
+                "createdAt": "<time>",
+                "completedAt": "<time>"
+              },
+              {
+                "id": "<uuid 26>",
+                "refId": "<withdrawal 2>",
+                "reference": "<withdrawal 2>",
+                "type": "withdraw",
+                "txType": "outgoing",
+                "icon": "withdraw",
+                "title": "Withdrawal USDT",
+                "status": "failed",
+                "statusLabel": "Failed",
+                "amountLocal": "12",
+                "totalAmount": "12",
+                "amount": "12",
+                "fee": "0",
+                "networkFee": "0",
+                "gasFee": "0",
+                "platformFee": null,
+                "direction": "debit",
+                "currency": "USDT",
+                "symbol": "USDT",
+                "tokenSymbol": "USDT",
+                "tokenName": "Tether",
+                "tokenTicker": "Tether_tron",
+                "blockchain": "tron",
+                "blockchainName": "Tron",
+                "network": "tron",
+                "protocol": "TRON",
+                "isNative": false,
+                "decimals": 6,
+                "contractAddress": "TContract",
+                "fromAddress": "<address 1>",
+                "toAddress": "TDestination",
+                "toAddresss": "TDestination",
+                "senderAddress": "<address 1>",
+                "receiverAddress": "TDestination",
+                "txHash": null,
+                "hash": null,
+                "explorerUrl": null,
+                "confirmation": "0",
+                "confirmed": false,
+                "confirmedAt": null,
+                "note": null,
+                "formattedAmount": "-12 USDT",
+                "hasReceipt": true,
+                "createdAt": "<time>",
+                "completedAt": "<time>"
+              },
+              {
+                "id": "<uuid 25>",
+                "refId": "<withdrawal 1>",
+                "reference": "<withdrawal 1>",
+                "type": "withdraw",
+                "txType": "outgoing",
+                "icon": "withdraw",
+                "title": "Withdrawal USDT",
+                "status": "completed",
+                "statusLabel": "Completed",
+                "amountLocal": "10",
+                "totalAmount": "10",
+                "amount": "10",
+                "fee": "1.25",
+                "networkFee": "1.25",
+                "gasFee": "1.25",
+                "platformFee": null,
+                "direction": "debit",
+                "currency": "USDT",
+                "symbol": "USDT",
+                "tokenSymbol": "USDT",
+                "tokenName": "Tether",
+                "tokenTicker": "Tether_tron",
+                "blockchain": "tron",
+                "blockchainName": "Tron",
+                "network": "tron",
+                "protocol": "TRON",
+                "isNative": false,
+                "decimals": 6,
+                "contractAddress": "TContract",
+                "fromAddress": "<address 1>",
+                "toAddress": "TDestination",
+                "toAddresss": "TDestination",
+                "senderAddress": "<address 1>",
+                "receiverAddress": "TDestination",
+                "txHash": "0xsent",
+                "hash": "0xsent",
+                "explorerUrl": "https://tronscan.org/#/transaction/0xsent",
+                "confirmation": "21",
+                "confirmed": true,
+                "confirmedAt": "<time>",
+                "note": "rent",
+                "formattedAmount": "-10 USDT",
+                "hasReceipt": true,
+                "createdAt": "<time>",
+                "completedAt": "<time>"
+              },
+              {
+                "id": "<uuid 24>",
+                "refId": "<uuid 23>",
+                "reference": "<uuid 23>",
+                "type": "deposit",
+                "txType": "incoming",
+                "icon": "deposit",
+                "title": "Deposit JST",
+                "status": "completed",
+                "statusLabel": "Completed",
+                "amountLocal": "7",
+                "totalAmount": "7",
+                "amount": "7",
+                "fee": "0",
+                "networkFee": "0",
+                "gasFee": "0",
+                "platformFee": null,
+                "direction": "credit",
+                "currency": "JST",
+                "symbol": "JST",
+                "tokenSymbol": "JST",
+                "tokenName": "Just",
+                "tokenTicker": "USDT_TRX",
+                "blockchain": "tron",
+                "blockchainName": "Tron",
+                "network": "tron",
+                "protocol": "TRON",
+                "isNative": false,
+                "decimals": 6,
+                "contractAddress": "TContract",
+                "fromAddress": "TSender",
+                "toAddress": "<address 1>",
+                "toAddresss": "<address 1>",
+                "senderAddress": "TSender",
+                "receiverAddress": "<address 1>",
+                "txHash": "0x7",
+                "hash": "0x7",
+                "explorerUrl": "https://tronscan.org/#/transaction/0x7",
+                "confirmation": "20",
+                "confirmed": true,
+                "confirmedAt": "<time>",
+                "note": null,
+                "formattedAmount": "+7 JST",
+                "hasReceipt": true,
+                "createdAt": "<time>",
+                "completedAt": "<time>"
+              },
+              {
+                "id": "<uuid 54>",
+                "refId": "<uuid 21>",
+                "reference": "<uuid 21>",
+                "type": "deposit",
+                "txType": "incoming",
+                "icon": "deposit",
+                "title": "Deposit USDT",
+                "status": "completed",
+                "statusLabel": "Completed",
+                "amountLocal": "500.5",
+                "totalAmount": "500.5",
+                "amount": "500.5",
+                "fee": "0",
+                "networkFee": "0",
+                "gasFee": "0",
+                "platformFee": null,
+                "direction": "credit",
+                "currency": "USDT",
+                "symbol": "USDT",
+                "tokenSymbol": "USDT",
+                "tokenName": "Tether",
+                "tokenTicker": "USDT_TRX",
+                "blockchain": "tron",
+                "blockchainName": "Tron",
+                "network": "tron",
+                "protocol": "TRON",
+                "isNative": false,
+                "decimals": 6,
+                "contractAddress": "TContract",
+                "fromAddress": "TSender",
+                "toAddress": "<address 1>",
+                "toAddresss": "<address 1>",
+                "senderAddress": "TSender",
+                "receiverAddress": "<address 1>",
+                "txHash": "0x5",
+                "hash": "0x5",
+                "explorerUrl": "https://tronscan.org/#/transaction/0x5",
+                "confirmation": "20",
+                "confirmed": true,
+                "confirmedAt": "<time>",
+                "note": null,
+                "formattedAmount": "+500.5 USDT",
+                "hasReceipt": true,
+                "createdAt": "<time>",
+                "completedAt": "<time>"
+              },
+              {
+                "id": "<uuid 55>",
+                "refId": "<uuid 15>",
+                "reference": "<uuid 15>",
+                "type": "deposit",
+                "txType": "incoming",
+                "icon": "deposit",
+                "title": "Deposit USDT",
+                "status": "completed",
+                "statusLabel": "Completed",
+                "amountLocal": "500.5",
+                "totalAmount": "500.5",
+                "amount": "500.5",
+                "fee": "0",
+                "networkFee": "0",
+                "gasFee": "0",
+                "platformFee": null,
+                "direction": "credit",
+                "currency": "USDT",
+                "symbol": "USDT",
+                "tokenSymbol": "USDT",
+                "tokenName": "Tether",
+                "tokenTicker": "USDT_TRX",
+                "blockchain": "tron",
+                "blockchainName": "Tron",
+                "network": "tron",
+                "protocol": "TRON",
+                "isNative": false,
+                "decimals": 6,
+                "contractAddress": "TContract",
+                "fromAddress": "TSender",
+                "toAddress": "<address 1>",
+                "toAddresss": "<address 1>",
+                "senderAddress": "TSender",
+                "receiverAddress": "<address 1>",
+                "txHash": "0x0",
+                "hash": "0x0",
+                "explorerUrl": "https://tronscan.org/#/transaction/0x0",
+                "confirmation": "20",
+                "confirmed": true,
+                "confirmedAt": "<time>",
+                "note": null,
+                "formattedAmount": "+500.5 USDT",
+                "hasReceipt": true,
+                "createdAt": "<time>",
+                "completedAt": "<time>"
+              },
+              {
+                "id": "<uuid 49>",
+                "refId": "<withdrawal 16>",
+                "reference": "<withdrawal 16>",
+                "type": "withdraw",
+                "txType": "outgoing",
+                "icon": "withdraw",
+                "title": "Withdrawal USDT",
+                "status": "pending",
+                "statusLabel": "Pending",
+                "amountLocal": "19",
+                "totalAmount": "19",
+                "amount": "19",
+                "fee": "1.25",
+                "networkFee": "1.25",
+                "gasFee": "1.25",
+                "platformFee": null,
+                "direction": "debit",
+                "currency": "USDT",
+                "symbol": "USDT",
+                "tokenSymbol": "USDT",
+                "tokenName": "Tether",
+                "tokenTicker": "Tether_tron",
+                "blockchain": "tron",
+                "blockchainName": "Tron",
+                "network": "tron",
+                "protocol": "TRON",
+                "isNative": false,
+                "decimals": 6,
+                "contractAddress": "TContract",
+                "fromAddress": "<address 1>",
+                "toAddress": "TDestination",
+                "toAddresss": "TDestination",
+                "senderAddress": "<address 1>",
+                "receiverAddress": "TDestination",
+                "txHash": null,
+                "hash": null,
+                "explorerUrl": null,
+                "confirmation": "0",
+                "confirmed": false,
+                "confirmedAt": null,
+                "note": null,
+                "formattedAmount": "-19 USDT",
+                "hasReceipt": true,
+                "createdAt": "<time>",
+                "completedAt": "<time>"
+              },
+              {
+                "id": "<uuid 47>",
+                "refId": "<withdrawal 15>",
+                "reference": "<withdrawal 15>",
+                "type": "withdraw",
+                "txType": "outgoing",
+                "icon": "withdraw",
+                "title": "Withdrawal USDT",
+                "status": "pending",
+                "statusLabel": "Pending",
+                "amountLocal": "18",
+                "totalAmount": "18",
+                "amount": "18",
+                "fee": "1.25",
+                "networkFee": "1.25",
+                "gasFee": "1.25",
+                "platformFee": null,
+                "direction": "debit",
+                "currency": "USDT",
+                "symbol": "USDT",
+                "tokenSymbol": "USDT",
+                "tokenName": "Tether",
+                "tokenTicker": "Tether_tron",
+                "blockchain": "tron",
+                "blockchainName": "Tron",
+                "network": "tron",
+                "protocol": "TRON",
+                "isNative": false,
+                "decimals": 6,
+                "contractAddress": "TContract",
+                "fromAddress": "<address 1>",
+                "toAddress": "TDestination",
+                "toAddresss": "TDestination",
+                "senderAddress": "<address 1>",
+                "receiverAddress": "TDestination",
+                "txHash": null,
+                "hash": null,
+                "explorerUrl": null,
+                "confirmation": "0",
+                "confirmed": false,
+                "confirmedAt": null,
+                "note": null,
+                "formattedAmount": "-18 USDT",
+                "hasReceipt": true,
+                "createdAt": "<time>",
+                "completedAt": "<time>"
+              },
+              {
+                "id": "<uuid 33>",
+                "refId": "<withdrawal 9>",
+                "reference": "<withdrawal 9>",
+                "type": "withdraw",
+                "txType": "outgoing",
+                "icon": "withdraw",
+                "title": "Withdrawal USDT",
+                "status": "completed",
+                "statusLabel": "Completed",
+                "amountLocal": "14",
+                "totalAmount": "14",
+                "amount": "14",
+                "fee": "1.25",
+                "networkFee": "1.25",
+                "gasFee": "1.25",
+                "platformFee": null,
+                "direction": "debit",
+                "currency": "USDT",
+                "symbol": "USDT",
+                "tokenSymbol": "USDT",
+                "tokenName": "Tether",
+                "tokenTicker": "Tether_tron",
+                "blockchain": "tron",
+                "blockchainName": "Tron",
+                "network": "tron",
+                "protocol": "TRON",
+                "isNative": false,
+                "decimals": 6,
+                "contractAddress": "TContract",
+                "fromAddress": "<address 1>",
+                "toAddress": "TDestination",
+                "toAddresss": "TDestination",
+                "senderAddress": "<address 1>",
+                "receiverAddress": "TDestination",
+                "txHash": "0xsent",
+                "hash": "0xsent",
+                "explorerUrl": "https://tronscan.org/#/transaction/0xsent",
+                "confirmation": "21",
+                "confirmed": true,
+                "confirmedAt": "<time>",
+                "note": null,
+                "formattedAmount": "-14 USDT",
+                "hasReceipt": true,
+                "createdAt": "<time>",
+                "completedAt": "<time>"
+              },
+              {
+                "id": "<uuid 32>",
+                "refId": "<withdrawal 8>",
+                "reference": "<withdrawal 8>",
+                "type": "withdraw",
+                "txType": "outgoing",
+                "icon": "withdraw",
+                "title": "Withdrawal USDT",
+                "status": "failed",
+                "statusLabel": "Failed",
+                "amountLocal": "13",
+                "totalAmount": "13",
+                "amount": "13",
+                "fee": "0",
+                "networkFee": "0",
+                "gasFee": "0",
+                "platformFee": null,
+                "direction": "debit",
+                "currency": "USDT",
+                "symbol": "USDT",
+                "tokenSymbol": "USDT",
+                "tokenName": "Tether",
+                "tokenTicker": "Tether_tron",
+                "blockchain": "tron",
+                "blockchainName": "Tron",
+                "network": "tron",
+                "protocol": "TRON",
+                "isNative": false,
+                "decimals": 6,
+                "contractAddress": "TContract",
+                "fromAddress": "<address 1>",
+                "toAddress": "TDestination",
+                "toAddresss": "TDestination",
+                "senderAddress": "<address 1>",
+                "receiverAddress": "TDestination",
+                "txHash": null,
+                "hash": null,
+                "explorerUrl": null,
+                "confirmation": "0",
+                "confirmed": false,
+                "confirmedAt": null,
+                "note": null,
+                "formattedAmount": "-13 USDT",
+                "hasReceipt": true,
+                "createdAt": "<time>",
+                "completedAt": "<time>"
+              }
+            ],
+            "total": 21,
+            "page": 1,
+            "limit": 50,
+            "totalPages": 1,
+            "analytics": {
+              "totalSent": 265.75,
+              "totalReceived": 1008,
+              "netFlow": 742.25,
+              "txCount": 21,
+              "byToken": {
+                "JST": {
+                  "sent": "0",
+                  "received": "7",
+                  "net": "7",
+                  "count": 1
+                },
+                "USDT": {
+                  "sent": "265.75",
+                  "received": "1001",
+                  "net": "735.25",
+                  "count": 20
+                }
+              }
+            }
+          }
+        }
+      },
+      "notified": []
+    }
+  ],
+  "stored": {
+    "wallets": [
+      {
+        "id": "<uuid 3>",
+        "refId": "<uuid 2>",
+        "walletId": "<uuid 4>",
+        "chain": "tron",
+        "name": "tron wallet",
+        "isEvmCompatible": false,
+        "protocol": "TRON",
+        "address": "<address 1>",
+        "memo": null,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>"
+      },
+      {
+        "id": "<uuid 7>",
+        "refId": "<uuid 2>",
+        "walletId": "<uuid 8>",
+        "chain": "bsc",
+        "name": "bsc wallet",
+        "isEvmCompatible": true,
+        "protocol": "EVM",
+        "address": "<address 2>",
+        "memo": null,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>"
+      },
+      {
+        "id": "<uuid 10>",
+        "refId": "<uuid 2>",
+        "walletId": "<uuid 11>",
+        "chain": "base-mainnet",
+        "name": "base-mainnet wallet",
+        "isEvmCompatible": true,
+        "protocol": "EVM",
+        "address": "<address 3>",
+        "memo": null,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>"
+      },
+      {
+        "id": "<uuid 13>",
+        "refId": "<uuid 2>",
+        "walletId": "<uuid 14>",
+        "chain": "bitcoin",
+        "name": "bitcoin wallet",
+        "isEvmCompatible": false,
+        "protocol": "TRON",
+        "address": "<address 4>",
+        "memo": null,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>"
+      }
+    ],
+    "transactions": [
+      {
+        "id": "<uuid 55>",
+        "reference": "<uuid 15>",
+        "idempotencyKey": null,
+        "providerTransactionId": "<uuid 15>",
+        "providerAccount": null,
+        "tokenName": "Tether",
+        "tokenSymbol": "USDT",
+        "tokenTicker": "USDT_TRX",
+        "blockchain": "tron",
+        "protocol": "TRON",
+        "contractAddress": "TContract",
+        "isNative": false,
+        "decimals": 6,
+        "fromAddress": "TSender",
+        "toAddress": "<address 1>",
+        "totalAmount": "500.5",
+        "amount": "500.5",
+        "hash": "0x0",
+        "note": null,
+        "environment": "mainnet",
+        "network": "tron",
+        "type": "DEPOSIT",
+        "status": "success",
+        "totalFee": null,
+        "networkFee": null,
+        "platformFee": null,
+        "confirmation": "20",
+        "confirmed": true,
+        "confirmedAt": "<time>",
+        "transactionMetaData": null,
+        "webhookMetaData": {
+          "id": "<uuid 15>",
+          "refId": "<uuid 2>",
+          "amount": {
+            "raw": "500500000",
+            "formatted": "500.5"
+          },
+          "status": "success",
+          "txHash": "0x0",
+          "txType": "incoming",
+          "network": "tron",
+          "decimals": 6,
+          "isNative": false,
+          "protocol": "TRON",
+          "totalFee": null,
+          "walletId": "<uuid 4>",
+          "confirmed": true,
+          "toAddress": "<address 1>",
+          "tokenName": "Tether",
+          "txSubType": "DEPOSIT",
+          "blockchain": "tron",
+          "confirmedAt": "<time>",
+          "environment": "mainnet",
+          "fromAddress": "TSender",
+          "tokenSymbol": "USDT",
+          "tokenTicker": "USDT_TRX",
+          "totalAmount": null,
+          "confirmation": 20,
+          "tokenAddress": "TContract",
+          "idempotencyKey": null
+        },
+        "metaData": null,
+        "reconcileAttempts": 0,
+        "nextReconcileAt": "<time>",
+        "needsReview": false,
+        "reviewReason": null,
+        "reconcileNoBalanceLooks": 0,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>",
+        "cryptoWalletId": "<uuid 3>"
+      },
+      {
+        "id": "<uuid 54>",
+        "reference": "<uuid 21>",
+        "idempotencyKey": null,
+        "providerTransactionId": "<uuid 21>",
+        "providerAccount": null,
+        "tokenName": "Tether",
+        "tokenSymbol": "USDT",
+        "tokenTicker": "USDT_TRX",
+        "blockchain": "tron",
+        "protocol": "TRON",
+        "contractAddress": "TContract",
+        "isNative": false,
+        "decimals": 6,
+        "fromAddress": "TSender",
+        "toAddress": "<address 1>",
+        "totalAmount": "500.5",
+        "amount": "500.5",
+        "hash": "0x5",
+        "note": null,
+        "environment": "mainnet",
+        "network": "tron",
+        "type": "DEPOSIT",
+        "status": "success",
+        "totalFee": null,
+        "networkFee": null,
+        "platformFee": null,
+        "confirmation": "20",
+        "confirmed": true,
+        "confirmedAt": "<time>",
+        "transactionMetaData": null,
+        "webhookMetaData": {
+          "id": "<uuid 21>",
+          "refId": "<uuid 2>",
+          "amount": {
+            "raw": "500500000",
+            "formatted": "500.5"
+          },
+          "status": "success",
+          "txHash": "0x5",
+          "txType": "incoming",
+          "network": "tron",
+          "decimals": 6,
+          "isNative": false,
+          "protocol": "TRON",
+          "totalFee": null,
+          "walletId": "<uuid 4>",
+          "confirmed": true,
+          "toAddress": "<address 1>",
+          "tokenName": "Tether",
+          "txSubType": "DEPOSIT",
+          "blockchain": "tron",
+          "confirmedAt": "<time>",
+          "environment": "mainnet",
+          "fromAddress": "TSender",
+          "tokenSymbol": "USDT",
+          "tokenTicker": "USDT_TRX",
+          "totalAmount": null,
+          "confirmation": 20,
+          "tokenAddress": "TContract",
+          "idempotencyKey": null
+        },
+        "metaData": null,
+        "reconcileAttempts": 0,
+        "nextReconcileAt": "<time>",
+        "needsReview": false,
+        "reviewReason": null,
+        "reconcileNoBalanceLooks": 0,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>",
+        "cryptoWalletId": "<uuid 3>"
+      },
+      {
+        "id": "<uuid 24>",
+        "reference": "<uuid 23>",
+        "idempotencyKey": null,
+        "providerTransactionId": "<uuid 23>",
+        "providerAccount": null,
+        "tokenName": "Just",
+        "tokenSymbol": "JST",
+        "tokenTicker": "USDT_TRX",
+        "blockchain": "tron",
+        "protocol": "TRON",
+        "contractAddress": "TContract",
+        "isNative": false,
+        "decimals": 6,
+        "fromAddress": "TSender",
+        "toAddress": "<address 1>",
+        "totalAmount": "7",
+        "amount": "7",
+        "hash": "0x7",
+        "note": null,
+        "environment": "mainnet",
+        "network": "tron",
+        "type": "DEPOSIT",
+        "status": "success",
+        "totalFee": null,
+        "networkFee": null,
+        "platformFee": null,
+        "confirmation": "20",
+        "confirmed": true,
+        "confirmedAt": "<time>",
+        "transactionMetaData": null,
+        "webhookMetaData": {
+          "id": "<uuid 23>",
+          "refId": "<uuid 2>",
+          "amount": {
+            "raw": "7",
+            "formatted": "7"
+          },
+          "status": "success",
+          "txHash": "0x7",
+          "txType": "incoming",
+          "network": "tron",
+          "decimals": 6,
+          "isNative": false,
+          "protocol": "TRON",
+          "totalFee": null,
+          "walletId": "<uuid 4>",
+          "confirmed": true,
+          "toAddress": "<address 1>",
+          "tokenName": "Just",
+          "txSubType": "DEPOSIT",
+          "blockchain": "tron",
+          "confirmedAt": "<time>",
+          "environment": "mainnet",
+          "fromAddress": "TSender",
+          "tokenSymbol": "JST",
+          "tokenTicker": "USDT_TRX",
+          "totalAmount": null,
+          "confirmation": 20,
+          "tokenAddress": "TContract",
+          "idempotencyKey": null
+        },
+        "metaData": null,
+        "reconcileAttempts": 0,
+        "nextReconcileAt": "<time>",
+        "needsReview": false,
+        "reviewReason": null,
+        "reconcileNoBalanceLooks": 0,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>",
+        "cryptoWalletId": "<uuid 3>"
+      },
+      {
+        "id": "<uuid 25>",
+        "reference": "<withdrawal 1>",
+        "idempotencyKey": "<uuid 56>",
+        "providerTransactionId": "<uuid 34>",
+        "providerAccount": "unknown:0ba9cadcbb245cbd",
+        "tokenName": "Tether",
+        "tokenSymbol": "USDT",
+        "tokenTicker": "Tether_tron",
+        "blockchain": "tron",
+        "protocol": "TRON",
+        "contractAddress": "TContract",
+        "isNative": false,
+        "decimals": 6,
+        "fromAddress": "<address 1>",
+        "toAddress": "TDestination",
+        "totalAmount": null,
+        "amount": "10",
+        "hash": "0xsent",
+        "note": "rent",
+        "environment": "mainnet",
+        "network": "tron",
+        "type": "WITHDRAW",
+        "status": "success",
+        "totalFee": "1.25",
+        "networkFee": null,
+        "platformFee": null,
+        "confirmation": "21",
+        "confirmed": true,
+        "confirmedAt": "<time>",
+        "transactionMetaData": {
+          "id": "<uuid 34>",
+          "refId": "<withdrawal 1>",
+          "amount": {
+            "raw": "1",
+            "formatted": "10"
+          },
+          "status": "queued",
+          "txHash": null,
+          "txType": "outgoing",
+          "network": "tron",
+          "decimals": 6,
+          "isNative": false,
+          "protocol": "TRON",
+          "totalFee": {
+            "raw": "1250000",
+            "formatted": "1.25"
+          },
+          "walletId": "<uuid 4>",
+          "confirmed": false,
+          "toAddress": "TDestination",
+          "tokenName": "Tether",
+          "txSubType": "WITHDRAW",
+          "blockchain": "tron",
+          "confirmedAt": null,
+          "environment": "mainnet",
+          "tokenSymbol": "USDT",
+          "tokenTicker": "USDT_TRX",
+          "totalAmount": {
+            "raw": "1",
+            "formatted": "10"
+          },
+          "confirmation": 0,
+          "tokenAddress": "TContract",
+          "idempotencyKey": "<uuid 25>"
+        },
+        "webhookMetaData": {
+          "id": "<uuid 34>",
+          "refId": "<withdrawal 1>",
+          "amount": {
+            "raw": "1",
+            "formatted": "10"
+          },
+          "status": "success",
+          "txHash": "0xsent",
+          "txType": "outgoing",
+          "network": "tron",
+          "decimals": 6,
+          "isNative": false,
+          "protocol": "TRON",
+          "totalFee": {
+            "raw": "1250000",
+            "formatted": "1.25"
+          },
+          "walletId": "<uuid 4>",
+          "confirmed": true,
+          "toAddress": "TDestination",
+          "tokenName": "Tether",
+          "txSubType": "WITHDRAW",
+          "blockchain": "tron",
+          "confirmedAt": "<time>",
+          "environment": "mainnet",
+          "tokenSymbol": "USDT",
+          "tokenTicker": "USDT_TRX",
+          "totalAmount": {
+            "raw": "1",
+            "formatted": "10"
+          },
+          "confirmation": 21,
+          "tokenAddress": "TContract",
+          "idempotencyKey": "<uuid 25>"
+        },
+        "metaData": null,
+        "reconcileAttempts": 0,
+        "nextReconcileAt": "<time>",
+        "needsReview": false,
+        "reviewReason": null,
+        "reconcileNoBalanceLooks": 0,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>",
+        "cryptoWalletId": "<uuid 3>"
+      },
+      {
+        "id": "<uuid 26>",
+        "reference": "<withdrawal 2>",
+        "idempotencyKey": null,
+        "providerTransactionId": null,
+        "providerAccount": "unknown:0ba9cadcbb245cbd",
+        "tokenName": "Tether",
+        "tokenSymbol": "USDT",
+        "tokenTicker": "Tether_tron",
+        "blockchain": "tron",
+        "protocol": "TRON",
+        "contractAddress": "TContract",
+        "isNative": false,
+        "decimals": 6,
+        "fromAddress": "<address 1>",
+        "toAddress": "TDestination",
+        "totalAmount": null,
+        "amount": "12",
+        "hash": null,
+        "note": null,
+        "environment": null,
+        "network": null,
+        "type": "WITHDRAW",
+        "status": "failed",
+        "totalFee": null,
+        "networkFee": null,
+        "platformFee": null,
+        "confirmation": "0",
+        "confirmed": false,
+        "confirmedAt": null,
+        "transactionMetaData": null,
+        "webhookMetaData": null,
+        "metaData": null,
+        "reconcileAttempts": 0,
+        "nextReconcileAt": "<time>",
+        "needsReview": false,
+        "reviewReason": null,
+        "reconcileNoBalanceLooks": 0,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>",
+        "cryptoWalletId": "<uuid 3>"
+      },
+      {
+        "id": "<uuid 27>",
+        "reference": "<withdrawal 3>",
+        "idempotencyKey": null,
+        "providerTransactionId": null,
+        "providerAccount": "unknown:0ba9cadcbb245cbd",
+        "tokenName": "Tether",
+        "tokenSymbol": "USDT",
+        "tokenTicker": "Tether_tron",
+        "blockchain": "tron",
+        "protocol": "TRON",
+        "contractAddress": "TContract",
+        "isNative": false,
+        "decimals": 6,
+        "fromAddress": "<address 1>",
+        "toAddress": "TDestination",
+        "totalAmount": null,
+        "amount": "12",
+        "hash": null,
+        "note": null,
+        "environment": null,
+        "network": null,
+        "type": "WITHDRAW",
+        "status": "failed",
+        "totalFee": null,
+        "networkFee": null,
+        "platformFee": null,
+        "confirmation": "0",
+        "confirmed": false,
+        "confirmedAt": null,
+        "transactionMetaData": null,
+        "webhookMetaData": null,
+        "metaData": null,
+        "reconcileAttempts": 0,
+        "nextReconcileAt": "<time>",
+        "needsReview": false,
+        "reviewReason": null,
+        "reconcileNoBalanceLooks": 0,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>",
+        "cryptoWalletId": "<uuid 3>"
+      },
+      {
+        "id": "<uuid 28>",
+        "reference": "<withdrawal 4>",
+        "idempotencyKey": null,
+        "providerTransactionId": null,
+        "providerAccount": "unknown:0ba9cadcbb245cbd",
+        "tokenName": "Tether",
+        "tokenSymbol": "USDT",
+        "tokenTicker": "Tether_tron",
+        "blockchain": "tron",
+        "protocol": "TRON",
+        "contractAddress": "TContract",
+        "isNative": false,
+        "decimals": 6,
+        "fromAddress": "<address 1>",
+        "toAddress": "TDestination",
+        "totalAmount": null,
+        "amount": "12",
+        "hash": null,
+        "note": null,
+        "environment": null,
+        "network": null,
+        "type": "WITHDRAW",
+        "status": "failed",
+        "totalFee": null,
+        "networkFee": null,
+        "platformFee": null,
+        "confirmation": "0",
+        "confirmed": false,
+        "confirmedAt": null,
+        "transactionMetaData": null,
+        "webhookMetaData": null,
+        "metaData": null,
+        "reconcileAttempts": 0,
+        "nextReconcileAt": "<time>",
+        "needsReview": false,
+        "reviewReason": null,
+        "reconcileNoBalanceLooks": 0,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>",
+        "cryptoWalletId": "<uuid 3>"
+      },
+      {
+        "id": "<uuid 29>",
+        "reference": "<withdrawal 5>",
+        "idempotencyKey": null,
+        "providerTransactionId": null,
+        "providerAccount": "unknown:0ba9cadcbb245cbd",
+        "tokenName": "Tether",
+        "tokenSymbol": "USDT",
+        "tokenTicker": "Tether_tron",
+        "blockchain": "tron",
+        "protocol": "TRON",
+        "contractAddress": "TContract",
+        "isNative": false,
+        "decimals": 6,
+        "fromAddress": "<address 1>",
+        "toAddress": "TDestination",
+        "totalAmount": null,
+        "amount": "12",
+        "hash": null,
+        "note": null,
+        "environment": null,
+        "network": null,
+        "type": "WITHDRAW",
+        "status": "failed",
+        "totalFee": null,
+        "networkFee": null,
+        "platformFee": null,
+        "confirmation": "0",
+        "confirmed": false,
+        "confirmedAt": null,
+        "transactionMetaData": null,
+        "webhookMetaData": null,
+        "metaData": null,
+        "reconcileAttempts": 0,
+        "nextReconcileAt": "<time>",
+        "needsReview": false,
+        "reviewReason": null,
+        "reconcileNoBalanceLooks": 0,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>",
+        "cryptoWalletId": "<uuid 3>"
+      },
+      {
+        "id": "<uuid 30>",
+        "reference": "<withdrawal 6>",
+        "idempotencyKey": "<uuid 57>",
+        "providerTransactionId": null,
+        "providerAccount": "unknown:0ba9cadcbb245cbd",
+        "tokenName": "Tether",
+        "tokenSymbol": "USDT",
+        "tokenTicker": "Tether_tron",
+        "blockchain": "tron",
+        "protocol": "TRON",
+        "contractAddress": "TContract",
+        "isNative": false,
+        "decimals": 6,
+        "fromAddress": "<address 1>",
+        "toAddress": "TDestination",
+        "totalAmount": null,
+        "amount": "12",
+        "hash": null,
+        "note": null,
+        "environment": null,
+        "network": null,
+        "type": "WITHDRAW",
+        "status": "pending",
+        "totalFee": null,
+        "networkFee": null,
+        "platformFee": null,
+        "confirmation": "0",
+        "confirmed": null,
+        "confirmedAt": null,
+        "transactionMetaData": null,
+        "webhookMetaData": null,
+        "metaData": null,
+        "reconcileAttempts": 0,
+        "nextReconcileAt": "<time>",
+        "needsReview": false,
+        "reviewReason": null,
+        "reconcileNoBalanceLooks": 0,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>",
+        "cryptoWalletId": "<uuid 3>"
+      },
+      {
+        "id": "<uuid 31>",
+        "reference": "<withdrawal 7>",
+        "idempotencyKey": "<uuid 58>",
+        "providerTransactionId": null,
+        "providerAccount": "unknown:0ba9cadcbb245cbd",
+        "tokenName": "Tether",
+        "tokenSymbol": "USDT",
+        "tokenTicker": "Tether_tron",
+        "blockchain": "tron",
+        "protocol": "TRON",
+        "contractAddress": "TContract",
+        "isNative": false,
+        "decimals": 6,
+        "fromAddress": "<address 1>",
+        "toAddress": "TDestination",
+        "totalAmount": null,
+        "amount": "12",
+        "hash": null,
+        "note": null,
+        "environment": null,
+        "network": null,
+        "type": "WITHDRAW",
+        "status": "pending",
+        "totalFee": null,
+        "networkFee": null,
+        "platformFee": null,
+        "confirmation": "0",
+        "confirmed": null,
+        "confirmedAt": null,
+        "transactionMetaData": null,
+        "webhookMetaData": null,
+        "metaData": null,
+        "reconcileAttempts": 0,
+        "nextReconcileAt": "<time>",
+        "needsReview": false,
+        "reviewReason": null,
+        "reconcileNoBalanceLooks": 0,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>",
+        "cryptoWalletId": "<uuid 3>"
+      },
+      {
+        "id": "<uuid 32>",
+        "reference": "<withdrawal 8>",
+        "idempotencyKey": null,
+        "providerTransactionId": null,
+        "providerAccount": "unknown:0ba9cadcbb245cbd",
+        "tokenName": "Tether",
+        "tokenSymbol": "USDT",
+        "tokenTicker": "Tether_tron",
+        "blockchain": "tron",
+        "protocol": "TRON",
+        "contractAddress": "TContract",
+        "isNative": false,
+        "decimals": 6,
+        "fromAddress": "<address 1>",
+        "toAddress": "TDestination",
+        "totalAmount": null,
+        "amount": "13",
+        "hash": null,
+        "note": null,
+        "environment": null,
+        "network": null,
+        "type": "WITHDRAW",
+        "status": "failed",
+        "totalFee": null,
+        "networkFee": null,
+        "platformFee": null,
+        "confirmation": "0",
+        "confirmed": false,
+        "confirmedAt": null,
+        "transactionMetaData": null,
+        "webhookMetaData": null,
+        "metaData": null,
+        "reconcileAttempts": 2,
+        "nextReconcileAt": "<time>",
+        "needsReview": false,
+        "reviewReason": null,
+        "reconcileNoBalanceLooks": 0,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>",
+        "cryptoWalletId": "<uuid 3>"
+      },
+      {
+        "id": "<uuid 33>",
+        "reference": "<withdrawal 9>",
+        "idempotencyKey": "<uuid 59>",
+        "providerTransactionId": "<uuid 60>",
+        "providerAccount": "unknown:0ba9cadcbb245cbd",
+        "tokenName": "Tether",
+        "tokenSymbol": "USDT",
+        "tokenTicker": "Tether_tron",
+        "blockchain": "tron",
+        "protocol": "TRON",
+        "contractAddress": "TContract",
+        "isNative": false,
+        "decimals": 6,
+        "fromAddress": "<address 1>",
+        "toAddress": "TDestination",
+        "totalAmount": null,
+        "amount": "14",
+        "hash": "0xsent",
+        "note": null,
+        "environment": null,
+        "network": null,
+        "type": "WITHDRAW",
+        "status": "success",
+        "totalFee": "1.25",
+        "networkFee": null,
+        "platformFee": null,
+        "confirmation": "21",
+        "confirmed": true,
+        "confirmedAt": "<time>",
+        "transactionMetaData": null,
+        "webhookMetaData": {
+          "id": "<uuid 60>",
+          "refId": "<withdrawal 9>",
+          "amount": {
+            "raw": "1",
+            "formatted": "14"
+          },
+          "status": "success",
+          "txHash": "0xsent",
+          "txType": "outgoing",
+          "network": "tron",
+          "decimals": 6,
+          "isNative": false,
+          "protocol": "TRON",
+          "totalFee": {
+            "raw": "1250000",
+            "formatted": "1.25"
+          },
+          "walletId": "<uuid 4>",
+          "confirmed": true,
+          "toAddress": "TDestination",
+          "tokenName": "Tether",
+          "txSubType": "WITHDRAW",
+          "blockchain": "tron",
+          "confirmedAt": "<time>",
+          "environment": "mainnet",
+          "tokenSymbol": "USDT",
+          "tokenTicker": "USDT_TRX",
+          "totalAmount": {
+            "raw": "1",
+            "formatted": "10"
+          },
+          "confirmation": 21,
+          "tokenAddress": "TContract",
+          "idempotencyKey": "<uuid 33>"
+        },
+        "metaData": null,
+        "reconcileAttempts": 1,
+        "nextReconcileAt": "<time>",
+        "needsReview": false,
+        "reviewReason": null,
+        "reconcileNoBalanceLooks": 0,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>",
+        "cryptoWalletId": "<uuid 3>"
+      },
+      {
+        "id": "<uuid 53>",
+        "reference": "<withdrawal 17>",
+        "idempotencyKey": null,
+        "providerTransactionId": null,
+        "providerAccount": "unknown:0ba9cadcbb245cbd",
+        "tokenName": "Tether",
+        "tokenSymbol": "USDT",
+        "tokenTicker": "Tether_tron",
+        "blockchain": "tron",
+        "protocol": "TRON",
+        "contractAddress": "TContract",
+        "isNative": false,
+        "decimals": 6,
+        "fromAddress": "<address 1>",
+        "toAddress": "TDestination",
+        "totalAmount": null,
+        "amount": "15",
+        "hash": null,
+        "note": null,
+        "environment": null,
+        "network": null,
+        "type": "WITHDRAW",
+        "status": "failed",
+        "totalFee": null,
+        "networkFee": null,
+        "platformFee": null,
+        "confirmation": "0",
+        "confirmed": false,
+        "confirmedAt": null,
+        "transactionMetaData": null,
+        "webhookMetaData": null,
+        "metaData": null,
+        "reconcileAttempts": 0,
+        "nextReconcileAt": "<time>",
+        "needsReview": false,
+        "reviewReason": null,
+        "reconcileNoBalanceLooks": 0,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>",
+        "cryptoWalletId": "<uuid 3>"
+      },
+      {
+        "id": "<uuid 35>",
+        "reference": "<withdrawal 10>",
+        "idempotencyKey": "<uuid 61>",
+        "providerTransactionId": "<uuid 36>",
+        "providerAccount": "unknown:0ba9cadcbb245cbd",
+        "tokenName": "Tether",
+        "tokenSymbol": "USDT",
+        "tokenTicker": "Tether_tron",
+        "blockchain": "tron",
+        "protocol": "TRON",
+        "contractAddress": "TContract",
+        "isNative": false,
+        "decimals": 6,
+        "fromAddress": "<address 1>",
+        "toAddress": "TDestination",
+        "totalAmount": null,
+        "amount": "16",
+        "hash": null,
+        "note": null,
+        "environment": "mainnet",
+        "network": "tron",
+        "type": "WITHDRAW",
+        "status": "failed",
+        "totalFee": "1.25",
+        "networkFee": null,
+        "platformFee": null,
+        "confirmation": "0",
+        "confirmed": false,
+        "confirmedAt": null,
+        "transactionMetaData": {
+          "id": "<uuid 36>",
+          "refId": "<withdrawal 10>",
+          "amount": {
+            "raw": "1",
+            "formatted": "16"
+          },
+          "status": "queued",
+          "txHash": null,
+          "txType": "outgoing",
+          "network": "tron",
+          "decimals": 6,
+          "isNative": false,
+          "protocol": "TRON",
+          "totalFee": {
+            "raw": "1250000",
+            "formatted": "1.25"
+          },
+          "walletId": "<uuid 4>",
+          "confirmed": false,
+          "toAddress": "TDestination",
+          "tokenName": "Tether",
+          "txSubType": "WITHDRAW",
+          "blockchain": "tron",
+          "confirmedAt": null,
+          "environment": "mainnet",
+          "tokenSymbol": "USDT",
+          "tokenTicker": "USDT_TRX",
+          "totalAmount": {
+            "raw": "1",
+            "formatted": "16"
+          },
+          "confirmation": 0,
+          "tokenAddress": "TContract",
+          "idempotencyKey": "<uuid 35>"
+        },
+        "webhookMetaData": {
+          "id": "<uuid 36>",
+          "refId": "<withdrawal 10>",
+          "amount": {
+            "raw": "1",
+            "formatted": "16"
+          },
+          "status": "cancelled",
+          "txHash": null,
+          "txType": "outgoing",
+          "network": "tron",
+          "decimals": 6,
+          "isNative": false,
+          "protocol": "TRON",
+          "totalFee": {
+            "raw": "1250000",
+            "formatted": "1.25"
+          },
+          "walletId": "<uuid 4>",
+          "confirmed": false,
+          "toAddress": "TDestination",
+          "tokenName": "Tether",
+          "txSubType": "WITHDRAW",
+          "blockchain": "tron",
+          "confirmedAt": null,
+          "environment": "mainnet",
+          "tokenSymbol": "USDT",
+          "tokenTicker": "USDT_TRX",
+          "totalAmount": {
+            "raw": "1",
+            "formatted": "16"
+          },
+          "confirmation": 0,
+          "tokenAddress": "TContract",
+          "idempotencyKey": "<uuid 35>"
+        },
+        "metaData": null,
+        "reconcileAttempts": 0,
+        "nextReconcileAt": "<time>",
+        "needsReview": false,
+        "reviewReason": null,
+        "reconcileNoBalanceLooks": 0,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>",
+        "cryptoWalletId": "<uuid 3>"
+      },
+      {
+        "id": "<uuid 37>",
+        "reference": "<withdrawal 11>",
+        "idempotencyKey": "<uuid 62>",
+        "providerTransactionId": "<uuid 38>",
+        "providerAccount": "unknown:0ba9cadcbb245cbd",
+        "tokenName": "Tether",
+        "tokenSymbol": "USDT",
+        "tokenTicker": "Tether_tron",
+        "blockchain": "tron",
+        "protocol": "TRON",
+        "contractAddress": "TContract",
+        "isNative": false,
+        "decimals": 6,
+        "fromAddress": "<address 1>",
+        "toAddress": "TDestination",
+        "totalAmount": null,
+        "amount": "17",
+        "hash": null,
+        "note": null,
+        "environment": "mainnet",
+        "network": "tron",
+        "type": "WITHDRAW",
+        "status": "pending",
+        "totalFee": "1.25",
+        "networkFee": null,
+        "platformFee": null,
+        "confirmation": "0",
+        "confirmed": null,
+        "confirmedAt": null,
+        "transactionMetaData": {
+          "id": "<uuid 38>",
+          "refId": "<withdrawal 11>",
+          "amount": {
+            "raw": "1",
+            "formatted": "17"
+          },
+          "status": "queued",
+          "txHash": null,
+          "txType": "outgoing",
+          "network": "tron",
+          "decimals": 6,
+          "isNative": false,
+          "protocol": "TRON",
+          "totalFee": {
+            "raw": "1250000",
+            "formatted": "1.25"
+          },
+          "walletId": "<uuid 4>",
+          "confirmed": false,
+          "toAddress": "TDestination",
+          "tokenName": "Tether",
+          "txSubType": "WITHDRAW",
+          "blockchain": "tron",
+          "confirmedAt": null,
+          "environment": "mainnet",
+          "tokenSymbol": "USDT",
+          "tokenTicker": "USDT_TRX",
+          "totalAmount": {
+            "raw": "1",
+            "formatted": "17"
+          },
+          "confirmation": 0,
+          "tokenAddress": "TContract",
+          "idempotencyKey": "<uuid 37>"
+        },
+        "webhookMetaData": null,
+        "metaData": null,
+        "reconcileAttempts": 0,
+        "nextReconcileAt": "<time>",
+        "needsReview": true,
+        "reviewReason": "unknown-provider-status",
+        "reconcileNoBalanceLooks": 0,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>",
+        "cryptoWalletId": "<uuid 3>"
+      },
+      {
+        "id": "<uuid 52>",
+        "reference": "<uuid 39>",
+        "idempotencyKey": null,
+        "providerTransactionId": "<uuid 39>",
+        "providerAccount": null,
+        "tokenName": "Tether",
+        "tokenSymbol": "USDT",
+        "tokenTicker": "USDT_TRX",
+        "blockchain": "tron",
+        "protocol": "TRON",
+        "contractAddress": "TContract",
+        "isNative": false,
+        "decimals": 6,
+        "fromAddress": "TSender",
+        "toAddress": "<address 1>",
+        "totalAmount": "3",
+        "amount": "3",
+        "hash": "0x11",
+        "note": null,
+        "environment": "mainnet",
+        "network": "tron",
+        "type": "WITHDRAW",
+        "status": "success",
+        "totalFee": null,
+        "networkFee": null,
+        "platformFee": null,
+        "confirmation": "20",
+        "confirmed": true,
+        "confirmedAt": "<time>",
+        "transactionMetaData": null,
+        "webhookMetaData": {
+          "id": "<uuid 39>",
+          "refId": "<uuid 2>",
+          "amount": {
+            "raw": "3",
+            "formatted": "3"
+          },
+          "status": "success",
+          "txHash": "0x11",
+          "txType": "outgoing",
+          "network": "tron",
+          "decimals": 6,
+          "isNative": false,
+          "protocol": "TRON",
+          "totalFee": null,
+          "walletId": "<uuid 4>",
+          "confirmed": true,
+          "toAddress": "<address 1>",
+          "tokenName": "Tether",
+          "txSubType": "DEPOSIT",
+          "blockchain": "tron",
+          "confirmedAt": "<time>",
+          "environment": "mainnet",
+          "fromAddress": "TSender",
+          "tokenSymbol": "USDT",
+          "tokenTicker": "USDT_TRX",
+          "totalAmount": null,
+          "confirmation": 20,
+          "tokenAddress": "TContract",
+          "idempotencyKey": "theirs"
+        },
+        "metaData": null,
+        "reconcileAttempts": 0,
+        "nextReconcileAt": "<time>",
+        "needsReview": false,
+        "reviewReason": null,
+        "reconcileNoBalanceLooks": 0,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>",
+        "cryptoWalletId": "<uuid 3>"
+      },
+      {
+        "id": "<uuid 40>",
+        "reference": "<withdrawal 12>",
+        "idempotencyKey": "<uuid 63>",
+        "providerTransactionId": "<uuid 64>",
+        "providerAccount": "unknown:0ba9cadcbb245cbd",
+        "tokenName": "Tether",
+        "tokenSymbol": "USDT",
+        "tokenTicker": "Tether_tron",
+        "blockchain": "tron",
+        "protocol": "TRON",
+        "contractAddress": "TContract",
+        "isNative": false,
+        "decimals": 6,
+        "fromAddress": "<address 1>",
+        "toAddress": "TQuidaxSettlementAddr",
+        "totalAmount": null,
+        "amount": "21.25",
+        "hash": null,
+        "note": "Crypto sale QDX-<uuid 41>",
+        "environment": "mainnet",
+        "network": "tron",
+        "type": "WITHDRAW",
+        "status": "pending",
+        "totalFee": "1.25",
+        "networkFee": null,
+        "platformFee": null,
+        "confirmation": "0",
+        "confirmed": null,
+        "confirmedAt": null,
+        "transactionMetaData": {
+          "id": "<uuid 64>",
+          "refId": "<withdrawal 12>",
+          "amount": {
+            "raw": "1",
+            "formatted": "21.25"
+          },
+          "status": "queued",
+          "txHash": null,
+          "txType": "outgoing",
+          "network": "tron",
+          "decimals": 6,
+          "isNative": false,
+          "protocol": "TRON",
+          "totalFee": {
+            "raw": "1250000",
+            "formatted": "1.25"
+          },
+          "walletId": "<uuid 4>",
+          "confirmed": false,
+          "toAddress": "TQuidaxSettlementAddr",
+          "tokenName": "Tether",
+          "txSubType": "WITHDRAW",
+          "blockchain": "tron",
+          "confirmedAt": null,
+          "environment": "mainnet",
+          "tokenSymbol": "USDT",
+          "tokenTicker": "USDT_TRX",
+          "totalAmount": {
+            "raw": "1",
+            "formatted": "21.25"
+          },
+          "confirmation": 0,
+          "tokenAddress": "TContract",
+          "idempotencyKey": "<uuid 40>"
+        },
+        "webhookMetaData": null,
+        "metaData": null,
+        "reconcileAttempts": 0,
+        "nextReconcileAt": "<time>",
+        "needsReview": false,
+        "reviewReason": null,
+        "reconcileNoBalanceLooks": 0,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>",
+        "cryptoWalletId": "<uuid 3>"
+      },
+      {
+        "id": "<uuid 43>",
+        "reference": "<withdrawal 13>",
+        "idempotencyKey": null,
+        "providerTransactionId": null,
+        "providerAccount": "unknown:0ba9cadcbb245cbd",
+        "tokenName": "Tether",
+        "tokenSymbol": "USDT",
+        "tokenTicker": "Tether_tron",
+        "blockchain": "tron",
+        "protocol": "TRON",
+        "contractAddress": "TContract",
+        "isNative": false,
+        "decimals": 6,
+        "fromAddress": "<address 1>",
+        "toAddress": "TQuidaxSettlementAddr",
+        "totalAmount": null,
+        "amount": "23.25",
+        "hash": null,
+        "note": "Crypto sale QDX-<uuid 51>",
+        "environment": null,
+        "network": null,
+        "type": "WITHDRAW",
+        "status": "failed",
+        "totalFee": null,
+        "networkFee": null,
+        "platformFee": null,
+        "confirmation": "0",
+        "confirmed": false,
+        "confirmedAt": null,
+        "transactionMetaData": null,
+        "webhookMetaData": null,
+        "metaData": null,
+        "reconcileAttempts": 0,
+        "nextReconcileAt": "<time>",
+        "needsReview": false,
+        "reviewReason": null,
+        "reconcileNoBalanceLooks": 0,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>",
+        "cryptoWalletId": "<uuid 3>"
+      },
+      {
+        "id": "<uuid 44>",
+        "reference": "<withdrawal 14>",
+        "idempotencyKey": "<uuid 65>",
+        "providerTransactionId": "<uuid 66>",
+        "providerAccount": "unknown:0ba9cadcbb245cbd",
+        "tokenName": "Tether",
+        "tokenSymbol": "USDT",
+        "tokenTicker": "Tether_tron",
+        "blockchain": "tron",
+        "protocol": "TRON",
+        "contractAddress": "TContract",
+        "isNative": false,
+        "decimals": 6,
+        "fromAddress": "<address 1>",
+        "toAddress": "TQuidaxSettlementAddr",
+        "totalAmount": null,
+        "amount": "24.25",
+        "hash": null,
+        "note": "Crypto sale QDX-<uuid 45>",
+        "environment": "mainnet",
+        "network": "tron",
+        "type": "WITHDRAW",
+        "status": "pending",
+        "totalFee": "1.25",
+        "networkFee": null,
+        "platformFee": null,
+        "confirmation": "0",
+        "confirmed": null,
+        "confirmedAt": null,
+        "transactionMetaData": {
+          "id": "<uuid 66>",
+          "refId": "<withdrawal 14>",
+          "amount": {
+            "raw": "1",
+            "formatted": "24.25"
+          },
+          "status": "queued",
+          "txHash": null,
+          "txType": "outgoing",
+          "network": "tron",
+          "decimals": 6,
+          "isNative": false,
+          "protocol": "TRON",
+          "totalFee": {
+            "raw": "1250000",
+            "formatted": "1.25"
+          },
+          "walletId": "<uuid 4>",
+          "confirmed": false,
+          "toAddress": "TQuidaxSettlementAddr",
+          "tokenName": "Tether",
+          "txSubType": "WITHDRAW",
+          "blockchain": "tron",
+          "confirmedAt": null,
+          "environment": "mainnet",
+          "tokenSymbol": "USDT",
+          "tokenTicker": "USDT_TRX",
+          "totalAmount": {
+            "raw": "1",
+            "formatted": "24.25"
+          },
+          "confirmation": 0,
+          "tokenAddress": "TContract",
+          "idempotencyKey": "<uuid 44>"
+        },
+        "webhookMetaData": null,
+        "metaData": null,
+        "reconcileAttempts": 0,
+        "nextReconcileAt": "<time>",
+        "needsReview": false,
+        "reviewReason": null,
+        "reconcileNoBalanceLooks": 0,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>",
+        "cryptoWalletId": "<uuid 3>"
+      },
+      {
+        "id": "<uuid 47>",
+        "reference": "<withdrawal 15>",
+        "idempotencyKey": "<uuid 67>",
+        "providerTransactionId": "<uuid 48>",
+        "providerAccount": "unknown:0ba9cadcbb245cbd",
+        "tokenName": "Tether",
+        "tokenSymbol": "USDT",
+        "tokenTicker": "Tether_tron",
+        "blockchain": "tron",
+        "protocol": "TRON",
+        "contractAddress": "TContract",
+        "isNative": false,
+        "decimals": 6,
+        "fromAddress": "<address 1>",
+        "toAddress": "TDestination",
+        "totalAmount": null,
+        "amount": "18",
+        "hash": null,
+        "note": null,
+        "environment": "mainnet",
+        "network": "tron",
+        "type": "WITHDRAW",
+        "status": "pending",
+        "totalFee": "1.25",
+        "networkFee": null,
+        "platformFee": null,
+        "confirmation": "0",
+        "confirmed": null,
+        "confirmedAt": null,
+        "transactionMetaData": {
+          "id": "<uuid 48>",
+          "refId": "<withdrawal 15>",
+          "amount": {
+            "raw": "1",
+            "formatted": "18"
+          },
+          "status": "queued",
+          "txHash": null,
+          "txType": "outgoing",
+          "network": "tron",
+          "decimals": 6,
+          "isNative": false,
+          "protocol": "TRON",
+          "totalFee": {
+            "raw": "1250000",
+            "formatted": "1.25"
+          },
+          "walletId": "<uuid 4>",
+          "confirmed": false,
+          "toAddress": "TDestination",
+          "tokenName": "Tether",
+          "txSubType": "WITHDRAW",
+          "blockchain": "tron",
+          "confirmedAt": null,
+          "environment": "mainnet",
+          "tokenSymbol": "USDT",
+          "tokenTicker": "USDT_TRX",
+          "totalAmount": {
+            "raw": "1",
+            "formatted": "18"
+          },
+          "confirmation": 0,
+          "tokenAddress": "TContract",
+          "idempotencyKey": "<uuid 47>"
+        },
+        "webhookMetaData": null,
+        "metaData": null,
+        "reconcileAttempts": 1,
+        "nextReconcileAt": "<time>",
+        "needsReview": true,
+        "reviewReason": "chain-mismatch",
+        "reconcileNoBalanceLooks": 0,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>",
+        "cryptoWalletId": "<uuid 3>"
+      },
+      {
+        "id": "<uuid 49>",
+        "reference": "<withdrawal 16>",
+        "idempotencyKey": "<uuid 68>",
+        "providerTransactionId": "<uuid 50>",
+        "providerAccount": "unknown:0ba9cadcbb245cbd",
+        "tokenName": "Tether",
+        "tokenSymbol": "USDT",
+        "tokenTicker": "Tether_tron",
+        "blockchain": "tron",
+        "protocol": "TRON",
+        "contractAddress": "TContract",
+        "isNative": false,
+        "decimals": 6,
+        "fromAddress": "<address 1>",
+        "toAddress": "TDestination",
+        "totalAmount": null,
+        "amount": "19",
+        "hash": null,
+        "note": null,
+        "environment": "mainnet",
+        "network": "tron",
+        "type": "WITHDRAW",
+        "status": "pending",
+        "totalFee": "1.25",
+        "networkFee": null,
+        "platformFee": null,
+        "confirmation": "0",
+        "confirmed": null,
+        "confirmedAt": null,
+        "transactionMetaData": {
+          "id": "<uuid 50>",
+          "refId": "<withdrawal 16>",
+          "amount": {
+            "raw": "1",
+            "formatted": "19"
+          },
+          "status": "queued",
+          "txHash": null,
+          "txType": "outgoing",
+          "network": "tron",
+          "decimals": 6,
+          "isNative": false,
+          "protocol": "TRON",
+          "totalFee": {
+            "raw": "1250000",
+            "formatted": "1.25"
+          },
+          "walletId": "<uuid 4>",
+          "confirmed": false,
+          "toAddress": "TDestination",
+          "tokenName": "Tether",
+          "txSubType": "WITHDRAW",
+          "blockchain": "tron",
+          "confirmedAt": null,
+          "environment": "mainnet",
+          "tokenSymbol": "USDT",
+          "tokenTicker": "USDT_TRX",
+          "totalAmount": {
+            "raw": "1",
+            "formatted": "19"
+          },
+          "confirmation": 0,
+          "tokenAddress": "TContract",
+          "idempotencyKey": "<uuid 49>"
+        },
+        "webhookMetaData": null,
+        "metaData": null,
+        "reconcileAttempts": 0,
+        "nextReconcileAt": "<time>",
+        "needsReview": true,
+        "reviewReason": "transaction-not-ours",
+        "reconcileNoBalanceLooks": 0,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>",
+        "cryptoWalletId": "<uuid 3>"
+      }
+    ],
+    "balances": [
+      {
+        "id": "<uuid 69>",
+        "ticker": "JST-tron",
+        "tokenName": "Just",
+        "tokenSymbol": "JST",
+        "chain": "tron",
+        "decimals": 6,
+        "isNative": false,
+        "contractAddress": "TContract",
+        "balance": "7",
+        "balanceAsOf": "<time>",
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>",
+        "cryptoWalletId": "<uuid 3>"
+      },
+      {
+        "id": "<uuid 70>",
+        "ticker": "USDT-tron",
+        "tokenName": "Tether",
+        "tokenSymbol": "USDT",
+        "chain": "tron",
+        "decimals": 6,
+        "isNative": false,
+        "contractAddress": "TContract",
+        "balance": "490.5",
+        "balanceAsOf": "<time>",
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>",
+        "cryptoWalletId": "<uuid 3>"
+      }
+    ],
+    "parked": [
+      {
+        "id": "<uuid 71>",
+        "provider": "openXSwitch",
+        "providerTransactionId": "<uuid 18>",
+        "providerReference": "0x2",
+        "txRef": null,
+        "amount": "500.5",
+        "amountSettled": null,
+        "currency": "USDT",
+        "paymentType": null,
+        "reason": "CHAIN_MISMATCH",
+        "status": "NEEDS_REVIEW",
+        "customerEmail": null,
+        "resolvedAt": null,
+        "resolvedBy": null,
+        "resolutionNote": null,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>"
+      },
+      {
+        "id": "<uuid 72>",
+        "provider": "openXSwitch",
+        "providerTransactionId": "<uuid 19>",
+        "providerReference": "0x3",
+        "txRef": null,
+        "amount": "500.5",
+        "amountSettled": null,
+        "currency": "USDT",
+        "paymentType": null,
+        "reason": "CHAIN_UNRESOLVED",
+        "status": "NEEDS_REVIEW",
+        "customerEmail": null,
+        "resolvedAt": null,
+        "resolvedBy": null,
+        "resolutionNote": null,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>"
+      },
+      {
+        "id": "<uuid 73>",
+        "provider": "openXSwitch",
+        "providerTransactionId": "<uuid 20>",
+        "providerReference": "0x4",
+        "txRef": null,
+        "amount": "500.5",
+        "amountSettled": null,
+        "currency": "USDT",
+        "paymentType": null,
+        "reason": "CHAIN_AMBIGUOUS",
+        "status": "NEEDS_REVIEW",
+        "customerEmail": null,
+        "resolvedAt": null,
+        "resolvedBy": null,
+        "resolutionNote": null,
+        "createdAt": "<time>",
+        "updatedAt": "<time>",
+        "userId": "<uuid 5>"
+      }
+    ]
+  }
+}
