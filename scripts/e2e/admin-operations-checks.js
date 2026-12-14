@@ -1,5 +1,6 @@
 'use strict';
 /** D-034 batch 2, docs-admin-design.md section 6: proposals, the review queue, identity checks, wallets, the dashboard. */
+const { randomUUID } = require('node:crypto');
 const { adminTools } = require('./admin-tools');
 
 const HOUR = 3_600_000;
@@ -15,6 +16,8 @@ async function adminOperationsLogicChecks({ check, dist }) {
   const fiat = (over) => ({ needsReview: true, reviewReason: 'no-record-refund-disabled', type: 'WITHDRAW', status: 'PROCESSING', method: 'BANK_TRANSFER', provider: 'flutterWave', ...over });
   check('a bank item goes back to the reconciler only in a state it scans', rules.fiatMayBeLookedAtAgain(fiat()) && ![{ needsReview: false }, { status: 'COMPLETED' }, { status: 'FAILED' }, { type: 'DEPOSIT' }, { reviewReason: 'paid-after-refund' }, { reviewReason: 'chain-mismatch' }, { reviewReason: 'toString' }, { reviewReason: null }].some((over) => rules.fiatMayBeLookedAtAgain(fiat(over))));
   check('an open withdrawal can be returned and never closed; an ended one the other way round', ['PENDING', 'PROCESSING'].every((status) => rules.fiatMayBeReturned(fiat({ status })) && !rules.fiatMayBeClosed(fiat({ status }))) && ['COMPLETED', 'FAILED', 'CANCELLED'].every((status) => !rules.fiatMayBeReturned(fiat({ status })) && rules.fiatMayBeClosed(fiat({ status }))) && !rules.fiatMayBeReturned(fiat({ method: 'MOBILE_MONEY' })));
+  const missing = (over) => ({ status: 'NEEDS_REVIEW', providerTransactionId: 'abc', ...over });
+  check('a missing deposit is looked at again only while it needs review, has an id, and the check is on', rules.missingDepositMayBeLookedAtAgain(missing(), true) && !rules.missingDepositMayBeLookedAtAgain(missing(), false) && !rules.missingDepositMayBeLookedAtAgain(missing({ providerTransactionId: 'unreadable:ff' }), true) && ['OPEN', 'CREDITED', 'FAILED', 'PARKED', 'NOT_OURS'].every((status) => !rules.missingDepositMayBeLookedAtAgain(missing({ status }), true)));
   const { unapprovableReasons } = dist('services/dojah/held-verifications.service');
   check('staff may settle a doubtful name or score, never an ID in use, a failed step or a reason we do not know', unapprovableReasons(['name_mismatch', 'liveness_missing', 'selfie_match_unreadable']).length === 0 && ['identity_in_use', 'liveness_failed', 'selfie_match_rejected', 'record_name_missing', 'toString', 'new_reason'].every((r) => unapprovableReasons(['name_mismatch', r]).length === 1));
 
@@ -27,7 +30,7 @@ async function adminOperationsLogicChecks({ check, dist }) {
 }
 
 async function adminOperationsChecks(h) {
-  const { api, check, prisma, dist, Prisma, signUpAndIn, resetLimits, withPatched, addPayoutAccount, deposit, flw, stubCharge, deliverCharge, balanceOf, barrier, reconciler, kycRecord, kycWebhook, kycProfile, setDojahEntity, waitFor, notifyEvents, PIN } = h;
+  const { api, check, prisma, dist, Prisma, signUpAndIn, resetLimits, withPatched, addPayoutAccount, deposit, flw, oxs, stubCharge, deliverCharge, balanceOf, barrier, reconciler, kycRecord, kycWebhook, kycProfile, setDojahEntity, waitFor, notifyEvents, PIN } = h;
   const { admin, get, call, is, said, lastLog, logs, makeAdmin, tokenOf, superRole } = await adminTools(h);
   const { PERMISSION_KEYS } = admin('access/permissions');
   const staff = async (...permissions) => { const who = await makeAdmin(permissions); return { ...who, token: await tokenOf(who) }; };
@@ -238,6 +241,92 @@ async function adminOperationsChecks(h) {
   const onCoins = [await act(`/reviews/CRYPTO/${coins.id}/look-again`, { reason: REASON }), ...(await Promise.all(['CREDIT_DEPOSIT', 'RETURN_WITHDRAWAL', 'CLOSE'].map((action) => act(`/reviews/CRYPTO/${coins.id}/proposals`, { action, reason: REASON }))))];
   check('no tool acts on crypto', same(coinItem.actions, []) && onCoins.every(conflict) && (await prisma.cryptoTransaction.findUnique({ where: { id: coins.id } })).needsReview, said(onCoins));
 
+  // --- Crypto deposits whose webhook never came ---------------------------------------------------------------------------
+  const { WalletDepositCheckService } = dist('modules/reconciliation/wallet-deposit-check.service');
+  const { WalletProviders } = dist('modules/crypto/wallets/wallet-providers.service');
+  const depositCheck = get(WalletDepositCheckService);
+  const company = get(WalletProviders).find('OPENXSWITCH');
+  const missingWallet = `ops-missing-${randomUUID()}`;
+  await prisma.cryptoWallet.create({ data: { refId: 'ops-missing', walletId: missingWallet, chain: 'tron', protocol: 'TRC20', address: `T${randomUUID().replace(/-/g, '')}`, userId: wale.userId } });
+  oxs.balances.push({ walletId: missingWallet, token: { symbol: 'USDT', blockchain: 'tron', decimals: 6 }, amount: { formatted: '900', raw: '1' }, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+  /** A deposit the check gave up on; `known`: the company now answers for it by id. */
+  const missingRow = async ({ known = false, ...over } = {}) => {
+    const id = `ops-dep-${randomUUID()}`;
+    const iso = new Date(Date.now() - 50 * HOUR).toISOString();
+    if (known) oxs.ledger.push({ id, refId: 'ops-missing', idempotencyKey: null, walletId: missingWallet, txType: 'incoming', status: 'success', tokenSymbol: 'USDT', tokenName: 'Tether', isNative: false, decimals: 6, blockchain: 'tron', amount: { formatted: '5', raw: '5000000' }, totalAmount: null, totalFee: null, txHash: `0x${randomUUID()}`, confirmation: '1', createdAt: iso, confirmedAt: iso });
+    return prisma.missingWalletDeposit.create({ data: { provider: 'OPENXSWITCH', accountRef: 'ops', providerTransactionId: id, status: 'NEEDS_REVIEW', listedAt: new Date(iso), lastResult: 'HTTP 500 for ada.lovelace@mail.test', attempts: 12, nextLookAt: new Date(Date.now() + 5 * HOUR), ...over } });
+  };
+  const missingNow = ({ id }) => prisma.missingWalletDeposit.findUnique({ where: { id } });
+  const creditedTimes = (row) => prisma.cryptoTransaction.count({ where: { providerTransactionId: row.providerTransactionId, status: 'success', userId: wale.userId } });
+  const askAgain = ({ id }, who = pat) => act(`/reviews/MISSING_DEPOSIT/${id}/look-again`, { reason: REASON }, who);
+  const emptyList = async () => ({ transactions: [], unreadable: [], next: null });
+  const checkDeposits = () => withPatched(company, 'listIncoming', emptyList, () => depositCheck.checkCompany(company, new Date()));
+  const factOf = (d, label) => d.facts.find((f) => f.label === label);
+
+  const lostDeposit = await missingRow({ known: true });
+  const nameless = await missingRow({ providerTransactionId: `unreadable:${'ab12'.repeat(8)}`, nextLookAt: null, listedAt: null, attempts: 0, lastResult: 'listed-unreadable-without-an-id' });
+  const [lostShown, namelessShown] = [dataOf(await see(`/reviews/MISSING_DEPOSIT/${lostDeposit.id}`)), dataOf(await see(`/reviews/MISSING_DEPOSIT/${nameless.id}`))];
+  check('a crypto deposit nobody could settle is in the queue with the company\'s id and no amount, coin or customer; what the company said is masked, and our code is the reason',
+    lostShown.source === 'MISSING_DEPOSIT' && lostShown.reason === 'deposit-not-settled' && same([lostShown.amount, lostShown.currency, lostShown.customer, lostShown.transaction], [null, null, null, null]) && lostShown.provider === 'OpenXSwitch' && lostShown.reference === lostDeposit.providerTransactionId && same(lostShown.actions, ['LOOK_AGAIN'])
+    && factOf(lostShown, 'Last look found').theirs.startsWith('HTTP 500') && !JSON.stringify(lostShown).includes('ada.lovelace@') && factOf(lostShown, 'Automatic checks so far').ours === '12' && factOf(lostShown, 'Next look').ours === lostDeposit.nextLookAt.toISOString() && factOf(lostShown, 'Listed').theirs === lostDeposit.listedAt.toISOString(), lostShown);
+  check('one listed without an id says so in words, and has no action', namelessShown.reference === 'No id' && !JSON.stringify(namelessShown).includes('ab12ab12') && same(namelessShown.actions, []) && factOf(namelessShown, 'Next look').ours === null && conflict(await askAgain(nameless)) && same(await missingNow(nameless), nameless), namelessShown);
+  const byHandToo = await Promise.all(['CREDIT_DEPOSIT', 'RETURN_WITHDRAWAL', 'CLOSE'].map((action) => act(`/reviews/MISSING_DEPOSIT/${lostDeposit.id}/proposals`, { action, reason: REASON })));
+  const viewer = await staff('reviews:view');
+  check('it cannot be credited or closed by hand, and only reviews:manage may ask for a look', byHandToo.every(conflict) && is(await askAgain(lostDeposit, viewer), 403, 'FORBIDDEN') && same(dataOf(await see(`/reviews/MISSING_DEPOSIT/${lostDeposit.id}`, viewer)).actions, []), said(byHandToo));
+  const keptOn = process.env.WALLET_DEPOSIT_CHECK_ENABLED;
+  process.env.WALLET_DEPOSIT_CHECK_ENABLED = 'false';
+  const whileOff = [dataOf(await see(`/reviews/MISSING_DEPOSIT/${lostDeposit.id}`)), await askAgain(lostDeposit)];
+  if (keptOn === undefined) delete process.env.WALLET_DEPOSIT_CHECK_ENABLED; else process.env.WALLET_DEPOSIT_CHECK_ENABLED = keptOn;
+  check('while the check is switched off it stays with people: nothing would look', same(whileOff[0].actions, []) && conflict(whileOff[1]) && (await missingNow(lostDeposit)).status === 'NEEDS_REVIEW', whileOff);
+
+  const asked0 = await askAgain(lostDeposit);
+  const dueNow = await missingNow(lostDeposit);
+  check('looking again makes it due now and open, its attempts back at 0, and is logged', asked0.status === 200 && dueNow.status === 'OPEN' && dueNow.attempts === 0 && dueNow.nextLookAt <= new Date() && dueNow.closedAt === null && (await logs({ action: 'review.looked_again', resourceId: lostDeposit.id })) === 1 && (await see(`/reviews/MISSING_DEPOSIT/${lostDeposit.id}`)).status === 404 && conflict(await askAgain(lostDeposit)), { asked0: asked0.body, dueNow });
+  await checkDeposits();
+  check('the check then credits it once, through the webhook\'s path', (await missingNow(lostDeposit)).status === 'CREDITED' && (await creditedTimes(lostDeposit)) === 1, await missingNow(lostDeposit));
+
+  // The check closes the row while the press waits for its lock.
+  const closing1 = await missingRow();
+  let letGo;
+  const held1 = new Promise((resolve) => { letGo = resolve; });
+  let holding;
+  const isHolding = new Promise((resolve) => { holding = resolve; });
+  const closer = prisma.$transaction(async (tx) => {
+    await tx.missingWalletDeposit.updateMany({ where: { id: closing1.id, closedAt: null }, data: { status: 'CREDITED', lastResult: 'already-credited', attempts: { increment: 1 }, nextLookAt: null, closedAt: new Date() } });
+    holding();
+    await held1;
+  }, { timeout: 20_000 });
+  await isHolding;
+  const pressed = askAgain(closing1);
+  const blocked = await waitFor(async () => (await prisma.$queryRaw`SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%missing_wallet_deposits%FOR UPDATE%' AND datname = current_database()`)[0].n > 0);
+  letGo();
+  await closer;
+  const tooLateToAsk = await pressed;
+  check('a look-again that waited for the check to close the row does not open it', Boolean(blocked) && conflict(tooLateToAsk) && (await missingNow(closing1)).status === 'CREDITED' && (await missingNow(closing1)).closedAt !== null && (await logs({ action: 'review.looked_again', resourceId: closing1.id })) === 0, said(tooLateToAsk));
+
+  // The press lands while the check is asking the company.
+  const during = async (known) => {
+    const row = await missingRow({ known, nextLookAt: new Date(Date.now() - 1000) });
+    const { look } = depositCheck;
+    let answer = null;
+    await withPatched(depositCheck, 'look', async (provider, current) => { try { return await look.call(depositCheck, provider, current); } finally { if (current.id === row.id) answer = await askAgain(row); } }, checkDeposits);
+    return { row, answer, now: await missingNow(row) };
+  };
+  const [unanswered2, answered2] = [await during(false), await during(true)];
+  check('one that lands while the check is asking keeps its look when the answer was no use', unanswered2.answer?.status === 200 && unanswered2.now.status === 'OPEN' && unanswered2.now.attempts === 0 && unanswered2.now.nextLookAt <= new Date(), unanswered2.now);
+  check('and the row still closes when the deposit was settled', answered2.answer?.status === 200 && answered2.now.status === 'CREDITED' && answered2.now.closedAt !== null && (await creditedTimes(answered2.row)) === 1, answered2.now);
+
+  const meetings = [];
+  for (let round = 0; round < 12; round += 1) {
+    const row = await missingRow({ known: true, nextLookAt: new Date(Date.now() - 1000) });
+    const [, pressedNow] = await Promise.all([checkDeposits(), new Promise((resolve) => setTimeout(resolve, round * 4)).then(() => askAgain(row))]);
+    await checkDeposits(); // whatever the order was, one more look ends it
+    meetings.push({ answer: pressedNow.status, status: (await missingNow(row)).status, credited: await creditedTimes(row) });
+  }
+  check('a press and the check at the same moment, twelve times: each deposit ends credited once, its row closed', meetings.every((m) => [200, 409].includes(m.answer) && m.status === 'CREDITED' && m.credited === 1), meetings);
+  await prisma.missingWalletDeposit.delete({ where: { id: unanswered2.row.id } });
+  const waitingDeposit = await missingRow(); // for the list, with the nameless one
+
   // --- The queue ------------------------------------------------------------------------------------------------------------
   const readAll = async (path, limit) => {
     const rows = [];
@@ -248,11 +337,13 @@ async function adminOperationsChecks(h) {
   const pages = await readAll('/reviews?', 1);
   const summary = dataOf(await see('/reviews/summary'));
   check('the queue is oldest first over all sources, and read one by one it is the same', whole.length >= 3 && whole.some((r) => r.source === 'CHARGE') && whole.every((r, n) => n === 0 || whole[n - 1].waitingSince <= r.waitingSince) && same(pages.map((r) => r.id), whole.map((r) => r.id)), whole.map((r) => [r.source, r.waitingSince]));
-  check('its counts are those of the list', summary.length === 5 && summary.every((s) => s.count === whole.filter((r) => r.source === s.source).length && s.oldestAt === (whole.find((r) => r.source === s.source)?.waitingSince ?? null)), summary);
+  check('its counts are those of the list', summary.length === 6 && summary.every((s) => s.count === whole.filter((r) => r.source === s.source).length && s.oldestAt === (whole.find((r) => r.source === s.source)?.waitingSince ?? null)), summary);
   const [byCoin, byReason, byCustomer] = await Promise.all(['currency=usdt', 'reason=UNKNOWN_CUSTOMER', `customerId=${ola.userId}`].map((q) => readAll(`/reviews?${q}&`, 100)));
   // A trade has two currencies: it is found by either, and shows its money side.
   const inUsdt = whole.filter((r) => r.source !== 'TRADE' && r.currency === 'USDT').length + (await prisma.cryptoTradeTransaction.count({ where: { needsReview: true, cryptoCurrency: 'USDT' } }));
   check('it is filtered by currency, reason and customer', byCoin.length === inUsdt && byCoin.every((r) => r.source === 'TRADE' || r.currency === 'USDT') && byCoin.some((r) => r.id === coins.id) && byReason.length > 0 && byReason.every((r) => r.reason === 'UNKNOWN_CUSTOMER') && byCustomer.length > 0 && byCustomer.every((r) => r.customer.id === ola.userId));
+  const [fromCompany, byItsReason, byOther] = [await readAll('/reviews?source=MISSING_DEPOSIT&', 1), await readAll('/reviews?reason=deposit-not-settled&', 100), await readAll('/reviews?source=MISSING_DEPOSIT&reason=UNKNOWN_CUSTOMER&', 100)];
+  check('missing deposits are a source of their own, found by their reason and by no currency or customer', [nameless.id, waitingDeposit.id].every((id) => fromCompany.some((r) => r.id === id) && whole.some((r) => r.id === id)) && fromCompany.length === (await prisma.missingWalletDeposit.count({ where: { status: 'NEEDS_REVIEW' } })) && same(byItsReason.map((r) => r.id), fromCompany.map((r) => r.id)) && byOther.length === 0 && ![...byCoin, ...byCustomer].some((r) => r.source === 'MISSING_DEPOSIT'), fromCompany);
   const chargeAgain = await act(`/reviews/CHARGE/${charge.id}/look-again`, { reason: REASON });
   check('a charge that never became final can be asked about again', chargeAgain.status === 200 && (await prisma.pendingCharge.findUnique({ where: { id: charge.id } })).status === 'OPEN', said(chargeAgain));
   await prisma.pendingCharge.delete({ where: { id: charge.id } });
@@ -362,6 +453,7 @@ async function adminOperationsChecks(h) {
   // Nothing here waits for a later section.
   await prisma.fiatTransaction.updateMany({ where: { userId: wale.userId, needsReview: true }, data: { needsReview: false, reviewReason: null } });
   await prisma.cryptoTransaction.delete({ where: { id: coins.id } });
+  await prisma.missingWalletDeposit.deleteMany({ where: { accountRef: 'ops' } });
 }
 
 module.exports = { adminOperationsLogicChecks, adminOperationsChecks };

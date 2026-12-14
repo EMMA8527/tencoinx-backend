@@ -28,6 +28,7 @@ import type {
   WalletTransaction,
 } from '../crypto/wallets/wallet-provider';
 import { WalletProviders } from '../crypto/wallets/wallet-providers.service';
+import { placeholderId } from './missing-deposit';
 import { reconcileBackoffMs } from './withdrawal-reconciler.service';
 
 const RUN_LOCK_KEY = 'wallet-deposits:check:lock';
@@ -359,7 +360,7 @@ export class WalletDepositCheckService {
             }
           : {
               ...common,
-              providerTransactionId: `unreadable:${fingerprint}`,
+              providerTransactionId: placeholderId(fingerprint),
               status: MissingDepositStatus.NEEDS_REVIEW,
               lastResult: 'listed-unreadable-without-an-id',
             },
@@ -586,7 +587,14 @@ export class WalletDepositCheckService {
         ? backoffMaxMs
         : reconcileBackoffMs(attempts, backoffBaseMs, backoffMaxMs);
     const { count } = await this.prisma.missingWalletDeposit.updateMany({
-      where: { id: row.id, closedAt: null },
+      // Only the row this look began with. If staff asked for another look meanwhile (AdminReviewsService.lookAgain), theirs
+      // stands: it is due now, with its attempts back at 0.
+      where: {
+        id: row.id,
+        closedAt: null,
+        status: row.status,
+        attempts: row.attempts,
+      },
       data: {
         ...(toAPerson ? { status: MissingDepositStatus.NEEDS_REVIEW } : {}),
         lastResult: verdict.result,
