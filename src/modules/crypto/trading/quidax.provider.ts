@@ -142,6 +142,10 @@ export class QuidaxProvider implements TradeProvider {
     return { kind: 'indicative', fiatAmount, cryptoAmount };
   }
 
+  assertReady(): Promise<void> {
+    return this.quidax.assertConfigured();
+  }
+
   async placeBuy(
     input: BuyOrderInput & { orderReference: string },
   ): Promise<PlacedBuy> {

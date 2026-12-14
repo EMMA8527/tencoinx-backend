@@ -134,6 +134,11 @@ export class QuidaxService {
 
   constructor(private readonly apiKeyService: ApiKeyService) {}
 
+  /** 503 when no key is configured, as every request would be. Sends nothing. */
+  async assertConfigured(): Promise<void> {
+    await this.getConfig();
+  }
+
   resolveNetwork(blockchain: string): QuidaxNetwork {
     const chain = knownChain(blockchain);
     if (!chain) {

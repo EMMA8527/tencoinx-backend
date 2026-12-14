@@ -48,6 +48,9 @@ export interface TradeProvider {
   /** Set by a provider whose buys can be paid by mobile money. */
   readonly mobileMoney?: MobileMoneyCharger;
 
+  /** 503 when nothing can be asked of the company now (no key configured). Asks it nothing. */
+  assertReady(): Promise<void>;
+
   /** Places the order and returns how the customer pays for it. Never takes money. */
   placeBuy(
     input: BuyOrderInput & { orderReference: string },
