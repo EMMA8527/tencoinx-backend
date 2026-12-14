@@ -5,6 +5,7 @@ import type { Queue } from 'bull';
 import { ensureQueueJob, JOBS, QUEUES } from '../../queue/bull-job';
 import {
   isSecurityEvent,
+  isSupportEvent,
   notificationDedupeKey,
   USER_NOTIFICATION_EVENT,
   type UserNotificationEvent,
@@ -58,6 +59,10 @@ function idsOnly(event: UserNotificationEvent): UserNotificationEvent {
   if (isSecurityEvent(event)) {
     const { kind, auditLogId } = event;
     return { kind, userId, auditLogId };
+  }
+  if (isSupportEvent(event)) {
+    const { kind, supportMessageId } = event;
+    return { kind, userId, supportMessageId };
   }
   const { kind, tradeId } = event;
   return { kind, userId, tradeId };

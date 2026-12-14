@@ -4,11 +4,13 @@ import {
   cryptoNotificationContent,
   fiatNotificationContent,
   securityNotificationContent,
+  supportReplyContent,
   tradeNotificationContent,
   type NotificationContent,
 } from './notification-content';
 import {
   isSecurityEvent,
+  isSupportEvent,
   notificationDedupeKey,
   type SecurityNotificationEvent,
   type SecurityNotificationKind,
@@ -92,7 +94,11 @@ export class NotificationDeliveryService {
     // Same rule as NotificationService.dispatch: transaction notifications follow the customer's switch (default on);
     // a security alert is always sent, whatever the switches say, push included.
     const alwaysSent = isSecurityEvent(event);
-    if (!alwaysSent && preferences?.transactionNotificationEnable === false) {
+    if (
+      !alwaysSent &&
+      !isSupportEvent(event) &&
+      preferences?.transactionNotificationEnable === false
+    ) {
       this.logger.debug(
         `Skipped ${event.kind} for user ${event.userId} (disabled in preferences)`,
       );
@@ -131,7 +137,13 @@ export class NotificationDeliveryService {
     const result = await this.push.sendToUser(event.userId, {
       title: content.push.title,
       body: content.push.body,
-      data: { event: event.kind, reference: content.metaData.reference ?? '' },
+      data: {
+        event: event.kind,
+        reference: content.metaData.reference ?? '',
+        ...(content.metaData.ticketId
+          ? { ticketId: content.metaData.ticketId }
+          : {}),
+      },
     });
     if (result.failed > 0 && result.sent === 0) {
       throw new PushTemporarilyFailedError(result.failed);
@@ -242,6 +254,18 @@ export class NotificationDeliveryService {
       return (
         record && securityNotificationContent(event.kind, record.createdAt)
       );
+    }
+
+    if (isSupportEvent(event)) {
+      const message = await this.prisma.supportMessage.findFirst({
+        where: {
+          id: event.supportMessageId,
+          adminId: { not: null },
+          ticket: { customerId: event.userId },
+        },
+        select: { ticket: { select: { id: true, number: true } } },
+      });
+      return message && supportReplyContent(message.ticket);
     }
 
     const trade = await this.prisma.cryptoTradeTransaction.findFirst({

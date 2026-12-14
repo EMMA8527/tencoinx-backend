@@ -35,6 +35,7 @@ import { PlatformSettingsModule } from './services/platform-settings/platform-se
 import { TradeableAssetModule } from './services/tradeable-asset/tradeable-asset.module';
 import { ExchangeRateModule } from './services/exchange-rate/exchange-rate.module';
 import { IdentityVaultModule } from './services/identity-vault/identity-vault.module';
+import { SupportModule } from './modules/support/support.module';
 import { MarketModule } from './modules/market/market.module';
 import { StorableTextPipe } from './common/pipes/storable-text.pipe';
 import { AdminModule } from './modules/admin/admin.module';
@@ -108,6 +109,7 @@ const MINUTE_MS = 60_000;
     PayModule,
     CryptoModule,
     MarketModule,
+    SupportModule,
     AdminModule,
   ],
   controllers: [AppController],

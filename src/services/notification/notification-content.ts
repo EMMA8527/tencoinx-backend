@@ -360,6 +360,29 @@ export function securityNotificationContent(
   }
 }
 
+/**
+ * Staff answered a support request. It names the ticket and says nothing of what was written. GENERAL and an `event` of its
+ * own: an app that does not know the event shows the words with a bell and opens nothing.
+ */
+export function supportReplyContent(ticket: {
+  id: string;
+  number: string;
+}): NotificationContent {
+  const title = 'We replied to your support request';
+  const body = `Open request ${ticket.number} in the app to read our answer.`;
+  return {
+    type: PayNotificationType.GENERAL,
+    title,
+    body,
+    metaData: {
+      event: 'support.replied',
+      reference: ticket.number,
+      ticketId: ticket.id,
+    },
+    push: sameForPush(title, body),
+  };
+}
+
 function payoutPlace({
   paymentMethod,
 }: Pick<CryptoTradeTransaction, 'paymentMethod'>): string {

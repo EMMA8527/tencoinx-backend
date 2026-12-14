@@ -2,6 +2,7 @@ import { Global, Logger, Module } from '@nestjs/common';
 import { BullModule } from '@nestjs/bull';
 import { queueConfig } from '../config/env.config';
 import { ReconciliationModule } from '../modules/reconciliation/reconciliation.module';
+import { SupportModule } from '../modules/support/support.module';
 import { ExchangeRateModule } from '../services/exchange-rate/exchange-rate.module';
 import { NotificationDeliveryModule } from '../services/notification/notification-delivery.module';
 import { YellowCardCatalogModule } from '../services/yellowcard-catalog/yellowcard-catalog.module';
@@ -104,6 +105,7 @@ if (!processorsEnabled) {
     SharedQueues,
     NotificationDeliveryModule,
     ReconciliationModule,
+    SupportModule,
     ExchangeRateModule,
     YellowCardCatalogModule,
   ],
