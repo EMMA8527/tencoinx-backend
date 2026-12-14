@@ -6,6 +6,7 @@ import {
 import { KycStatus, NotificationType, Prisma } from '@prisma/client';
 import axios, { type AxiosResponse } from 'axios';
 import { isUUID } from 'class-validator';
+import { createHash } from 'node:crypto';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { IdentityVault } from '../identity-vault/identity-vault.service';
 import { ApiKeyService } from '../api-key/api-key.service';
@@ -18,12 +19,23 @@ import {
 } from 'src/modules/kyc/constants/kyc.constants';
 import type { DojahVerificationRecord, DojahWebhook } from './dojah.types';
 import {
+  type ApprovedIdentity,
   assessVerification,
+  attemptFacts,
   extractVerificationRecord,
+  identityOfRecord,
+  idTypeOfRecord,
   type VerificationAssessment,
 } from './dojah-verification';
 
 type WebhookResult = { status: string; message: string };
+/** An approval is by our rules, or by two of our staff. */
+type RecordedAssessment =
+  | Exclude<VerificationAssessment, { outcome: 'approved' }>
+  | ApprovedIdentity;
+
+/** KycHistory.provider of a decision one of our staff made. */
+export const STAFF_PROVIDER = 'TENCOINX';
 
 /** What the customer sees while a person reviews their verification. Never says which check failed. */
 export const KYC_REVIEW_MESSAGE =
@@ -52,8 +64,8 @@ function selfieUrlOf(record: DojahVerificationRecord): string | null {
 }
 
 /** The history status each outcome is recorded under; review is PENDING with `outcome: 'review'` in its metadata. */
-function historyStatusOf(assessment: VerificationAssessment): KycStatus {
-  switch (assessment.outcome) {
+function historyStatusOf({ outcome }: RecordedAssessment): KycStatus {
+  switch (outcome) {
     case 'approved':
       return KycStatus.VERIFIED;
     case 'failed':
@@ -117,8 +129,10 @@ export class DojahService {
 
     const { result, assessment } = await this.prisma.$transaction(
       async (tx) => {
-        const locked = await tx.$queryRaw<{ identity_verified: boolean }[]>`
-        SELECT identity_verified FROM user_profiles WHERE user_id = ${user.id}::uuid FOR UPDATE`;
+        const locked = await tx.$queryRaw<
+          { identity_verified: boolean; is_under_review: boolean }[]
+        >`
+        SELECT identity_verified, is_under_review FROM user_profiles WHERE user_id = ${user.id}::uuid FOR UPDATE`;
         // B29 again, under the lock: a success that landed while we were asking Dojah wins.
         if (locked[0]?.identity_verified !== false) {
           return {
@@ -145,16 +159,6 @@ export class DojahService {
           },
           userReferenceId,
         );
-        const identityTier =
-          assessed.outcome === 'approved' && profile.fiatCurrencyConfigId
-            ? await tx.kycTierRule.findFirst({
-                where: {
-                  fiatCurrencyConfigId: profile.fiatCurrencyConfigId,
-                  level: 2,
-                },
-                select: { id: true },
-              })
-            : null;
         // B86: one ID, one verified account (AML). Checked under the identity's own lock, so two accounts verifying the
         // same ID at once take turns; the partial unique index on verified identities is the backstop.
         const assessment = await this.withIdentityUniqueness(
@@ -163,15 +167,38 @@ export class DojahService {
           assessed,
         );
 
+        const attempt = this.attemptDigest(record);
+        // D-034: a person refused this very attempt. Only a new one is judged again, whatever the rules would say now.
+        if (await this.wasRefusedByStaff(tx, user.id, attempt)) {
+          return {
+            assessment: null,
+            result: {
+              status: 'ignored',
+              message: 'This verification was already decided',
+            },
+          };
+        }
+
         const historyStatus = historyStatusOf(assessment);
         const latest = await tx.kycHistory.findFirst({
           where: { userId: user.id, provider: 'DOJAH' },
           orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
           select: { status: true, providerReferenceId: true, metaData: true },
         });
-        const latestOutcome = (latest?.metaData as { outcome?: unknown } | null)
-          ?.outcome;
+        const latestMeta = latest?.metaData as {
+          outcome?: unknown;
+          attempt?: unknown;
+        } | null;
+        const latestOutcome = latestMeta?.outcome;
+        // The last result is a review, and the customer is no longer under one: a refusal or a name correction ended it.
+        // The app gives Dojah the same reference every time, so only the attempt itself tells a replay of that result
+        // from a new attempt that is also held, which must reach the queue.
+        const newAttempt =
+          assessment.outcome === 'review' &&
+          !locked[0].is_under_review &&
+          (attempt === null || latestMeta?.attempt !== attempt);
         if (
+          !newAttempt &&
           latest &&
           latest.status === historyStatus &&
           latest.providerReferenceId === providerReferenceId &&
@@ -187,46 +214,16 @@ export class DojahService {
           };
         }
 
-        const message = this.customerMessage(assessment, providerMessage);
-        await tx.userProfile.update({
-          where: { userId: user.id },
-          data: this.profileUpdate(
-            user.id,
-            assessment,
-            message,
-            verificationUrl,
-            selfieUrlOf(record),
-            identityTier?.id ?? null,
-            now,
-          ),
+        await this.recordAssessment(tx, {
+          userId: user.id,
+          profile,
+          record,
+          reference: userReferenceId,
+          assessment,
+          providerMessage,
+          verificationUrl,
+          now,
         });
-
-        await tx.kycHistory.create({
-          data: {
-            userId: user.id,
-            status: historyStatus,
-            level: assessment.outcome === 'approved' ? 2 : profile.kycLevel,
-            provider: 'DOJAH',
-            verificationType:
-              assessment.outcome === 'approved'
-                ? assessment.identity.type
-                : null,
-            verificationStatus: recordText(record, 'verification_status'),
-            providerReferenceId,
-            message,
-            // Identifiers and reason codes only: the Dojah record holds ID numbers, photos and addresses.
-            metaData: {
-              referenceId: userReferenceId,
-              outcome: assessment.outcome,
-              verificationStatus: assessment.status || null,
-              ...(assessment.outcome === 'review'
-                ? { reviewReasons: assessment.reasons }
-                : {}),
-            },
-          },
-        });
-
-        await this.recordOutcome(tx, user.id, assessment, message, now);
         return {
           assessment,
           result: {
@@ -238,12 +235,183 @@ export class DojahService {
     );
 
     this.logger.log(
-      `Processed Dojah verification for user ${user.id}: ${assessment?.outcome ?? 'ignored, already verified'}` +
+      `Processed Dojah verification for user ${user.id}: ${assessment?.outcome ?? `ignored, ${result.message}`}` +
         (assessment?.outcome === 'review'
           ? ` (${assessment.reasons.join(', ')})`
           : ''),
     );
     return result;
+  }
+
+  /**
+   * Writes a decided verification: the profile, the history row, and what the customer is told. The one path for Dojah's
+   * webhook and for a held verification that two admins approve (HeldVerifications). The caller holds the profile row and,
+   * for an approval, has checked that no other account holds the ID (lockAndFindOtherHolder).
+   */
+  async recordAssessment(
+    tx: Prisma.TransactionClient,
+    {
+      userId,
+      profile,
+      record,
+      reference,
+      assessment,
+      providerMessage = null,
+      verificationUrl = recordText(record, 'verification_url'),
+      overridden,
+      now,
+    }: {
+      userId: string;
+      profile: { kycLevel: number; fiatCurrencyConfigId: string | null };
+      record: DojahVerificationRecord;
+      /** What the record was looked up by. */
+      reference: string;
+      assessment: RecordedAssessment;
+      providerMessage?: string | null;
+      verificationUrl?: string | null;
+      /** The review reasons our staff approved it in spite of. */
+      overridden?: readonly string[];
+      now: Date;
+    },
+  ): Promise<void> {
+    const identityTier =
+      assessment.outcome === 'approved' && profile.fiatCurrencyConfigId
+        ? await tx.kycTierRule.findFirst({
+            where: {
+              fiatCurrencyConfigId: profile.fiatCurrencyConfigId,
+              level: 2,
+            },
+            select: { id: true },
+          })
+        : null;
+    const message = this.customerMessage(assessment, providerMessage);
+    await tx.userProfile.update({
+      where: { userId },
+      data: this.profileUpdate(
+        userId,
+        assessment,
+        message,
+        verificationUrl,
+        selfieUrlOf(record),
+        identityTier?.id ?? null,
+        now,
+      ),
+    });
+
+    await tx.kycHistory.create({
+      data: {
+        userId,
+        status: historyStatusOf(assessment),
+        level: assessment.outcome === 'approved' ? 2 : profile.kycLevel,
+        provider: 'DOJAH',
+        verificationType:
+          assessment.outcome === 'approved' ? assessment.identity.type : null,
+        verificationStatus: recordText(record, 'verification_status'),
+        providerReferenceId: recordText(record, 'reference_id'),
+        message,
+        // Identifiers and reason codes only: the Dojah record holds ID numbers, photos and addresses.
+        metaData: {
+          referenceId: reference,
+          outcome: assessment.outcome,
+          verificationStatus: assessment.status || null,
+          idType: idTypeOfRecord(record),
+          attempt: this.attemptDigest(record),
+          ...(assessment.outcome === 'review'
+            ? { reviewReasons: assessment.reasons }
+            : {}),
+          ...(assessment.outcome === 'failed'
+            ? { failureReason: assessment.reason }
+            : {}),
+          ...(overridden ? { overridden: [...overridden] } : {}),
+        },
+      },
+    });
+
+    await this.recordOutcome(tx, userId, assessment, message, now);
+  }
+
+  /**
+   * A person refused a verification held for review (D-034): the customer may try again, and reads our own fixed words.
+   * `attempt` is the one that was refused (attemptDigest), which no later webhook may judge again. The history row is ours,
+   * not Dojah's: the latest DOJAH row stays what Dojah last said. The caller holds the profile row.
+   */
+  async recordStaffRefusal(
+    tx: Prisma.TransactionClient,
+    {
+      userId,
+      kycLevel,
+      attempt,
+      now,
+    }: {
+      userId: string;
+      kycLevel: number;
+      attempt: string | null;
+      now: Date;
+    },
+  ): Promise<void> {
+    const assessment = {
+      outcome: 'failed',
+      status: '',
+      reason: 'refused_by_staff',
+    } as const;
+    await tx.userProfile.update({
+      where: { userId },
+      data: this.profileUpdate(
+        userId,
+        assessment,
+        FAILED_MESSAGE,
+        null,
+        null,
+        null,
+        now,
+      ),
+    });
+    await tx.kycHistory.create({
+      data: {
+        userId,
+        status: KycStatus.FAILED,
+        level: kycLevel,
+        provider: STAFF_PROVIDER,
+        message: FAILED_MESSAGE,
+        metaData: {
+          outcome: 'failed',
+          failureReason: assessment.reason,
+          attempt,
+        },
+      },
+    });
+    await this.recordOutcome(tx, userId, assessment, FAILED_MESSAGE, now);
+  }
+
+  /**
+   * Two records with one digest are one attempt (attemptFacts). Safe to store: the ID number is in it as a keyed hash. Null
+   * for a record that says nothing yet, which is like every other such record.
+   */
+  attemptDigest(record: DojahVerificationRecord): string | null {
+    const identity = identityOfRecord(record);
+    const facts = [
+      identity && this.vault.fingerprint(identity.type, identity.number),
+      ...attemptFacts(record),
+    ];
+    if (facts.every((fact) => fact === null)) return null;
+    return createHash('sha256').update(JSON.stringify(facts)).digest('hex');
+  }
+
+  private async wasRefusedByStaff(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    attempt: string | null,
+  ): Promise<boolean> {
+    if (attempt === null) return false;
+    const refused = await tx.kycHistory.findFirst({
+      where: {
+        userId,
+        provider: STAFF_PROVIDER,
+        metaData: { path: ['attempt'], equals: attempt },
+      },
+      select: { id: true },
+    });
+    return refused !== null;
   }
 
   /**
@@ -273,7 +441,7 @@ export class DojahService {
   }
 
   private customerMessage(
-    assessment: VerificationAssessment,
+    assessment: RecordedAssessment,
     providerMessage: string | null,
   ): string {
     switch (assessment.outcome) {
@@ -290,7 +458,7 @@ export class DojahService {
 
   private profileUpdate(
     userId: string,
-    assessment: VerificationAssessment,
+    assessment: RecordedAssessment,
     message: string,
     verificationUrl: string | null,
     selfieUrl: string | null,
@@ -361,7 +529,7 @@ export class DojahService {
   private async recordOutcome(
     tx: Prisma.TransactionClient,
     userId: string,
-    assessment: VerificationAssessment,
+    assessment: RecordedAssessment,
     message: string,
     now: Date,
   ): Promise<void> {

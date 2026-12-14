@@ -56,12 +56,19 @@ import type {
   AdminCustomersQueryDto,
   ChangeCustomerStatusDto,
 } from './admin-customers.dto';
+import {
+  CHECK_PROVIDERS,
+  CHECK_SELECT,
+  readChecks,
+} from '../kyc/identity-checks';
 import { customerSearch } from './customer-search';
 
 const CUSTOMER_TIME = Prisma.sql`u.created_at`;
 const ACTIVITY_TIME = Prisma.sql`l.created_at`;
 const OPEN_STATUSES = [TransactionStatus.PENDING, TransactionStatus.PROCESSING];
 const MAX_SUBRECORDS = 100;
+/** Enough to reach the last failure past the reports of a check still going on. */
+const CHECKS_READ = 20;
 
 const ROW_SELECT = {
   id: true,
@@ -184,6 +191,7 @@ export class AdminCustomersService {
       where: { id },
       select: {
         ...ROW_SELECT,
+        uid: true,
         firstName: true,
         otherName: true,
         lastName: true,
@@ -198,6 +206,12 @@ export class AdminCustomersService {
             identityCountry: true,
             identityVerifiedAt: true,
           },
+        },
+        kycHistories: {
+          where: { provider: { in: CHECK_PROVIDERS } },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          take: CHECKS_READ,
+          select: CHECK_SELECT,
         },
         payoutAccounts: {
           where: { status: 'ACTIVE' },
@@ -221,6 +235,7 @@ export class AdminCustomersService {
     const newest = customer.devices.find((device) => !device.isFirstDevice);
     return {
       ...customerRow(customer, lastActive.get(id) ?? null),
+      customerNumber: customer.uid,
       displayName: formatUserName(customer) || null,
       phoneVerified: customer.phoneVerified,
       balances,
@@ -248,6 +263,9 @@ export class AdminCustomersService {
               verifiedAt: iso(profile.identityVerifiedAt),
             }
           : null,
+      lastFailedCheck: profile?.identityVerified
+        ? null
+        : lastFailedCheck(customer.kycHistories),
       holds: {
         newDeviceUntil: holdEnds(
           newest?.createdAt ?? null,
@@ -487,6 +505,12 @@ export class AdminCustomersService {
       return null;
     }
   }
+}
+
+/** B314: when the customer's last failed identity check ended, and why, in our codes. */
+function lastFailedCheck(rows: Parameters<typeof readChecks>[0]) {
+  const failed = readChecks(rows).find(({ outcome }) => outcome === 'FAILED');
+  return failed ? { at: failed.at, reasons: failed.reasons } : null;
 }
 
 function holdEnds(

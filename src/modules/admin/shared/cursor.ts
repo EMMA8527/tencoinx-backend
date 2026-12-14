@@ -49,7 +49,17 @@ export const afterCursor = (
     ? Prisma.sql`TRUE`
     : Prisma.sql`(${time}, ${id}) < (${cursor.at}::timestamptz, ${cursor.id}::uuid)`;
 
-/** The order every list is in: newest first; equal times by id, as Postgres compares uuids (their bytes, so their text). */
+/** The same for a queue, oldest first: the longest wait is at the top. */
+export const afterCursorOldestFirst = (
+  cursor: Cursor | null,
+  time: Prisma.Sql,
+  id: Prisma.Sql,
+): Prisma.Sql =>
+  cursor === null
+    ? Prisma.sql`TRUE`
+    : Prisma.sql`(${time}, ${id}) > (${cursor.at}::timestamptz, ${cursor.id}::uuid)`;
+
+/** The order of most lists: newest first; equal times by id, as Postgres compares uuids (their bytes, so their text). */
 export function newestFirst(a: Cursor, b: Cursor): number {
   if (a.at !== b.at) return a.at < b.at ? 1 : -1;
   if (a.id !== b.id) return a.id < b.id ? 1 : -1;
@@ -78,6 +88,17 @@ export function mergeNewestFirst<T extends Cursor>(
   limit: number,
 ): T[] {
   return lists.flat().sort(newestFirst).slice(0, limit);
+}
+
+/** The same for lists that are oldest first. */
+export function mergeOldestFirst<T extends Cursor>(
+  lists: readonly (readonly T[])[],
+  limit: number,
+): T[] {
+  return lists
+    .flat()
+    .sort((a, b) => newestFirst(b, a))
+    .slice(0, limit);
 }
 
 /** The records for `rows`, in their order. O(n). */

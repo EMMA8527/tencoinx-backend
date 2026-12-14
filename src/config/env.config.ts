@@ -192,6 +192,14 @@ function keyBytes(text: string): number {
     : 0;
 }
 
+/** Either name says so: a server that is production by one of them is production. */
+export function isProductionServer(): boolean {
+  return (
+    process.env.NODE_ENV === 'production' ||
+    process.env.APP_ENV === 'production'
+  );
+}
+
 /**
  * D-034. The admin API (`/api/admin`). It answers only calls that carry ADMIN_SERVER_KEY, which the admin's own server holds
  * (common/admin/admin-gate.ts). Without a key nothing under it can be reached; a production server refuses to start that
@@ -201,9 +209,7 @@ export function adminApiConfig(): {
   serverKey: string | null;
   allowedAddresses: readonly string[];
 } {
-  const production =
-    process.env.NODE_ENV === 'production' ||
-    process.env.APP_ENV === 'production';
+  const production = isProductionServer();
   const enabled = flagFromEnv('ADMIN_API_ENABLED', true);
   const key = process.env.ADMIN_SERVER_KEY?.trim() || null;
   if (enabled && key === null && production) {

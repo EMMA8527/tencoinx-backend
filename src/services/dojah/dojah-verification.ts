@@ -77,19 +77,22 @@ export type FailureReason =
   | 'verification_failed'
   | 'verification_abandoned'
   /** Dojah completed the verification and its answer was no. */
-  | 'verification_rejected';
+  | 'verification_rejected'
+  /** One of our staff looked at a result held for review, and refused it. */
+  | 'refused_by_staff';
+
+/** An identity that may be stored as the customer's. */
+export type ApprovedIdentity = {
+  outcome: 'approved';
+  status: string;
+  identity: VerifiedIdentity;
+};
 
 export type VerificationAssessment =
   | { outcome: 'in_progress'; status: string }
   | { outcome: 'failed'; status: string; reason: FailureReason }
   | { outcome: 'review'; status: string; reasons: ReviewReason[] }
-  | {
-      outcome: 'approved';
-      status: string;
-      identity: VerifiedIdentity;
-      selfieMatch: number;
-      liveness: number | null;
-    };
+  | (ApprovedIdentity & { selfieMatch: number; liveness: number | null });
 
 type JsonRecord = Record<string, unknown>;
 
@@ -270,6 +273,79 @@ export function namesCompatible(
   return 'match';
 }
 
+/** The name comes from the government record, else the ID document; never from user_data, which the app pre-fills. */
+function readRecordName(record: JsonRecord): {
+  parts: RecordName;
+  name: VerifiedName;
+} | null {
+  const parts =
+    nameFrom(governmentRecordFor(record, readIdentityId(record).type)) ??
+    nameFrom(asRecord(at(record, 'data', 'id', 'data', 'id_data')));
+  const name =
+    parts && verifiedNameFromParts(parts.first, parts.middle, parts.last);
+  return parts && name ? { parts, name } : null;
+}
+
+function isUsableIdNumber(number: string | null): number is string {
+  // B92: a "number" of punctuation alone names no ID, and would equal every other such one.
+  return (
+    number !== null &&
+    number.length <= MAX_ID_NUMBER_LENGTH &&
+    Boolean(comparableIdNumber(number))
+  );
+}
+
+/**
+ * The person a record names, whatever its checks say: null without an ID type, a usable number and a name. It proves
+ * nothing by itself. assessVerification says whether the checks passed.
+ */
+export function identityOfRecord(body: unknown): VerifiedIdentity | null {
+  const record = asRecord(body) ?? {};
+  const id = readIdentityId(record);
+  const named = readRecordName(record);
+  if (!id.type || !isUsableIdNumber(id.number) || !named) return null;
+  const idDocument = asRecord(at(record, 'data', 'id', 'data', 'id_data'));
+  const source = governmentRecordFor(record, id.type) ?? idDocument ?? {};
+  return {
+    type: id.type,
+    number: id.number,
+    name: named.name,
+    country: identityCountryOf(id.type, id.number, idDocument),
+    dob: firstText(source.date_of_birth, source.dob, source.birthdate),
+    phone: firstText(source.phone_number, source.telephoneno),
+  };
+}
+
+/** The kind of ID a record is about, e.g. "bvn". */
+export function idTypeOfRecord(body: unknown): string | null {
+  return readIdentityId(asRecord(body) ?? {}).type;
+}
+
+/**
+ * What tells one attempt of a customer from another. The app gives Dojah the customer's id as the reference every time, so
+ * the reference does not. The photo's address (without its signature, which changes with every fetch) and the scores do.
+ * Holds no ID number; the caller adds a keyed hash of it.
+ */
+export function attemptFacts(body: unknown): readonly unknown[] {
+  const record = asRecord(body) ?? {};
+  const selfie = at(record, 'data', 'selfie', 'data');
+  const government = asRecord(
+    governmentRecordFor(record, readIdentityId(record).type)
+      ?.selfie_verification,
+  );
+  const photo = firstText(record.selfie_url, at(selfie, 'selfie_url'));
+  return [
+    photo && photo.split(/[?#]/)[0],
+    at(selfie, 'match_score'),
+    at(selfie, 'confidence'),
+    at(selfie, 'match'),
+    government?.confidence_value,
+    at(selfie, 'liveness_check'),
+    at(selfie, 'liveness_score'),
+    at(selfie, 'liveness_probability'),
+  ].map((fact) => fact ?? null);
+}
+
 /** The selfie-to-ID match: every confidence Dojah sends must clear the threshold, and none may say "no match". */
 function assessSelfieMatch(
   record: JsonRecord,
@@ -381,14 +457,7 @@ export function assessVerification(
 
   const id = readIdentityId(record);
   if (!id.type) reasons.push('id_type_missing');
-  // B92: a "number" of punctuation alone names no ID, and would equal every other such one.
-  if (
-    !id.number ||
-    id.number.length > MAX_ID_NUMBER_LENGTH ||
-    !comparableIdNumber(id.number)
-  ) {
-    reasons.push('id_number_missing');
-  }
+  if (!isUsableIdNumber(id.number)) reasons.push('id_number_missing');
   if (at(record, 'data', 'id', 'status') === false) {
     reasons.push('id_step_failed');
   }
@@ -406,53 +475,18 @@ export function assessVerification(
   );
   const liveness = assessLiveness(record, thresholds.liveness, reasons);
 
-  // The name comes from the government record, else the ID document; never from user_data, which the app pre-fills.
-  const recordName =
-    nameFrom(governmentRecord) ??
-    nameFrom(asRecord(at(record, 'data', 'id', 'data', 'id_data')));
-  const verifiedName = recordName
-    ? verifiedNameFromParts(
-        recordName.first,
-        recordName.middle,
-        recordName.last,
-      )
-    : null;
-  if (!recordName || !verifiedName) {
+  const named = readRecordName(record);
+  if (!named) {
     reasons.push('record_name_missing');
   } else {
-    const names = namesCompatible(profile, recordName);
+    const names = namesCompatible(profile, named.parts);
     if (names === 'profile_too_short') reasons.push('profile_name_too_short');
     if (names === 'mismatch') reasons.push('name_mismatch');
   }
 
-  if (
-    reasons.length > 0 ||
-    selfieMatch === null ||
-    !verifiedName ||
-    !id.type ||
-    !id.number
-  ) {
+  const identity = identityOfRecord(record);
+  if (reasons.length > 0 || selfieMatch === null || !identity) {
     return { outcome: 'review', status, reasons };
   }
-
-  const idDocument = asRecord(at(record, 'data', 'id', 'data', 'id_data'));
-  const identitySource = governmentRecord ?? idDocument ?? {};
-  return {
-    outcome: 'approved',
-    status,
-    selfieMatch,
-    liveness,
-    identity: {
-      type: id.type,
-      number: id.number,
-      name: verifiedName,
-      country: identityCountryOf(id.type, id.number, idDocument),
-      dob: firstText(
-        identitySource.date_of_birth,
-        identitySource.dob,
-        identitySource.birthdate,
-      ),
-      phone: firstText(identitySource.phone_number, identitySource.telephoneno),
-    },
-  };
+  return { outcome: 'approved', status, selfieMatch, liveness, identity };
 }

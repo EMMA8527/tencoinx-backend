@@ -1,0 +1,145 @@
+import {
+  type FiatTransaction,
+  type PendingCharge,
+  PendingChargeStatus,
+  TransactionMethod,
+  TransactionStatus,
+  TransactionType,
+  type UnmatchedDeposit,
+  type UnmatchedDepositReason,
+  UnmatchedDepositStatus,
+} from '@prisma/client';
+import type { ReviewReason } from '../../reconciliation/review';
+import { FLUTTERWAVE } from '../../webhook/charge-deposit';
+
+/**
+ * What staff may do with an item in the review queue (docs-admin-design.md, section 6). Pure. Two questions decide: which
+ * state the row is in (these functions, also asked again under its lock), and whether its reason has a tool at all (the
+ * tables, which the compiler keeps complete).
+ */
+
+export const REVIEW_SOURCES = [
+  'FIAT',
+  'CRYPTO',
+  'TRADE',
+  'UNMATCHED_DEPOSIT',
+  'CHARGE',
+] as const;
+export type ReviewSource = (typeof REVIEW_SOURCES)[number];
+export const REVIEW_PROPOSALS = [
+  'CREDIT_DEPOSIT',
+  'RETURN_WITHDRAWAL',
+  'CLOSE',
+] as const;
+export type ReviewProposal = (typeof REVIEW_PROPOSALS)[number];
+export type ReviewAction = 'LOOK_AGAIN' | ReviewProposal;
+
+/**
+ * For each reason a transaction or a charge is set aside: whether the reconciler may be asked to look at it again.
+ * - `again`: an open bank withdrawal or charge. The reconciler asks Flutterwave and settles it by its own rules, or sets it
+ *   aside once more.
+ * - `final`: the withdrawal has ended, and nothing scans it. Looking again would only hide it.
+ * - `crypto`: no tool acts on crypto yet (D-037).
+ */
+const LOOK_AGAIN: Record<ReviewReason, 'again' | 'final' | 'crypto'> = {
+  'no-record-not-a-bank-transfer': 'again',
+  'no-record-refund-disabled': 'again',
+  // Bank withdrawals and OpenXSwitch withdrawals share these two; the row's source tells them apart.
+  'provider-account-unknown': 'again',
+  'provider-account-changed': 'again',
+  // Also set on mobile money buys.
+  'amount-or-currency-mismatch': 'again',
+  'transfer-id-points-at-another-reference': 'again',
+  // Also set on trades; a charge is the only one of the three that is not crypto.
+  'still-open-after-max-attempts': 'again',
+  'paid-after-refund': 'final',
+  'transaction-not-ours': 'crypto',
+  'unknown-provider-status': 'crypto',
+  'no-balance-after-max-looks': 'crypto',
+  'provider-needs-attention': 'crypto',
+  'provider-status-unrecognised': 'crypto',
+  'provider-record-mismatch': 'crypto',
+  'conflicting-final-status': 'crypto',
+  'buy-paid-after-closed': 'crypto',
+  'chain-mismatch': 'crypto',
+  'record-conflict': 'crypto',
+  'sale-failed-after-send': 'crypto',
+  'sale-send-conflict': 'crypto',
+  'sale-sent-after-failed': 'crypto',
+  'provider-not-registered': 'crypto',
+};
+
+/**
+ * Whether a parked bank deposit can be credited. The credit path's own rules decide (planChargeCredit): `maybe` means its
+ * answer can have changed since the deposit was parked. `never`: it cannot, so it is not offered.
+ */
+const CREDITABLE: Record<UnmatchedDepositReason, 'maybe' | 'never'> = {
+  UNKNOWN_CUSTOMER: 'maybe',
+  CURRENCY_MISMATCH: 'maybe',
+  SETTLED_AMOUNT_MISSING: 'maybe',
+  SETTLED_AMOUNT_INVALID: 'maybe',
+  AMOUNT_PRECISION: 'maybe',
+  // How the money came does not change, and a closed account has no wallet to credit. It has to go back to the payer.
+  UNSUPPORTED_PAYMENT_TYPE: 'never',
+  ACCOUNT_CLOSED: 'never',
+  // OpenXSwitch.
+  CHAIN_MISMATCH: 'never',
+  CHAIN_AMBIGUOUS: 'never',
+  CHAIN_UNRESOLVED: 'never',
+  RECORD_CONFLICT: 'never',
+  // In a wallet already.
+  SETTLED_CONFLICT: 'never',
+};
+
+export const OPEN_STATUSES: TransactionStatus[] = [
+  TransactionStatus.PENDING,
+  TransactionStatus.PROCESSING,
+];
+const isOpen = (status: TransactionStatus) => OPEN_STATUSES.includes(status);
+
+const mayLookAgain = (reason: string | null): boolean =>
+  reason !== null &&
+  Object.hasOwn(LOOK_AGAIN, reason) &&
+  LOOK_AGAIN[reason as ReviewReason] === 'again';
+
+type FiatState = Pick<
+  FiatTransaction,
+  'needsReview' | 'reviewReason' | 'type' | 'status' | 'method' | 'provider'
+>;
+
+/** Only a row the reconciler scans once the flag is off: an open withdrawal. */
+export const fiatMayBeLookedAtAgain = (row: FiatState): boolean =>
+  row.needsReview &&
+  row.type === TransactionType.WITHDRAW &&
+  isOpen(row.status) &&
+  mayLookAgain(row.reviewReason);
+
+/** Bank withdrawals still holding the customer's money. Whether Flutterwave allows it is asked when it is proposed. */
+export const fiatMayBeReturned = (row: FiatState): boolean =>
+  row.needsReview &&
+  row.type === TransactionType.WITHDRAW &&
+  isOpen(row.status) &&
+  row.method === TransactionMethod.BANK_TRANSFER &&
+  row.provider === FLUTTERWAVE;
+
+/** Ended, so the customer's money is where its status says. An open one still holds it. */
+export const fiatMayBeClosed = (row: FiatState): boolean =>
+  row.needsReview && !isOpen(row.status);
+
+export const chargeMayBeLookedAtAgain = (
+  row: Pick<PendingCharge, 'status' | 'provider' | 'reviewReason'>,
+): boolean =>
+  row.status === PendingChargeStatus.NEEDS_REVIEW &&
+  row.provider === FLUTTERWAVE &&
+  mayLookAgain(row.reviewReason);
+
+export const depositMayBeCredited = (
+  row: Pick<
+    UnmatchedDeposit,
+    'status' | 'provider' | 'reason' | 'providerTransactionId'
+  >,
+): boolean =>
+  row.status === UnmatchedDepositStatus.NEEDS_REVIEW &&
+  row.provider === FLUTTERWAVE &&
+  CREDITABLE[row.reason] === 'maybe' &&
+  /^[1-9]\d{0,15}$/.test(row.providerTransactionId);

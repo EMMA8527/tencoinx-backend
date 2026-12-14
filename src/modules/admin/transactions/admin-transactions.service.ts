@@ -72,6 +72,8 @@ type Related = {
 };
 type Detail = {
   networkFee: string | null;
+  /** What networkFee is in (B313). */
+  networkFeeCurrency: string | null;
   counterparty: string | null;
   txHash: string | null;
   explorerUrl: string | null;
@@ -134,7 +136,12 @@ export class AdminTransactionsService {
         `the period can be at most ${SUMMARY_MAX_DAYS} days`,
       ]);
     }
-    const period = allOf(within(TIME, { from, before }));
+    return { byKind: await this.totals({ from, before }) };
+  }
+
+  /** What was created in a period, per kind and currency, from one pass over each table's created_at index. */
+  async totals(period: { from: Date; before: Date }) {
+    const created = allOf(within(TIME, period));
     const rows = await this.prisma.$queryRaw<
       {
         kind: TransactionKind;
@@ -151,25 +158,23 @@ export class AdminTransactionsService {
         count(*) FILTER (WHERE status IN ('FAILED', 'CANCELLED'))::int AS failed
       FROM (
         SELECT 'FIAT' AS kind, t.currency, t.amount, t.status::text AS status
-        FROM fiat_transactions t WHERE ${period}
+        FROM fiat_transactions t WHERE ${created}
         UNION ALL
         SELECT 'CRYPTO', t.token_symbol, t.amount,
           CASE t.status WHEN 'success' THEN 'COMPLETED' WHEN 'failed' THEN 'FAILED' WHEN 'pending' THEN 'PENDING' END
-        FROM crypto_transactions t WHERE ${period}
+        FROM crypto_transactions t WHERE ${created}
         UNION ALL
         SELECT 'TRADE',
           CASE t.type WHEN 'SELL_CRYPTO' THEN t.crypto_currency ELSE t.fiat_currency END,
           CASE t.type WHEN 'SELL_CRYPTO' THEN t.crypto_amount ELSE t.fiat_amount END,
           t.status::text
-        FROM crypto_trade_transactions t WHERE ${period}
+        FROM crypto_trade_transactions t WHERE ${created}
       ) all_kinds
       GROUP BY kind, currency ORDER BY kind, currency`;
-    return {
-      byKind: rows.map((row) => ({
-        ...row,
-        total: decimalString(row.total, row.kind === 'FIAT' ? 2 : 0),
-      })),
-    };
+    return rows.map((row) => ({
+      ...row,
+      total: decimalString(row.total, row.kind === 'FIAT' ? 2 : 0),
+    }));
   }
 
   async get(
@@ -257,6 +262,7 @@ export class AdminTransactionsService {
     const end = ends[row.status];
     return {
       networkFee: null,
+      networkFeeCurrency: null,
       counterparty: row.counterparty
         ? (row.counterparty.username ?? row.counterparty.fullName)
         : row.counterpartyLabel
@@ -298,6 +304,7 @@ export class AdminTransactionsService {
     });
     return {
       networkFee: row.networkFee && decimalString(row.networkFee),
+      networkFeeCurrency: row.networkFee && row.tokenSymbol,
       counterparty: maskAddress(
         row.type === TransactionType.DEPOSIT ? row.fromAddress : row.toAddress,
       ),
@@ -350,6 +357,7 @@ export class AdminTransactionsService {
     const charged = row.mobileMoneyCharge?.startedAt;
     return {
       networkFee: decimalString(row.networkFee),
+      networkFeeCurrency: row.cryptoCurrency,
       counterparty: row.payoutAccount
         ? `${row.payoutAccount.bankName} ${maskAccount(row.payoutAccount.accountNumber)}`
         : maskAddress(row.walletAddress),

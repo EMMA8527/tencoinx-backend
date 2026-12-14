@@ -70,13 +70,15 @@ export class AdminGuard implements CanActivate {
     if (
       !access ||
       (access.kind === 'permission' &&
-        !holds(actor.permissions, access.permission))
+        !access.permissions.some((one) => holds(actor.permissions, one)))
     ) {
       await this.refused(
         actor,
         client,
         route,
-        access ? `needs ${access.permission}` : 'no declared permission',
+        access
+          ? `needs ${access.permissions.join(' or ')}`
+          : 'no declared permission',
       );
       throw forbidden();
     }
