@@ -93,7 +93,7 @@ async function adminLogicChecks({ check, dist, prisma, app }) {
   // --- Passwords and recovery codes -----------------------------------------------------------------------------------
   const { assertStrongPassword } = admin('auth/password-policy');
   const about = { email: 'adaobi@tencoinx.test', name: 'Ada Obi' };
-  const weak = ['short1!', 'aaaaaaaaaaaaaaaa', 'adaobi-adaobi1', 'Password123456', 'tencoinx2026!', 'x'.repeat(129)];
+  const weak = ['mypassword1234', 'short1!', 'aaaaaaaaaaaaaaaa', 'adaobi-adaobi1', 'Password123456', 'tencoinx2026!', 'x'.repeat(129)];
   check('weak passwords are refused, a long phrase is not', weak.every((p) => threw(() => assertStrongPassword(p, about))) && !threw(() => assertStrongPassword('correct horse battery staple', about)), weak.filter((p) => !threw(() => assertStrongPassword(p, about))));
   const { newRecoveryCodes, recoveryCodeHash } = admin('auth/recovery-codes');
   const { codes, hashes } = newRecoveryCodes();
