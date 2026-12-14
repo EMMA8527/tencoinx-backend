@@ -93,7 +93,7 @@ async function adminLogicChecks({ check, dist, prisma, app }) {
   // --- Passwords and recovery codes -----------------------------------------------------------------------------------
   const { assertStrongPassword } = admin('auth/password-policy');
   const about = { email: 'adaobi@tencoinx.test', name: 'Ada Obi' };
-  const weak = ['short1!', 'aaaaaaaaaaaaaaaa', 'adaobi-adaobi1', 'Password123456', 'tencoinx2026!', 'x'.repeat(129)];
+  const weak = ['mypassword1234', 'short1!', 'aaaaaaaaaaaaaaaa', 'adaobi-adaobi1', 'Password123456', 'tencoinx2026!', 'x'.repeat(129)];
   check('weak passwords are refused, a long phrase is not', weak.every((p) => threw(() => assertStrongPassword(p, about))) && !threw(() => assertStrongPassword('correct horse battery staple', about)), weak.filter((p) => !threw(() => assertStrongPassword(p, about))));
   const { newRecoveryCodes, recoveryCodeHash } = admin('auth/recovery-codes');
   const { codes, hashes } = newRecoveryCodes();
@@ -584,7 +584,7 @@ async function adminChecks(h) {
     check('a change that cannot be logged does not happen', failing.status === 500 && (await prisma.adminUser.findUnique({ where: { id: helper.id } })).status === 'ACTIVE', failing.status);
     const auditor = await tokenOf(await makeAdmin(['audit:view']));
     const auditList = (query) => call('GET', `/audit-logs?${query}`, { token: auditor });
-    const readAll = async (route, token, limit) => { const rows = []; let cursor = null; let pages = 0; do { const r = await call('GET', `${route}${route.includes('?') ? '&' : '?'}limit=${limit}${cursor ? `&cursor=${cursor}` : ''}`, { token }); if (r.status !== 200) throw new Error(JSON.stringify(r.body)); rows.push(...r.body.data); cursor = r.body.nextCursor; pages += 1; } while (cursor && pages < 400); return { rows, pages }; };
+    const readAll = async (route, token, limit) => { const rows = []; let cursor = null; let pages = 0; do { const r = await call('GET', `${route}${route.includes('?') ? '&' : '?'}limit=${limit}${cursor ? `&cursor=${cursor}` : ''}`, { token }); if (r.status !== 200) throw new Error(JSON.stringify(r.body)); rows.push(...r.body.data); cursor = r.body.nextCursor; pages += 1; if (pages > 5000) throw new Error(`${route}: the list never ends`); } while (cursor); return { rows, pages }; };
     const byLead = await readAll(`/audit-logs?adminId=${lead.id}`, auditor, 3);
     const expectedLead = await prisma.adminAuditLog.findMany({ where: { adminId: lead.id }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { id: true } });
     const filtered = [await auditList('result=denied&limit=100'), await auditList('action=staff.disabled'), await auditList('resource=role&limit=100'), await auditList('search=%25'), await auditList('search=Left%20the%20company'), await auditList('from=2027-01-01'), await auditList('from=2026-12-02&to=2026-12-01'), await auditList('from=2026-12-01T10:00:00')];

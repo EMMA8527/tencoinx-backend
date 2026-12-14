@@ -3,6 +3,8 @@ import { BadRequestException } from '@nestjs/common';
 export const PASSWORD_MIN = 12;
 export const PASSWORD_MAX = 128;
 const MIN_DIFFERENT = 6;
+/** "mypassword1234" leaves "my1234": different enough, and still the first thing to guess. */
+const MIN_LEFT = 8;
 const COMMON = [
   'password',
   'tencoin',
@@ -28,6 +30,7 @@ export function assertStrongPassword(
   if (
     password.length < PASSWORD_MIN ||
     password.length > PASSWORD_MAX ||
+    rest.length < MIN_LEFT ||
     new Set(rest).size < MIN_DIFFERENT
   ) {
     throw new BadRequestException([
