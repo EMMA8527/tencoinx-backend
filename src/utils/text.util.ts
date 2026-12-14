@@ -113,3 +113,14 @@ function errorText(value: unknown): string {
   }
   return 'no message';
 }
+
+/**
+ * A path or URL without the secret of an admin's invitation link (GET /admin/auth/invitations/:token), the one token this
+ * API takes in a path: whoever holds it can take up the invitation, so no log or error report may keep it.
+ */
+export function withoutLinkSecret(path: string): string {
+  return path.replace(
+    /(\/invitations\/)(?!accept(?:$|[/?#]))[^/?#\s]+/gi,
+    '$1:token',
+  );
+}

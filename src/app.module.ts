@@ -37,6 +37,7 @@ import { ExchangeRateModule } from './services/exchange-rate/exchange-rate.modul
 import { IdentityVaultModule } from './services/identity-vault/identity-vault.module';
 import { MarketModule } from './modules/market/market.module';
 import { StorableTextPipe } from './common/pipes/storable-text.pipe';
+import { AdminModule } from './modules/admin/admin.module';
 import { AppController } from './app.controller';
 
 const MINUTE_MS = 60_000;
@@ -107,6 +108,7 @@ const MINUTE_MS = 60_000;
     PayModule,
     CryptoModule,
     MarketModule,
+    AdminModule,
   ],
   controllers: [AppController],
   providers: [

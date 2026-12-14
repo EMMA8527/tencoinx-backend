@@ -1,7 +1,13 @@
 import { Injectable, Logger } from '@nestjs/common';
 import nodemailer, { type Transporter } from 'nodemailer';
 import { redactForLog } from '../../utils/text.util';
-import { MAIL_FROM, SMTP_HOST, SMTP_PASSWORD, SMTP_PORT, SMTP_USER } from 'src/common/constants/general';
+import {
+  MAIL_FROM,
+  SMTP_HOST,
+  SMTP_PASSWORD,
+  SMTP_PORT,
+  SMTP_USER,
+} from 'src/common/constants/general';
 
 @Injectable()
 export class MailService {
@@ -62,23 +68,60 @@ export class MailService {
     await this.sendEmail(email, subject, text, 'sign-in');
   }
 
+  /** D-034. The link works once and carries a secret, so it is in the email and nowhere else. False: email is not set up. */
+  async sendAdminLink(
+    email: string,
+    displayName: string,
+    link: {
+      kind: 'invitation' | 'password reset';
+      url: string;
+      expiresIn: string;
+    },
+  ): Promise<boolean> {
+    const invitation = link.kind === 'invitation';
+    const text = [
+      `Hi ${displayName},`,
+      '',
+      invitation
+        ? 'You have been invited to the TenCoinX admin. Choose your password here:'
+        : 'Choose a new password for the TenCoinX admin here:',
+      link.url,
+      '',
+      `The link works once and expires in ${link.expiresIn}.`,
+      invitation
+        ? 'If you did not expect this, do not open the link.'
+        : 'If you did not ask for this, ignore this email and tell your team: your password has not changed.',
+    ].join('\n');
+    return this.sendEmail(
+      email,
+      invitation
+        ? 'Your invitation to the TenCoinX admin'
+        : 'Reset your TenCoinX admin password',
+      text,
+      `admin ${link.kind}`,
+    );
+  }
+
+  /** False when email is not set up, so nothing was sent. Throws when sending failed. */
   private async sendEmail(
     to: string,
     subject: string,
     text: string,
     purpose: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const from = MAIL_FROM;
     const transporter = this.getSmtpTransporter();
 
     if (transporter && from) {
       try {
         await transporter.sendMail({ from, to, subject, text });
-        return;
+        return true;
       } catch (error) {
         const message =
           error instanceof Error ? error.message : 'unknown SMTP error';
-        this.logger.error(`failed to send ${purpose} email: ${redactForLog(message)}`);
+        this.logger.error(
+          `failed to send ${purpose} email: ${redactForLog(message)}`,
+        );
         throw new Error(`could not send ${purpose} code`);
       }
     }
@@ -86,6 +129,7 @@ export class MailService {
     this.logger.warn(
       `[dev mail] ${purpose} code was not sent (configure SMTP_* and MAIL_FROM to send via Mailtrap)`,
     );
+    return false;
 
     /*
     // Resend API (disabled — using Mailtrap SMTP instead)

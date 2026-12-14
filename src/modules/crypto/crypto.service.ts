@@ -107,6 +107,7 @@ import {
 } from 'src/utils/decimal.util';
 import { containsIgnoreCase, equalsIgnoreCase } from 'src/utils/query.util';
 import { bestEffort } from 'src/utils/best-effort.util';
+import { assertAccountActive } from '../../utils/row-locks.util';
 import { generateReference } from 'src/utils/money.util';
 import { redactForLog } from 'src/utils/text.util';
 import {
@@ -805,6 +806,7 @@ export class CryptoService {
     try {
       return await this.prisma.$transaction(async (tx) => {
         await lockCryptoWallet(tx, wallet.id);
+        await assertAccountActive(tx, userId);
 
         const duplicate = await tx.cryptoTransaction.findUnique({
           where: { userId_idempotencyKey: { userId, idempotencyKey } },
@@ -1431,6 +1433,7 @@ export class CryptoService {
       newTradeData,
       async (tx) => {
         await lockFiatWallets(tx, [{ userId, currency }]);
+        await assertAccountActive(tx, userId);
         // A twin request with this key committed first: let the insert collide and replay it, not count it twice.
         const twin = await tx.cryptoTradeTransaction.findUnique({
           where: { transactionGroupReference: idempotencyReference },

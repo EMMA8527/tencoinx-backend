@@ -3,7 +3,8 @@ import { Reflector } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import helmet from 'helmet';
 import { HttpExceptionFilter } from './common/filters/http-exception.filter';
-import { trustProxyHops } from './config/env.config';
+import { ADMIN_API_PATH, adminGate } from './common/admin/admin-gate';
+import { adminApiConfig, trustProxyHops } from './config/env.config';
 
 /**
  * Everything the running API applies to requests. main.ts and the end-to-end check (scripts/e2e) both call this, so the
@@ -16,6 +17,9 @@ export function configureApp(app: NestExpressApplication): void {
   if (hops > 0) app.set('trust proxy', hops);
 
   app.use(helmet());
+  // Before CORS, body parsing and every guard. Mounted by Express's own path matching, the same the routes use, so no
+  // spelling of the path that reaches a route gets past it.
+  app.use(ADMIN_API_PATH, adminGate(adminApiConfig().serverKey));
   app.enableCors({
     origin: process.env.CORS_ORIGIN?.split(',') ?? [
       'http://localhost:3001',

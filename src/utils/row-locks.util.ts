@@ -99,6 +99,23 @@ export async function lockAccountState(
 }
 
 /**
+ * D-034: for a transaction that takes money out of an account, after its wallet locks (step 8, where `users` is read FOR
+ * SHARE): refuses, with AuthGuard's own 401, an account that was frozen, suspended or deleted since the request passed
+ * AuthGuard. A freeze waits for this lock: it either came first, and nothing leaves, or comes after the money was recorded.
+ * O(1), the primary key.
+ */
+export async function assertAccountActive(
+  tx: Prisma.TransactionClient,
+  userId: string,
+): Promise<void> {
+  const active = await tx.$queryRaw<{ id: string }[]>`
+    SELECT id FROM users
+    WHERE id = ${userId}::uuid AND deleted_at IS NULL AND account_status = 'ACTIVE'
+    FOR SHARE`;
+  if (active.length === 0) throw new UnauthorizedException();
+}
+
+/**
  * Step 5: the customer's active sessions (one device's when `deviceId` is given), in ascending id, before they are
  * revoked. O(k log k) for k sessions, index (user_id, status).
  */

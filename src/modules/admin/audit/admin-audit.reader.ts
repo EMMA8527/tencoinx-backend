@@ -1,0 +1,95 @@
+import { Injectable } from '@nestjs/common';
+import { type AdminAuditLog, Prisma } from '@prisma/client';
+import { PrismaService } from '../../../prisma/prisma.service';
+import {
+  afterCursor,
+  type Cursor,
+  cursorTime,
+  decodeCursor,
+  inOrderOf,
+  pageOf,
+} from '../shared/cursor';
+import { allOf, anywhere, readPeriod, within } from '../shared/list.dto';
+import type { AdminAuditQueryDto } from './admin-audit.controller';
+
+const COLUMNS = {
+  time: Prisma.sql`l.created_at`,
+  id: Prisma.sql`l.id`,
+};
+
+/**
+ * Reads the audit log. The admin is shown as they were named then. `search` looks in what happened, its action, and the
+ * admin's name and email; without other filters it reads the log by date, newest first, until the page is full.
+ */
+@Injectable()
+export class AdminAuditReader {
+  constructor(private readonly prisma: PrismaService) {}
+
+  async list(query: AdminAuditQueryDto) {
+    const { limit } = query;
+    const equal = (column: Prisma.Sql, value: string | undefined) =>
+      value === undefined ? [] : [Prisma.sql`${column} = ${value}`];
+    const text = query.search === undefined ? null : anywhere(query.search);
+    const where = allOf([
+      afterCursor(decodeCursor(query.cursor), COLUMNS.time, COLUMNS.id),
+      ...within(COLUMNS.time, readPeriod(query)),
+      ...(query.adminId
+        ? [Prisma.sql`l.admin_id = ${query.adminId}::uuid`]
+        : []),
+      ...equal(Prisma.sql`l.action`, query.action),
+      ...equal(Prisma.sql`l.resource`, query.resource),
+      ...equal(Prisma.sql`l.resource_id`, query.resourceId),
+      ...equal(Prisma.sql`l.result`, query.result),
+      ...(text
+        ? [
+            Prisma.sql`(l.description ILIKE ${text} OR l.action ILIKE ${text}
+              OR l.admin_name ILIKE ${text} OR l.admin_email ILIKE ${text})`,
+          ]
+        : []),
+    ]);
+    const found = await this.prisma.$queryRaw<Cursor[]>`
+      SELECT l.id, ${cursorTime(COLUMNS.time)} AS at
+      FROM admin_audit_logs l WHERE ${where}
+      ORDER BY l.created_at DESC, l.id DESC LIMIT ${limit + 1}`;
+    const { rows, nextCursor } = pageOf(found, limit);
+    const records = await this.prisma.adminAuditLog.findMany({
+      where: { id: { in: rows.map(({ id }) => id) } },
+    });
+    return { data: inOrderOf(rows, records).map(auditRow), nextCursor };
+  }
+}
+
+function auditRow(row: AdminAuditLog) {
+  return {
+    id: row.id,
+    admin:
+      row.adminId === null
+        ? null
+        : {
+            id: row.adminId,
+            name: row.adminName ?? '',
+            email: row.adminEmail ?? '',
+          },
+    action: row.action,
+    resource: row.resource,
+    resourceId: row.resourceId,
+    description: row.description ?? '',
+    result: row.result,
+    changes: changesOf(row.metadata),
+    ipAddress: row.ipAddress,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+/** As AdminAudit wrote them; null for a row without any. */
+function changesOf(metadata: Prisma.JsonValue | null): Prisma.JsonArray | null {
+  if (
+    metadata === null ||
+    typeof metadata !== 'object' ||
+    Array.isArray(metadata)
+  ) {
+    return null;
+  }
+  const { changes } = metadata;
+  return Array.isArray(changes) ? changes : null;
+}
