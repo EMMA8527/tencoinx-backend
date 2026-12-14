@@ -70,7 +70,7 @@ export function assertStillWith(
   seen: string | null | undefined,
 ): void {
   if (seen !== undefined && seen !== current) {
-    throw conflict('Somebody else was given this meanwhile. Load it again.');
+    throw conflict('Somebody else has this now.');
   }
 }
 

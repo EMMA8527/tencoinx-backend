@@ -105,7 +105,7 @@ async function recoverPaymentChecks(h) {
   const proposed = await take(whole, helper);
   const open = dataOf(proposed);
   check('RCV proposing needs reviews:manage, deciding approvals:decide, and two people', is(await take(whole, viewer), 403) && is(await take(whole, decider), 403) && proposed.status === 201 && is(await approve(open.id, helper), 403) && is(await approve(open.id, viewer), 403) && (await balanceOf(tomi.userId)).equals(start), proposed.body);
-  check('RCV the proposal says what is owed and what the wallet holds', same(open.changes.filter((c) => c.field !== 'provider').map((c) => [c.field, c.before]), [['owed', `${whole.totalAmount.toFixed(2)} NGN`], ['inWallet', '50000.00 NGN']]), open.changes);
+  check('RCV the proposal holds what the bank paid, what went back with our fee, what is owed and what the wallet holds', same(open.changes.filter((c) => c.field !== 'provider').map((c) => [c.field, c.before]), [['bankPaid', '6000.00 NGN'], ['returned', `${whole.totalAmount.toFixed(2)} NGN`], ['takenBack', '0.00 NGN'], ['owed', `${whole.totalAmount.toFixed(2)} NGN`], ['inWallet', '50000.00 NGN']]), open.changes);
   const totalBefore = await ngnTotal();
   const eventsBefore = notifyEvents.length;
   fcm.sent.length = 0;
@@ -212,6 +212,7 @@ async function recoverPaymentChecks(h) {
   check('RCV another delivery after a part changes nothing', same({ ...(await rowOf(part)), updatedAt: 0 }, { ...half, updatedAt: 0 }));
   await deposit(uche.email, 7000);
   const restOpen = await propose(part);
+  check('RCV the next proposal says what was taken back already', same(restOpen.changes.filter((c) => ['bankPaid', 'returned', 'takenBack', 'owed'].includes(c.field)).map((c) => c.before), ['8000.00 NGN', `${part.totalAmount.toFixed(2)} NGN`, '2500.50 NGN', `${owed.toFixed(2)} NGN`]), restOpen.changes);
   await spendDownTo(uche, 0);
   const nothing = await approve(restOpen.id);
   check('RCV emptied before the approval: 409, nothing moves, and the item stays', conflict(nothing) && (await proposal(restOpen.id)).status === 'STALE' && same({ ...(await rowOf(part)), updatedAt: 0 }, { ...half, updatedAt: 0 }), said(nothing));

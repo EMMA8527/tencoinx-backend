@@ -14,7 +14,10 @@ export type AdminErrorCode =
   | 'CHALLENGE_ENDED'
   | 'INVALID_LOGIN'
   | 'LOCKED'
-  | 'CONFLICT';
+  | 'CONFLICT'
+  // Both 409s of the name on an ID: the page says something else for each.
+  | 'CHECK_NOT_IN_REVIEW'
+  | 'NO_NAME_ON_RECORD';
 
 const body = (message: string, code: AdminErrorCode) => ({ message, code });
 
@@ -48,8 +51,13 @@ export const stepUpRequired = () =>
     ),
   );
 
-export const conflict = (message: string) =>
-  new ConflictException(body(message, 'CONFLICT'));
+export const conflict = (
+  message: string,
+  code: Extract<
+    AdminErrorCode,
+    'CONFLICT' | 'CHECK_NOT_IN_REVIEW' | 'NO_NAME_ON_RECORD'
+  > = 'CONFLICT',
+) => new ConflictException(body(message, code));
 
 /** Too many attempts. AdminExceptionFilter sends the wait as Retry-After. */
 export class AdminLockedException extends HttpException {

@@ -26,7 +26,7 @@ import {
   type AdminRequest,
 } from './admin-access';
 import { ADMIN_ALLOWLIST, type AddressAllowlist } from './address-allowlist';
-import { holds } from './permissions';
+import { holds, permissionLabel } from './permissions';
 
 /**
  * Every admin route (docs-admin-design.md, section 2, rules 1, 3, 5, 7). In order: the gate let the request in, its address
@@ -77,7 +77,7 @@ export class AdminGuard implements CanActivate {
         client,
         route,
         access
-          ? `needs ${access.permissions.join(' or ')}`
+          ? `needs the permission ${access.permissions.map((one) => `"${permissionLabel(one)}"`).join(' or ')}`
           : 'no declared permission',
       );
       throw forbidden();

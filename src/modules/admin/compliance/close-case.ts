@@ -16,6 +16,7 @@ import {
   type ProposalHandler,
 } from '../proposals/proposal-kinds';
 import { conflict } from '../shared/admin-errors';
+import { inWords } from '../shared/words';
 import { CASE_AUDIT, CASE_PROPOSAL } from './case-visibility';
 
 export const caseClosed = () => conflict('This case is closed.');
@@ -53,7 +54,7 @@ export async function closeCase(
     action: 'compliance_case.closed',
     resource: CASE_AUDIT,
     resourceId: found.id,
-    description: `Closed ${found.number} as ${outcome}`,
+    description: `Closed ${found.number} as ${inWords(outcome)}`,
     reason,
     changes: [{ field: 'status', before: found.status, after: 'CLOSED' }],
   };
@@ -91,7 +92,7 @@ export class CloseCase implements ProposalHandler {
   ): Promise<Inspection> {
     const found = await lockOpenCase(tx, caseId);
     return {
-      summary: `Close ${found.number} as ${outcome}`,
+      summary: `Close ${found.number} as ${inWords(outcome)}`,
       changes: [
         { field: 'status', before: found.status, after: 'CLOSED' },
         { field: 'outcome', before: null, after: outcome },

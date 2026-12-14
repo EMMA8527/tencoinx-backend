@@ -189,7 +189,7 @@ export class AdminReviewsService {
         action: 'review.looked_again',
         resource: 'review',
         resourceId: id,
-        description: `Sent an item back to be checked automatically (${source})`,
+        description: `Sent an item back to be checked automatically (${ITEM[source]})`,
         reason,
         changes: [{ field: 'review', before, after: null }],
       });
@@ -517,6 +517,16 @@ const fact = (
   ours: string | null,
   theirs: string | null = null,
 ): Fact => ({ label, ours, theirs });
+/** In the audit log's sentences. */
+const ITEM: Record<ReviewSource, string> = {
+  FIAT: 'bank transaction',
+  CRYPTO: 'crypto transaction',
+  TRADE: 'trade',
+  UNMATCHED_DEPOSIT: 'deposit nobody was found for',
+  CHARGE: 'unfinished payment',
+  MISSING_DEPOSIT: 'missing crypto deposit',
+};
+
 const money = (amount: Prisma.Decimal, currency: string) =>
   `${decimalString(amount)} ${currency}`;
 

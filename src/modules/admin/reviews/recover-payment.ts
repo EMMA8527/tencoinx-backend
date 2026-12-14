@@ -111,6 +111,14 @@ export class RecoverPayment implements ProposalHandler {
     return {
       summary: `Take back up to ${money(owed)} for withdrawal ${row.reference}, which the bank paid after we had returned the money`,
       changes: [
+        // The figures it is made on: whoever decides may not see transactions, and this one changes when it is approved.
+        { field: 'bankPaid', before: money(row.amount), after: null },
+        { field: 'returned', before: money(row.totalAmount), after: null },
+        {
+          field: 'takenBack',
+          before: money(row.recoveredAmount),
+          after: null,
+        },
         { field: 'owed', before: money(owed), after: null },
         { field: 'inWallet', before: money(inWallet), after: null },
         { field: 'provider', before: null, after: transfer.status },

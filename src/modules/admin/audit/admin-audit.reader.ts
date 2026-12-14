@@ -1,7 +1,11 @@
 import { Injectable } from '@nestjs/common';
 import { type AdminAuditLog, Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
-import { visibleAudit } from '../compliance/case-visibility';
+import {
+  maySeeReferrals,
+  REFERRED,
+  visibleAudit,
+} from '../compliance/case-visibility';
 import {
   afterCursor,
   type Cursor,
@@ -64,13 +68,22 @@ export class AdminAuditReader {
     return { data: inOrderOf(rows, records).map(auditRow), nextCursor };
   }
 
-  /** What staff did to one record, oldest first; the last 200 steps. The caller has checked that it may be read. */
+  /**
+   * What staff did to one record, oldest first; the last 200 steps. The caller has checked that it may be read; what its reader
+   * may not be told of a ticket is left out here.
+   */
   async historyOf(
+    permissions: readonly string[],
     resource: string,
     resourceId: string,
   ): Promise<HistoryStep[]> {
     const rows = await this.prisma.adminAuditLog.findMany({
-      where: { resource, resourceId, result: 'success' },
+      where: {
+        resource,
+        resourceId,
+        result: 'success',
+        ...(maySeeReferrals(permissions) ? {} : { action: { not: REFERRED } }),
+      },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       take: MAX_HISTORY,
     });

@@ -202,15 +202,15 @@ export class AdminKycService {
       !person.profile ||
       kycCheckStatus(person.profile) !== 'REVIEW'
     ) {
-      throw conflict(NOT_UNDER_REVIEW);
+      throw conflict(NOT_UNDER_REVIEW, 'CHECK_NOT_IN_REVIEW');
     }
     const record = await this.held.fetch(customerId);
-    if (!record) throw conflict(NO_NAME);
+    if (!record) throw conflict(NO_NAME, 'NO_NAME_ON_RECORD');
     const onId = await this.prisma.$transaction(async (tx) => {
       await holdActor(tx, context.actor, 'kyc:manage');
       const held = await this.held.nameOnId(tx, customerId, record);
-      if (!held) throw conflict(NOT_UNDER_REVIEW);
-      if (!held.name) throw conflict(NO_NAME);
+      if (!held) throw conflict(NOT_UNDER_REVIEW, 'CHECK_NOT_IN_REVIEW');
+      if (!held.name) throw conflict(NO_NAME, 'NO_NAME_ON_RECORD');
       await this.audit.record(tx, context, {
         action: 'kyc.name_viewed',
         resource: 'customer',
