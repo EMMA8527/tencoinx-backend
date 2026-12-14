@@ -49,28 +49,6 @@ export function parseFlutterWaveWebhook(body: unknown): FlutterWaveWebhook {
   };
 }
 
-export type OpenXSwitchWebhook = {
-  method: string;
-  params: JsonRecord;
-};
-
-/** Payload is { requestId, method, params }; params is checked field by field in openxswitch-webhook.ts. */
-export function parseOpenXSwitchWebhook(body: unknown): OpenXSwitchWebhook {
-  const root = asRecord(body);
-  const params = asRecord(root?.params);
-  if (
-    !root ||
-    typeof root.method !== 'string' ||
-    !root.method.trim() ||
-    !params
-  ) {
-    throw new BadRequestException(
-      'Invalid webhook payload — body must include method and params',
-    );
-  }
-  return { method: root.method.trim(), params };
-}
-
 export function parseDojahWebhook(body: unknown): DojahWebhook {
   const root = asRecord(body);
   if (!root) throw new BadRequestException('Invalid Dojah webhook payload');

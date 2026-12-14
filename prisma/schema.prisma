@@ -114,6 +114,20 @@ enum TradeProviderId {
   YELLOW_CARD
 }
 
+/// The company that holds a wallet and sends from it (D-036). A wallet belongs to its company for life: it is asked about
+/// that wallet, and no other, whatever company new wallets go to.
+enum WalletProviderId {
+  OPENXSWITCH
+}
+
+/// What we use a wallet for. Coins sent to it are credited whatever this says.
+enum CryptoWalletStatus {
+  /// The customer's wallet on its chain: the address they are given and the one a withdrawal or a sale leaves from.
+  ACTIVE
+  /// Replaced by a newer wallet on the same chain. Its address still works, so what arrives there is still credited.
+  RECEIVE_ONLY
+}
+
 /// Which way a trade route goes, seen from the customer.
 enum TradeDirection {
   BUY
@@ -529,27 +543,34 @@ model Otp {
 }
 
 model CryptoWallet {
-  id              String    @id @default(uuid(7)) @db.Uuid
-  refId           String    @map("ref_id")
-  walletId        String    @map("wallet_id")
+  id              String             @id @default(uuid(7)) @db.Uuid
+  // Never changes (trigger crypto_wallets_provider_immutable).
+  provider        WalletProviderId   @default(OPENXSWITCH)
+  status          CryptoWalletStatus @default(ACTIVE)
+  refId           String             @map("ref_id")
+  // The company's own id for the wallet. One id can be several wallets of a customer, one on each EVM chain.
+  walletId        String             @map("wallet_id")
   chain           String
   name            String?
-  isEvmCompatible Boolean   @default(false) @map("is_evm_compatible")
+  isEvmCompatible Boolean            @default(false) @map("is_evm_compatible")
   protocol        String
   address         String
   memo            String?
-  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz
-  updatedAt       DateTime? @updatedAt @map("updated_at") @db.Timestamptz
+  createdAt       DateTime           @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime?          @updatedAt @map("updated_at") @db.Timestamptz
 
   userId             String              @map("user_id") @db.Uuid
   user               User                @relation(fields: [userId], references: [id], onDelete: Restrict)
   cryptoWalletAssets CryptoWalletAsset[]
   cryptoTransactions CryptoTransaction[]
 
-  // B74: one wallet per customer and chain. `chain` is stored lower-case (crypto/lib/chains.ts), so the plain unique
-  // index also stops "TRON" next to "tron". It leads with userId, so it also serves lookups by customer.
-  @@unique([userId, chain])
-  @@index([walletId])
+  // B74: one ACTIVE wallet per customer and chain, held by the hand-written partial unique index
+  // crypto_wallets_active_user_id_chain_key. `chain` is stored lower-case (crypto/lib/chains.ts), so it also stops "TRON"
+  // next to "tron". Read it through crypto/lib/active-wallet.ts, never by customer and chain alone.
+  @@unique([provider, walletId, chain])
+  // The other end of CryptoTransaction.cryptoWallet.
+  @@unique([id, provider])
+  @@index([userId, chain])
   @@map("crypto_wallets")
 }
 
@@ -562,7 +583,7 @@ model CryptoWalletAsset {
   decimals        Int
   isNative        Boolean   @default(false) @map("is_native")
   contractAddress String?   @map("contract_address")
-  // Last balance reported by OpenXSwitch, and the event time it belongs to: an older event must not overwrite it.
+  // Last balance reported by the wallet's company, and the event time it belongs to: an older event must not overwrite it.
   // Withdrawals still pending are not deducted yet.
   balance         Decimal   @default(0) @db.Decimal(38, 18)
   balanceAsOf     DateTime? @map("balance_as_of") @db.Timestamptz
@@ -792,11 +813,13 @@ model CryptoTransaction {
   // Sent by the app with a withdrawal. Null for deposits, and for withdrawals the provider refused, so the app can retry
   idempotencyKey String? @map("idempotency_key")
 
-  // OpenXSwitch's own transaction id; null until it answers
-  providerTransactionId String? @unique @map("provider_transaction_id")
-  // Withdrawals: the OpenXSwitch account the request was sent with (openxswitch-account.ts), stored before sending (B62).
+  // The company of the wallet, which the foreign key on both holds it to.
+  provider              WalletProviderId @default(OPENXSWITCH)
+  // The company's own transaction id, unique at that company only; null until it answers
+  providerTransactionId String?          @map("provider_transaction_id")
+  // Withdrawals: the company account the request was sent with (openxswitch-account.ts), stored before sending (B62).
   // The reconciler never takes "no record" as final when today's keys point somewhere else.
-  providerAccount       String? @map("provider_account")
+  providerAccount       String?          @map("provider_account")
 
   tokenName       String   @map("token_name")
   tokenSymbol     String   @map("token_symbol")
@@ -851,11 +874,12 @@ model CryptoTransaction {
   user   User   @relation(fields: [userId], references: [id], onDelete: Restrict)
 
   cryptoWalletId String       @map("crypto_wallet_id") @db.Uuid
-  cryptoWallet   CryptoWallet @relation(fields: [cryptoWalletId], references: [id], onDelete: Restrict)
+  cryptoWallet   CryptoWallet @relation(fields: [cryptoWalletId, provider], references: [id, provider], onDelete: Restrict, onUpdate: Restrict)
 
   // B26: set when this withdrawal is the send of a crypto sale (to Quidax's deposit address).
   saleTrade CryptoTradeTransaction?
 
+  @@unique([provider, providerTransactionId])
   @@unique([userId, idempotencyKey])
   @@index([userId, createdAt])
   @@index([cryptoWalletId, type, status])
@@ -1055,7 +1079,7 @@ enum UnmatchedDepositStatus {
 /// Resolver contract for OpenXSwitch rows (B2.3 I6, B2.4 F-C/F-D/F-E), for the admin tool that will resolve them. In ONE
 /// transaction:
 /// 1. take the deposit lock first: `SELECT pg_advisory_xact_lock(hashtextextended('oxs-deposit:' || provider_transaction_id, 0))`
-///    (openxswitch-webhook.ts lockOpenXSwitchDeposit), before reading the row or the crypto transaction;
+///    (wallet-events.ts lockWalletDeposit), before reading the row or the crypto transaction;
 /// 2. change the row only with a status guard: `UPDATE ... WHERE id = $1 AND status = 'NEEDS_REVIEW'`;
 /// 3. check the count: exactly 1, or roll back (someone else decided first). Any credit made for the decision goes in
 ///    the same transaction, after this check.
@@ -1201,6 +1225,10 @@ model PlatformSetting {
   // platform_settings_agreement_versions_check: 1 to 32 of [A-Za-z0-9._:+-], starting alphanumeric (SignupDto).
   termsVersion   String @default("2026-12-01") @map("terms_version")
   privacyVersion String @default("2026-12-01") @map("privacy_version")
+
+  // D-036: the wallet company a customer's next new wallet is made at, and whose chains and tokens the app is offered.
+  // Wallets that exist keep the company stored on them. A company this build does not have is refused (503), not guessed.
+  newWalletProvider WalletProviderId @default(OPENXSWITCH) @map("new_wallet_provider")
 
   // Transaction limits — buy, deposit, withdraw, send and card fund are in the
   // user's local currency; sell, crypto send, convert and card withdraw are in USD.

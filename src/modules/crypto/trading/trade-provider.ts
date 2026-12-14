@@ -36,7 +36,7 @@ export interface TradeProvider {
   /** The company's name, for our logs. Never for a customer. */
   readonly name: string;
 
-  /** The provider's own name for a chain (an OpenXSwitch slug or name). 400 when it does not trade on it. Pure, O(1). */
+  /** The provider's own name for a chain (a stored chain, or any spelling knownChain knows). 400 when it does not trade on it. Pure, O(1). */
   resolveNetwork(chain: string): string;
 
   /** What a buy would give. May place an unpaid order (kind 'order') that placeBuy then uses. */
@@ -144,7 +144,7 @@ export interface PlaceSellInput {
   /** Our reference for this order, never used before: each attempt gets its own (F2). */
   orderReference: string;
   token: string;
-  /** The chain's OpenXSwitch slug. */
+  /** The chain as the wallet company lists it. */
   chain: string;
   currency: string;
   cryptoAmount: Prisma.Decimal;

@@ -1,4 +1,7 @@
-import { CRYPTO_TX_STATUS, type CryptoTxStatus } from './crypto-wallet-lock';
+import {
+  CRYPTO_TX_STATUS,
+  type CryptoTxStatus,
+} from '../../lib/crypto-wallet-lock';
 
 /**
  * What an OpenXSwitch transaction status means for us (B41). The one table for the webhook and the reconciler.

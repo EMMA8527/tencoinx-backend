@@ -7,6 +7,7 @@ import {
 } from '@prisma/client';
 import { decimalString } from '../../../utils/decimal.util';
 import { getBlockExplorerUrl } from '../../crypto/utils/crypto-transaction-history.util';
+import { WALLET_PROVIDER_NAMES } from '../../crypto/lib/wallet-provider-keys';
 import type { TransactionKind } from './admin-transactions.dto';
 
 /** Three tables in one shape. Pure: what each stored column means is said here and nowhere else. */
@@ -55,7 +56,7 @@ export type TransactionRow = {
 const FIAT_DECIMALS = 2;
 const fiat = (value: Prisma.Decimal) => decimalString(value, FIAT_DECIMALS);
 
-/** crypto_transactions.status is OpenXSwitch's word, not our enum. */
+/** crypto_transactions.status is text (crypto-wallet-lock.ts), not our enum. */
 export const CRYPTO_STATUS: ReadonlyMap<TransactionStatus, string> = new Map([
   [TransactionStatus.PENDING, 'pending'],
   [TransactionStatus.COMPLETED, 'success'],
@@ -119,7 +120,7 @@ export function cryptoRow(row: CryptoRow): TransactionRow {
     counterCurrency: null,
     fee: row.platformFee && decimalString(row.platformFee),
     feeCurrency: row.platformFee && row.tokenSymbol,
-    provider: 'OpenXSwitch',
+    provider: WALLET_PROVIDER_NAMES[row.provider],
     needsReview: row.needsReview,
     createdAt: row.createdAt.toISOString(),
   };

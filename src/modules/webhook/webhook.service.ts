@@ -1,22 +1,25 @@
 import {
   BadRequestException,
   HttpException,
-  Inject,
   Injectable,
   Logger,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { PendingChargeStatus, Prisma, TransactionType } from '@prisma/client';
+import {
+  PendingChargeStatus,
+  Prisma,
+  TransactionType,
+  type WalletProviderId,
+} from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { DojahService } from '../../services/dojah/dojah.service';
 import { FlutterWaveService } from '../../services/flutterwave/flutterwave.service';
 import { NotificationService } from '../../services/notification/notification.service';
-import { OpenXSwitchChains } from '../../services/openxswitch/openxswitch-chains';
 import { redactForLog } from '../../utils/text.util';
-import { handleOpenXSwitchWebhook } from '../crypto/lib/openxswitch-webhook';
+import { handleWalletWebhook } from '../crypto/lib/wallet-events';
 import { QuidaxProvider } from '../crypto/trading/quidax.provider';
 import { CryptoBalanceRefreshProducer } from '../../queue/crypto-balance.producer';
-import type { OpenXSwitchLib } from '../crypto/lib/openxswitchlib';
+import { WalletProviders } from '../crypto/wallets/wallet-providers.service';
 import { PayTxType } from '../pay/constants/pay.enums';
 import { applyVerifiedTransfer } from '../pay/ledger/fiat-withdrawal';
 import { flagFiatForReview } from '../reconciliation/review';
@@ -31,7 +34,6 @@ import type { FlutterWaveVerifiedTransaction } from '../../services/flutterwave/
 import type {
   DojahWebhook,
   FlutterWaveWebhook,
-  OpenXSwitchWebhook,
   QuidaxWebhook,
 } from './dto/webhook.dto';
 import {
@@ -50,10 +52,9 @@ export class WebhookService {
     private readonly notifications: NotificationService,
     private readonly dojahService: DojahService,
     private readonly flutterWaveService: FlutterWaveService,
-    @Inject('OpenXSwitchLib') private readonly openXSwitch: OpenXSwitchLib,
+    private readonly walletProviders: WalletProviders,
     private readonly balanceRefresh: CryptoBalanceRefreshProducer,
     private readonly quidax: QuidaxProvider,
-    private readonly chains: OpenXSwitchChains,
   ) {}
 
   /** The body only says which record to fetch. Amount, currency, status, reference and owner come from the API. */
@@ -251,17 +252,17 @@ export class WebhookService {
     }
   }
 
-  handleCryptoWebhook(event: OpenXSwitchWebhook) {
-    return handleOpenXSwitchWebhook(
+  /** `id` is the company whose signature was checked, so a body can only ever be read as that company's. */
+  handleWalletWebhook(id: WalletProviderId, body: unknown) {
+    return handleWalletWebhook(
       {
         prisma: this.prisma,
         logger: this.logger,
         notifications: this.notifications,
-        openXSwitch: this.openXSwitch,
+        provider: this.walletProviders.require(id),
         balanceRefresh: this.balanceRefresh,
-        chains: this.chains,
       },
-      event,
+      body,
     );
   }
 

@@ -1,13 +1,11 @@
-import { HttpClient } from 'src/services/http-client';
-import {
-  CryptoWalletBalanceEntity,
-  CryptoWalletEntity,
-  EndUserEntity,
+import { HttpClient } from '../../../../services/http-client';
+import { ProviderRejectedException } from '../../../../common/errors/provider-rejected.exception';
+import { openXSwitchAccountFingerprint } from './openxswitch-account';
+import type {
   OpenXSwitchFeeEstimate,
   OpenXSwitchTransactionObject,
-} from './types';
-import { ProviderRejectedException } from 'src/common/errors/provider-rejected.exception';
-import { openXSwitchAccountFingerprint } from './openxswitch-account';
+  OpenXSwitchWalletObject,
+} from './openxswitch-types';
 
 export const OPENXSWITCH_BASE_URL = 'https://api.openxswitch.com';
 
@@ -35,7 +33,7 @@ const WITHDRAWALS_UNAVAILABLE =
  * between them, can never send one call's request with the other's key. That is what lets withdrawCrypto promise that the
  * account it checked is the account it sends to.
  */
-export class OpenXSwitchLib {
+export class OpenXSwitchClient {
   readonly http = new HttpClient({
     baseURL: OPENXSWITCH_BASE_URL,
     headers: { 'Content-Type': 'application/json' },
@@ -70,40 +68,12 @@ export class OpenXSwitchLib {
     );
   }
 
-  async createUser(payload: {
-    email: string;
-    name?: string;
-  }): Promise<{ data: EndUserEntity }> {
-    const config = await this.resolveConfig();
-    const body = { email: payload.email, displayName: payload.name };
-    const res = await this.http.post<{ data: { data: EndUserEntity } }>(
-      '/v2/users',
-      body,
-      this.auth(config),
-    );
-    return res.data;
-  }
-
-  async getUserWallets(payload: {
-    userId: string;
-  }): Promise<{ data: CryptoWalletEntity[] }> {
-    const config = await this.resolveConfig();
-    const res = await this.http.get<{ data: { data: CryptoWalletEntity[] } }>(
-      '/v2/users/wallets',
-      {
-        ...this.auth(config),
-        params: { userId: payload.userId },
-      },
-    );
-    return res.data;
-  }
-
   /** B74: pass a key derived from (customer, chain) so a retried or raced call returns the wallet already made. */
   async createWallet(payload: {
     refId: string;
     blockchain: string;
     idempotencyKey: string;
-  }): Promise<CryptoWalletEntity> {
+  }): Promise<OpenXSwitchWalletObject> {
     const config = await this.resolveConfig();
     const body = {
       idempotencyKey: payload.idempotencyKey,
@@ -111,24 +81,9 @@ export class OpenXSwitchLib {
       refId: payload.refId,
       blockchain: payload.blockchain,
     };
-    const res = await this.http.post<{ data: CryptoWalletEntity }>(
+    const res = await this.http.post<{ data: OpenXSwitchWalletObject }>(
       '/v2/wallets',
       body,
-      this.auth(config),
-    );
-    return res.data;
-  }
-
-  async getUserWalletBalances(payload: { userId: string }): Promise<{
-    totalBalanceInUsd: string;
-    data: CryptoWalletBalanceEntity[];
-  }> {
-    const config = await this.resolveConfig();
-    const res = await this.http.post<{
-      data: { totalBalanceInUsd: string; data: CryptoWalletBalanceEntity[] };
-    }>(
-      '/v2/users/wallets/balances',
-      { userId: payload.userId },
       this.auth(config),
     );
     return res.data;
@@ -284,6 +239,26 @@ export class OpenXSwitchLib {
       },
     );
     return res?.data;
+  }
+
+  /**
+   * One page of the account's incoming transactions (GET /v2/transactions/list), newest first (docs.openxswitch.com,
+   * pagination guide). There is no time filter. The whole body, unchecked.
+   */
+  async listIncomingTransactions(payload: {
+    pageNo: number;
+    pageLimit: number;
+  }): Promise<unknown> {
+    const config = await this.requireConfig();
+    return this.http.get<unknown>('/v2/transactions/list', {
+      ...this.auth(config),
+      params: {
+        accountId: config.ACCOUNT_ID,
+        txType: 'incoming',
+        pageNo: String(payload.pageNo),
+        pageLimit: String(payload.pageLimit),
+      },
+    });
   }
 
   /** A wallet's balance of one token (GET /v2/wallets/balances). The body's `data`, unchecked. */

@@ -30,7 +30,7 @@ import { CryptoModule } from './modules/crypto/crypto.module';
 import { CountryPaymentModule } from './services/country-payment/country-payment.module';
 import { NotificationModule } from './services/notification/notification.module';
 import { ApiKeyModule } from './services/api-key/api-key.module';
-import { OpenXSwitchModule } from './services/openxswitch/openxswitch.module';
+import { WalletsModule } from './modules/crypto/wallets/wallets.module';
 import { PlatformSettingsModule } from './services/platform-settings/platform-settings.module';
 import { TradeableAssetModule } from './services/tradeable-asset/tradeable-asset.module';
 import { ExchangeRateModule } from './services/exchange-rate/exchange-rate.module';
@@ -96,7 +96,7 @@ const MINUTE_MS = 60_000;
     PlatformSettingsModule,
     TradeableAssetModule,
     ExchangeRateModule,
-    OpenXSwitchModule,
+    WalletsModule,
     CountryPaymentModule,
     NotificationModule,
     WebhookModule,

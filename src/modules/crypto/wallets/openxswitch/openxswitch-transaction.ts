@@ -1,46 +1,7 @@
 import { Prisma } from '@prisma/client';
-import { parseDecimal } from '../../utils/decimal.util';
-import {
-  classifyOpenXSwitchStatus,
-  type OpenXSwitchStatus,
-} from '../crypto/lib/openxswitch-status';
-
-/**
- * An OpenXSwitch transaction from its API (GET /v2/transactions and /list), with every field the webhook (B36) and the
- * reconciler act on checked. API amounts are { formatted, raw }; webhooks use { value, rawValue }.
- */
-export type ApiTransaction = {
-  id: string;
-  refId: string | null;
-  idempotencyKey: string | null;
-  /** Classified (openxswitch-status.ts). `unknown` is kept, not dropped, so the caller can flag the row (B41). */
-  status: OpenXSwitchStatus;
-  /** As OpenXSwitch sent it, for logs and the review reason. */
-  rawStatus: string | null;
-  outgoing: boolean;
-  walletId: string | null;
-  tokenName: string | null;
-  tokenSymbol: string;
-  tokenAddress: string | null;
-  isNative: boolean;
-  decimals: number;
-  blockchain: string | null;
-  amount: Prisma.Decimal;
-  totalAmount: Prisma.Decimal | null;
-  totalFee: Prisma.Decimal | null;
-  txHash: string | null;
-  confirmation: string | null;
-  confirmedAt: Date | null;
-  raw: Record<string, unknown>;
-};
-
-/** One balance line from GET /v2/wallets/balances. */
-export type ApiTokenBalance = {
-  symbol: string;
-  blockchain: string;
-  balance: Prisma.Decimal;
-  updatedAt: Date;
-};
+import { parseDecimal } from '../../../../utils/decimal.util';
+import type { TokenBalance, WalletTransaction } from '../wallet-provider';
+import { classifyOpenXSwitchStatus } from './openxswitch-status';
 
 type Json = Record<string, unknown>;
 
@@ -68,10 +29,12 @@ function apiAmount(value: unknown): Prisma.Decimal | null {
 }
 
 /**
+ * An OpenXSwitch transaction from its API (GET /v2/transactions and /list), with every field we act on checked. API amounts
+ * are { formatted, raw }; webhooks use { value, rawValue }.
  * Null when anything we act on is missing or malformed: the caller then leaves the transaction alone. An unrecognised
  * status is not malformed: it comes back as `unknown` (B41).
  */
-export function parseApiTransaction(value: unknown): ApiTransaction | null {
+export function parseApiTransaction(value: unknown): WalletTransaction | null {
   const tx = asRecord(value);
   if (!tx) return null;
 
@@ -92,21 +55,27 @@ export function parseApiTransaction(value: unknown): ApiTransaction | null {
 
   return {
     id,
-    refId: text(tx.refId),
     idempotencyKey: text(tx.idempotencyKey),
     status: classifyOpenXSwitchStatus(rawStatus),
     rawStatus,
     outgoing: txType === 'outgoing',
     walletId: text(tx.walletId),
+    chain: text(tx.blockchain),
     tokenName: text(tx.tokenName),
     tokenSymbol,
+    tokenTicker: text(tx.tokenTicker),
     tokenAddress: text(tx.tokenAddress),
     isNative: tx.isNative === true,
     decimals: Number.isInteger(decimals) && decimals >= 0 ? decimals : 0,
-    blockchain: text(tx.blockchain),
+    protocol: text(tx.protocol),
+    environment: text(tx.environment),
+    network: text(tx.network),
     amount,
     totalAmount: apiAmount(tx.totalAmount),
     totalFee: apiAmount(tx.totalFee),
+    fromAddress: text(tx.fromAddress),
+    toAddress: text(tx.toAddress),
+    note: text(tx.note),
     txHash: text(tx.txHash),
     confirmation: text(tx.confirmation),
     confirmedAt: date(tx.confirmedAt),
@@ -115,19 +84,23 @@ export function parseApiTransaction(value: unknown): ApiTransaction | null {
 }
 
 /** Balance lines with a readable token, amount and time; others are dropped. */
-export function parseApiTokenBalances(value: unknown): ApiTokenBalance[] {
+export function parseApiTokenBalances(value: unknown): TokenBalance[] {
   if (!Array.isArray(value)) return [];
-  const balances: ApiTokenBalance[] = [];
+  const balances: TokenBalance[] = [];
   for (const item of value) {
     const line = asRecord(item);
     const token = asRecord(line?.token);
     const symbol = text(token?.symbol);
-    const blockchain = text(token?.blockchain);
+    const chain = text(token?.blockchain);
     const balance = apiAmount(line?.amount);
     const updatedAt = date(line?.updatedAt);
-    if (symbol && blockchain && balance && updatedAt) {
-      balances.push({ symbol, blockchain, balance, updatedAt });
+    if (symbol && chain && balance && updatedAt) {
+      balances.push({ symbol, chain, balance, updatedAt });
     }
   }
   return balances;
 }
+
+/** When OpenXSwitch made a transaction; null when it does not say. */
+export const createdAtOf = (value: unknown): Date | null =>
+  date(asRecord(value)?.createdAt);

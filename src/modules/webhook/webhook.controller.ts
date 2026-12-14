@@ -1,10 +1,10 @@
 import { Body, Controller, HttpCode, HttpStatus, Post } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import { WalletProviderId } from '@prisma/client';
 import { WebhookService } from './webhook.service';
 import {
   parseDojahWebhook,
   parseFlutterWaveWebhook,
-  parseOpenXSwitchWebhook,
   parseQuidaxWebhook,
 } from './dto/webhook.dto';
 import { SignedWebhook } from './webhook-signature.guard';
@@ -28,13 +28,15 @@ export class WebhookController {
     );
   }
 
+  /** OpenXSwitch's path for good. Another wallet company gets its own path and signature scheme. */
   @Post('crypto')
   @HttpCode(HttpStatus.OK)
   @SignedWebhook('openxswitch')
   @ApiOperation({ summary: 'OpenXSwitch deposit and withdraw webhook' })
   handleCryptoWebhook(@Body() body: unknown) {
-    return this.webhookService.handleCryptoWebhook(
-      parseOpenXSwitchWebhook(body),
+    return this.webhookService.handleWalletWebhook(
+      WalletProviderId.OPENXSWITCH,
+      body,
     );
   }
 

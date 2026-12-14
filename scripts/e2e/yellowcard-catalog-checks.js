@@ -21,7 +21,7 @@ async function yellowCardCatalogChecks(h) {
   const { effectiveTradeLimits } = dist('modules/crypto/trading/trade-limits');
   const { TradeProviders } = dist('modules/crypto/trading/trade-providers.service');
   const { yellowCardNetwork } = dist('services/yellowcard/yellowcard-networks');
-  const { OpenXSwitchChains } = dist('services/openxswitch/openxswitch-chains');
+  const { OpenXSwitchChains } = dist('modules/crypto/wallets/openxswitch/openxswitch-chains');
   const { yellowCardSyncConfig } = dist('config/env.config');
   const get = (type) => app.get(type, { strict: false });
   const [client, catalog, rates, readiness, registry, chains] = [YellowCardService, YellowCardCatalogService, ExchangeRateSyncService, CountryReadinessService, TradeProviders, OpenXSwitchChains].map(get);
@@ -187,9 +187,9 @@ async function yellowCardCatalogChecks(h) {
     const older = await catalog.fetchAndApply('sandbox', false);
     await prisma.providerCatalogSync.update({ where: { provider }, data: { syncedAt: new Date() } });
     check('YC3 catalog: should two ever overlap, rows are never doubled and the one that asked earlier is dropped', noLock.every((r) => ['applied', 'superseded'].includes(r.kind)) && noLock.some((r) => r.kind === 'applied') && rowsAfter === 5 && older.kind === 'superseded', { noLock: noLock.map((r) => r.kind), older, rowsAfter });
-    await redis.set(`tcx-e2e:yellowcard:catalog-sync:lock`, 'someone', 'PX', 5_000);
+    await redis.set(`${process.env.REDIS_KEY_PREFIX}yellowcard:catalog-sync:lock`, 'someone', 'PX', 5_000);
     const held = await catalog.sync();
-    await redis.del(`tcx-e2e:yellowcard:catalog-sync:lock`);
+    await redis.del(`${process.env.REDIS_KEY_PREFIX}yellowcard:catalog-sync:lock`);
     check('YC3 catalog: while another instance holds the lease nothing is asked', held.kind === 'busy', held);
 
     // The ways out, and another environment.
@@ -224,8 +224,10 @@ async function yellowCardCatalogChecks(h) {
     await catalog.sync();
     check('YC3 catalog: a failed sync with a copy over an hour old is an error in the log', logsFrom(from, /^ERROR Yellow Card catalog is too old to trade on: last synced \d{4}-/).length === 1);
 
-    // Through the real queue.
+    // Through the real queue, emptied first: when the clock has passed a ten-minute mark the rates job is due too, and
+    // this stub serves the catalog only.
     serveLists();
+    await queue.empty();
     await queue.add('yellowcard.catalog.sync', {});
     await queue.resume();
     const viaQueue = await waitFor(async () => (Date.now() - +(await syncedAt()) < MINUTE), 8_000);

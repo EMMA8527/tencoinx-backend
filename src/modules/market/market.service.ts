@@ -1,4 +1,5 @@
 import {
+  Inject,
   Injectable,
   InternalServerErrorException,
   Logger,
@@ -6,7 +7,7 @@ import {
 import axios from 'axios';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { ApiKeyService } from 'src/services/api-key/api-key.service';
-import { OpenXSwitchService } from 'src/services/openxswitch/openxswitch.service';
+import { PRICE_FEED, type PriceFeed } from '../crypto/wallets/price-feed';
 import { isMarketData, type MarketDataItem } from './market-data.type';
 
 /**
@@ -49,7 +50,7 @@ export class MarketService {
   private readonly cache = new Map<string, CacheEntry>();
 
   constructor(
-    private readonly openXSwitchService: OpenXSwitchService,
+    @Inject(PRICE_FEED) private readonly priceFeed: PriceFeed,
     private readonly prisma: PrismaService,
     private readonly apiKeys: ApiKeyService,
   ) {}
@@ -204,7 +205,7 @@ export class MarketService {
   }
 
   /**
-   * Retrieve ticker details combining CMC or OpenXSwitch
+   * Retrieve ticker details from CMC
    */
   async getTickerDetails(symbol: string, baseCurrency: string = 'USD') {
     const cleanSymbol = symbol.toUpperCase();
@@ -241,10 +242,10 @@ export class MarketService {
   }
 
   /**
-   * Retrieve raw fiat prices from OpenXSwitch
+   * Raw fiat prices from the price feed
    */
   async getFiatPrices(baseCurrency: string = 'USD', coins?: string) {
-    return this.openXSwitchService.getFiatPrices({
+    return this.priceFeed.getFiatPrices({
       baseCurrency,
       coins,
     });

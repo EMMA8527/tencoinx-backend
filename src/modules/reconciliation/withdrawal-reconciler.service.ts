@@ -29,17 +29,14 @@ import {
   CRYPTO_TX_STATUS,
   lockCryptoWallet,
 } from '../crypto/lib/crypto-wallet-lock';
-import { applyWalletEvent } from '../crypto/lib/openxswitch-webhook';
+import { applyWalletEvent } from '../crypto/lib/wallet-events';
+import { compareChains, type ChainIndex } from '../crypto/wallets/chain-index';
 import {
-  compareChains,
-  OpenXSwitchChains,
-  type ChainIndex,
-} from '../../services/openxswitch/openxswitch-chains';
-import {
-  walletEventFromApi,
-  type KnownApiTransaction,
-} from '../crypto/lib/openxswitch-verified';
-import type { OpenXSwitchLib } from '../crypto/lib/openxswitchlib';
+  verifiedWalletEvent,
+  type KnownTransaction,
+} from '../crypto/lib/verified-wallet-event';
+import type { WalletProvider } from '../crypto/wallets/wallet-provider';
+import { WalletProviders } from '../crypto/wallets/wallet-providers.service';
 import { isFinalTradeStatus } from '../crypto/lib/quidax-buy';
 import { TradeProviders } from '../crypto/trading/trade-providers.service';
 import {
@@ -60,10 +57,6 @@ import {
   applyVerifiedTransfer,
   closeFiatWithdrawal,
 } from '../pay/ledger/fiat-withdrawal';
-import {
-  parseApiTransaction,
-  type ApiTransaction,
-} from './openxswitch-transaction';
 import {
   flagCryptoForReview,
   flagFiatForReview,
@@ -235,10 +228,9 @@ export class WithdrawalReconcilerService {
     private readonly prisma: PrismaService,
     private readonly flutterWave: FlutterWaveService,
     private readonly notifications: NotificationService,
-    @Inject('OpenXSwitchLib') private readonly openXSwitch: OpenXSwitchLib,
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
     private readonly tradeProviders: TradeProviders,
-    private readonly chains: OpenXSwitchChains,
+    private readonly walletProviders: WalletProviders,
   ) {}
 
   async runOnce(now = new Date()): Promise<ReconcileSummary> {
@@ -844,7 +836,7 @@ export class WithdrawalReconcilerService {
   }
 
   // -------------------------------------------------------------------------------------------------------------------
-  // Crypto (OpenXSwitch)
+  // Crypto
   // -------------------------------------------------------------------------------------------------------------------
 
   private async reconcileCryptoRow(
@@ -852,7 +844,22 @@ export class WithdrawalReconcilerService {
     now: Date,
     config: ReconcileSettings,
   ): Promise<Verdict> {
-    const view = await this.lookupCrypto(row);
+    // Asked of the company the withdrawal was sent through, and no other.
+    const provider = this.walletProviders.find(row.provider);
+    if (!provider) {
+      return {
+        kind: 'retry',
+        action: 'left-unclear',
+        detail: `reason=provider-not-in-this-build provider=${row.provider}`,
+      };
+    }
+    const view = await provider.findSend({
+      transactionId: row.providerTransactionId,
+      idempotencyKey: row.id,
+      refId: row.reference,
+      walletId: row.cryptoWallet.walletId,
+      token: row.tokenSymbol,
+    });
 
     switch (view.kind) {
       case 'unclear':
@@ -863,7 +870,7 @@ export class WithdrawalReconcilerService {
         };
 
       case 'foreign':
-        return { kind: 'review', reason: view.reason };
+        return { kind: 'review', reason: 'transaction-not-ours' };
 
       case 'none': {
         const maturesAt = new Date(
@@ -881,9 +888,7 @@ export class WithdrawalReconcilerService {
         if (!row.providerAccount) {
           return { kind: 'review', reason: 'provider-account-unknown' };
         }
-        if (
-          row.providerAccount !== (await this.openXSwitch.accountFingerprint())
-        ) {
+        if (row.providerAccount !== view.accountRef) {
           return { kind: 'review', reason: 'provider-account-changed' };
         }
         const failed = await this.failUnsentCryptoWithdrawal(row);
@@ -895,7 +900,7 @@ export class WithdrawalReconcilerService {
       }
 
       case 'found': {
-        const tx = view.record;
+        const tx = view.transaction;
         switch (tx.status) {
           case CRYPTO_TX_STATUS.PENDING:
             return {
@@ -911,7 +916,10 @@ export class WithdrawalReconcilerService {
             };
           case CRYPTO_TX_STATUS.SUCCESS:
           case CRYPTO_TX_STATUS.FAILED:
-            return this.applyCryptoOutcome(row, { ...tx, status: tx.status });
+            return this.applyCryptoOutcome(provider, row, {
+              ...tx,
+              status: tx.status,
+            });
           default: {
             const unreachable: never = tx.status;
             throw new Error(`Unhandled crypto status ${String(unreachable)}`);
@@ -929,7 +937,7 @@ export class WithdrawalReconcilerService {
   }
 
   /**
-   * A final answer from OpenXSwitch, applied through the webhook's own path. B81 / M-1(c): as in the webhook, a
+   * A final answer from the company, applied through the webhook's own path. B81 / M-1(c): as in the webhook, a
    * transaction whose chain is not the wallet's is never applied:
    * - a chain the list does not know (`unknown`) asks for a fresh list and is looked at again later (retry with backoff),
    *   since a newly listed chain is not a mismatch;
@@ -939,8 +947,9 @@ export class WithdrawalReconcilerService {
    * A list we cannot get leaves the item unclear (retried with backoff), whatever its status.
    */
   private async applyCryptoOutcome(
+    provider: WalletProvider,
     row: CryptoRow,
-    tx: KnownApiTransaction,
+    tx: KnownTransaction,
   ): Promise<Verdict> {
     const unclear = (reason: string, error: unknown): Verdict => ({
       kind: 'retry',
@@ -949,33 +958,29 @@ export class WithdrawalReconcilerService {
     });
     let index: ChainIndex;
     try {
-      index = await this.chains.snapshot();
+      index = await provider.chains.snapshot();
     } catch (error) {
       return unclear('chain-list-unavailable', error);
     }
-    if (tx.blockchain) {
+    if (tx.chain) {
       // B2.3 F1: no text shortcut; both texts are looked up, ambiguity first (compareChains).
-      const comparison = compareChains(
-        index,
-        row.cryptoWallet.chain,
-        tx.blockchain,
-      );
+      const comparison = compareChains(index, row.cryptoWallet.chain, tx.chain);
       switch (comparison) {
         case 'same':
           break;
         case 'unknown':
-          this.chains.requestRefresh();
+          provider.chains.requestRefresh();
           return {
             kind: 'retry',
             action: 'left-unclear',
-            detail: `reason=chain-not-listed wallet=${row.cryptoWallet.chain} provider=${tx.blockchain}`,
+            detail: `reason=chain-not-listed wallet=${row.cryptoWallet.chain} provider=${tx.chain}`,
           };
         case 'different':
         case 'ambiguous':
           return {
             kind: 'review',
             reason: 'chain-mismatch',
-            detail: `wallet=${row.cryptoWallet.chain} provider=${tx.blockchain} comparison=${comparison}`,
+            detail: `wallet=${row.cryptoWallet.chain} provider=${tx.chain} comparison=${comparison}`,
           };
         default: {
           const unreachable: never = comparison;
@@ -983,12 +988,12 @@ export class WithdrawalReconcilerService {
         }
       }
     }
-    let event: Awaited<ReturnType<typeof walletEventFromApi>>;
+    let event: Awaited<ReturnType<typeof verifiedWalletEvent>>;
     try {
-      event = await walletEventFromApi(this.openXSwitch, index, tx, {
+      event = await verifiedWalletEvent(provider, index, tx, {
         walletId: row.cryptoWallet.walletId,
         walletChain: row.cryptoWallet.chain,
-        queryChain: tx.blockchain ?? row.cryptoWallet.chain,
+        queryChain: tx.chain ?? row.cryptoWallet.chain,
         ownReference: row.reference,
       });
     } catch (error) {
@@ -1021,7 +1026,7 @@ export class WithdrawalReconcilerService {
         };
       case 'unchanged':
         return { kind: 'closed', action: 'already-closed' };
-      // Deposit outcomes: this path only applies our own withdrawals (lookupCrypto keeps outgoing transactions). Should
+      // Deposit outcomes: this path only applies our own withdrawals (findSend keeps outgoing transactions). Should
       // one ever come back, the row goes to a person rather than be treated as closed.
       case 'record-conflict':
       case 'held-for-review':
@@ -1040,59 +1045,7 @@ export class WithdrawalReconcilerService {
   }
 
   /**
-   * By OpenXSwitch's id when we have it; otherwise by our reference (sent as refId), keeping only the transaction whose
-   * idempotencyKey is this row's id. A transaction for another wallet, token or direction is never ours: by id it goes to
-   * a person, in a list it makes the answer unclear (never "none": the list was not empty).
-   */
-  private async lookupCrypto(
-    row: CryptoRow,
-  ): Promise<ProviderView<ApiTransaction>> {
-    const isOurs = (tx: ApiTransaction) =>
-      tx.outgoing &&
-      tx.tokenSymbol.toUpperCase() === row.tokenSymbol.toUpperCase() &&
-      (tx.walletId === null || tx.walletId === row.cryptoWallet.walletId) &&
-      (tx.idempotencyKey === row.id ||
-        (row.providerTransactionId !== null &&
-          tx.id === row.providerTransactionId));
-
-    try {
-      if (row.providerTransactionId) {
-        const tx = parseApiTransaction(
-          await this.openXSwitch.getTransaction(row.providerTransactionId),
-        );
-        if (!tx) return { kind: 'unclear', reason: 'unreadable-transaction' };
-        return isOurs(tx)
-          ? { kind: 'found', record: tx }
-          : { kind: 'foreign', reason: 'transaction-not-ours' };
-      }
-
-      const listed: unknown =
-        await this.openXSwitch.listOutgoingTransactionsByRef({
-          walletId: row.cryptoWallet.walletId,
-          refId: row.reference,
-        });
-      if (!Array.isArray(listed))
-        return { kind: 'unclear', reason: 'list-has-no-data-array' };
-      if (listed.length === 0) return { kind: 'none' };
-
-      const ours = listed
-        .map(parseApiTransaction)
-        .filter((tx): tx is ApiTransaction => tx !== null && isOurs(tx));
-      if (ours.length === 1) return { kind: 'found', record: ours[0] };
-      return {
-        kind: 'unclear',
-        reason: `${listed.length}-listed-${ours.length}-ours`,
-      };
-    } catch (error) {
-      return {
-        kind: 'unclear',
-        reason: `lookup-error:${redactForLog(error).replace(/\s+/g, '-')}`,
-      };
-    }
-  }
-
-  /**
-   * OpenXSwitch never received it: fail the row and so release the hold. Claim-once under the wallet lock, matching only a
+   * The company never received it: fail the row and so release the hold. Claim-once under the wallet lock, matching only a
    * row still pending with no provider id, so a webhook that lands first wins. Notifies after the commit.
    */
   private async failUnsentCryptoWithdrawal(row: CryptoRow): Promise<boolean> {
@@ -1111,7 +1064,7 @@ export class WithdrawalReconcilerService {
           idempotencyKey: null,
         },
       });
-      // B26: a sale whose send never reached OpenXSwitch fails with it, in this transaction.
+      // B26: a sale whose send never reached the company fails with it, in this transaction.
       const sale =
         count === 1 ? await applySaleSendOutcome(tx, row.id, 'failed') : null;
       return { claimed: count === 1, sale };

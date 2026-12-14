@@ -1,16 +1,7 @@
-import {
-  compareChains,
-  type ChainIndex,
-  type OpenXSwitchChains,
-} from '../../../services/openxswitch/openxswitch-chains';
-
-export type ChainDirectory = Pick<
-  OpenXSwitchChains,
-  'resolve' | 'snapshot' | 'requestRefresh'
->;
+import { compareChains, type ChainIndex } from '../wallets/chain-index';
 
 /**
- * B81 / M-2 / B2.3 F1: whether a balance line OpenXSwitch reported on `lineChain` belongs to a wallet on `walletChain`.
+ * B81 / M-2 / B2.3 F1: whether a balance line the company reported on `lineChain` belongs to a wallet on `walletChain`.
  * Only a `same` comparison under the canonical identity counts (compareChains): there is no text shortcut, so a line
  * spelled with a text that names more than one chain ("BSC" next to a chain named "BSC") never settles a "bsc" wallet.
  * Pure; O(1).
@@ -24,7 +15,7 @@ export function balanceLineOnWalletChain(
 }
 
 /**
- * Which of the wallets sharing one provider wallet id an OpenXSwitch event belongs to (M-1).
+ * Which of the wallets sharing one provider wallet id a company's event belongs to (M-1).
  * - `matched`: exactly one wallet is on the event's chain, and no wallet's own chain text is ambiguous.
  * - `unknown`: the event's chain text is not in the list, so no wallet can be vouched for or ruled out. A fresher list may
  *   settle it: the caller asks for one and answers retry-later.
@@ -33,7 +24,7 @@ export function balanceLineOnWalletChain(
  * - `ambiguous`: more than one wallet answers to it, the text names more than one chain (L-3), or a wallet's own chain
  *   is a real slug clash (two listed slugs that differ only in case). B2.4 F-A: a wallet's own chain is a stored slug
  *   (lookupStoredChain), so another chain's display name equal to it never makes it ambiguous, and never blocks the
- *   sibling wallets sharing its OpenXSwitch wallet id.
+ *   sibling wallets sharing its provider wallet id.
  * Only `matched` may be applied. Answering anything else never picks a wallet.
  */
 export type WalletMatch<W> =
