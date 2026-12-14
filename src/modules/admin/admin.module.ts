@@ -14,6 +14,10 @@ import { AdminLinks } from './auth/admin-links.service';
 import { AdminSessions } from './auth/admin-sessions.service';
 import { DojahModule } from '../../services/dojah/dojah.module';
 import { FlutterWaveModule } from '../../services/flutterwave/flutterwave.module';
+import { AdminComplianceController } from './compliance/admin-compliance.controller';
+import { AdminComplianceService } from './compliance/admin-compliance.service';
+import { CaseLinks } from './compliance/case-links';
+import { CloseCase } from './compliance/close-case';
 import { AdminCustomersController } from './customers/admin-customers.controller';
 import { AdminCustomersService } from './customers/admin-customers.service';
 import { AdminDashboardController } from './dashboard/admin-dashboard.controller';
@@ -38,6 +42,8 @@ import {
 import { AdminRolesService } from './roles/admin-roles.service';
 import { AdminStaffController } from './staff/admin-staff.controller';
 import { AdminStaffService } from './staff/admin-staff.service';
+import { AdminSupportController } from './support/admin-support.controller';
+import { AdminSupportService } from './support/admin-support.service';
 import { AdminTransactionsController } from './transactions/admin-transactions.controller';
 import { AdminTransactionsService } from './transactions/admin-transactions.service';
 import { AdminWalletsController } from './wallets/admin-wallets.controller';
@@ -61,6 +67,8 @@ import { AdminWalletsService } from './wallets/admin-wallets.service';
     AdminReviewsController,
     AdminKycController,
     AdminWalletsController,
+    AdminSupportController,
+    AdminComplianceController,
     AdminDashboardController,
   ],
   providers: [
@@ -85,11 +93,15 @@ import { AdminWalletsService } from './wallets/admin-wallets.service';
     ReturnWithdrawal,
     CloseReview,
     ApproveKyc,
+    CloseCase,
     ProposalHandlers,
     AdminProposals,
     AdminReviewsService,
     AdminKycService,
     AdminWalletsService,
+    AdminSupportService,
+    CaseLinks,
+    AdminComplianceService,
     AdminDashboardService,
   ],
 })

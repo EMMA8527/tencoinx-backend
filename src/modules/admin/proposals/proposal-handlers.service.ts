@@ -5,6 +5,7 @@ import {
   CreditDeposit,
   ReturnWithdrawal,
 } from '../reviews/review-proposals';
+import { CloseCase } from '../compliance/close-case';
 import type { ProposalHandler, ProposalKind } from './proposal-kinds';
 
 /** Which handler runs which kind. A kind without one does not compile. */
@@ -17,12 +18,14 @@ export class ProposalHandlers {
     giveBack: ReturnWithdrawal,
     close: CloseReview,
     approveKyc: ApproveKyc,
+    closeCase: CloseCase,
   ) {
     this.byKind = {
       CREDIT_DEPOSIT: credit,
       RETURN_WITHDRAWAL: giveBack,
       CLOSE: close,
       APPROVE_KYC: approveKyc,
+      CLOSE_CASE: closeCase,
     };
   }
 }

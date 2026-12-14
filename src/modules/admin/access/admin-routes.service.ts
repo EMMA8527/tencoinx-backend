@@ -24,8 +24,8 @@ export type AdminRoute = {
 
 /**
  * Default deny, checked when the app starts (docs-admin-design.md, section 2, rule 5): a controller under /api/admin without
- * the guard, or a handler that does not say who may call it, stops the app. So does a write that asks for a permission but
- * no fresh code (rule 7).
+ * the guard, or a handler that does not say who may call it, stops the app. So does a write that asks for a permission and
+ * says neither @RequireStepUp nor @WithoutStepUp (rule 7).
  */
 @Injectable()
 export class AdminRoutes implements OnModuleInit {
@@ -89,9 +89,14 @@ export function routesOf(controller: object): AdminRoute[] {
           `${handlerName} does not say who may call it: add @RequirePermission`,
         );
       }
-      const stepUp = Reflect.getMetadata(ADMIN_STEP_UP, handler) === true;
+      const declared: unknown = Reflect.getMetadata(ADMIN_STEP_UP, handler);
+      const stepUp = declared === true;
       const method = RequestMethod[verb];
-      if (access.kind === 'permission' && method !== 'GET' && !stepUp) {
+      if (
+        access.kind === 'permission' &&
+        method !== 'GET' &&
+        declared === undefined
+      ) {
         throw new Error(
           `${handlerName} changes something without @RequireStepUp`,
         );

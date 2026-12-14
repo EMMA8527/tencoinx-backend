@@ -3,16 +3,18 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import type { AdminActor } from '../access/admin-access';
 import { holds, type Permission } from '../access/permissions';
+import { AdminComplianceService } from '../compliance/admin-compliance.service';
 import { AdminKycService } from '../kyc/admin-kyc.service';
 import { AdminProposals } from '../proposals/admin-proposals.service';
 import { MAY_SEE_SOME } from '../proposals/proposal-kinds';
 import { AdminReviewsService } from '../reviews/admin-reviews.service';
+import { AdminSupportService } from '../support/admin-support.service';
 import { AdminTransactionsService } from '../transactions/admin-transactions.service';
 
 /** Days are those of Lagos, where the company works. */
 const ZONE = Prisma.sql`'Africa/Lagos'`;
 const DAYS = 14;
-const PENDING_TOO_LONG = Prisma.sql`interval '1 hour'`;
+const PENDING_TOO_LONG_HOURS = 1;
 
 /** The first page: what needs somebody, and how the days go. What an admin may not see is null. Reads only. */
 @Injectable()
@@ -23,6 +25,8 @@ export class AdminDashboardService {
     private readonly kyc: AdminKycService,
     private readonly proposals: AdminProposals,
     private readonly transactions: AdminTransactionsService,
+    private readonly tickets: AdminSupportService,
+    private readonly cases: AdminComplianceService,
   ) {}
 
   async read({ permissions }: AdminActor) {
@@ -34,26 +38,44 @@ export class AdminDashboardService {
     const seesReviews = can('reviews:view');
     const seesKyc = can('kyc:view');
     const seesProposals = MAY_SEE_SOME.some(can);
+    const seesTickets = can('support:view');
+    const seesCases = can('compliance:view');
 
-    const [reviews, kyc, openProposals, pendingOver1h, customers, today, days] =
-      await Promise.all([
-        seesReviews ? this.reviews.summary() : null,
-        seesKyc ? this.kyc.summary() : null,
-        seesProposals ? this.proposals.countOpen(permissions) : null,
-        seesMoney ? this.pendingTooLong() : null,
-        seesCustomers ? this.customers() : null,
-        seesMoney
-          ? this.transactions.totals({ from: clock.today, before: clock.now })
-          : null,
-        seesMoney || seesCustomers ? this.days() : null,
-      ]);
+    const [
+      reviews,
+      kyc,
+      openProposals,
+      pendingOver1h,
+      openTickets,
+      openCases,
+      customers,
+      today,
+      days,
+    ] = await Promise.all([
+      seesReviews ? this.reviews.summary() : null,
+      seesKyc ? this.kyc.summary() : null,
+      seesProposals ? this.proposals.countOpen(permissions) : null,
+      seesMoney ? this.transactions.countOpenFor(PENDING_TOO_LONG_HOURS) : null,
+      seesTickets ? this.tickets.countOpen() : null,
+      seesCases ? this.cases.countOpen(permissions) : null,
+      seesCustomers ? this.customers() : null,
+      seesMoney
+        ? this.transactions.totals({ from: clock.today, before: clock.now })
+        : null,
+      seesMoney || seesCustomers ? this.days() : null,
+    ]);
     const oldest = reviews
       ?.flatMap(({ oldestAt }) => oldestAt ?? [])
       .sort()
       .at(0);
     return {
       attention:
-        seesReviews || seesKyc || seesProposals || seesMoney
+        seesReviews ||
+        seesKyc ||
+        seesProposals ||
+        seesMoney ||
+        seesTickets ||
+        seesCases
           ? {
               reviews: reviews
                 ? reviews.reduce((sum, { count }) => sum + count, 0)
@@ -62,6 +84,9 @@ export class AdminDashboardService {
               kycReviews: kyc?.review ?? null,
               openProposals,
               pendingOver1h,
+              openTickets,
+              // Only those this admin may know of.
+              openCases,
             }
           : null,
       customers,
@@ -82,20 +107,6 @@ export class AdminDashboardService {
         })) ?? null,
       asOf: clock.now.toISOString(),
     };
-  }
-
-  /** Everything that has been open for more than an hour, set aside or not. Indexes (status, created_at) and (type, status). */
-  private async pendingTooLong(): Promise<number> {
-    const [{ count }] = await this.prisma.$queryRaw<{ count: number }[]>`
-      SELECT (
-        (SELECT count(*) FROM fiat_transactions WHERE status IN ('PENDING', 'PROCESSING')
-          AND created_at < now() - ${PENDING_TOO_LONG})
-        + (SELECT count(*) FROM crypto_transactions WHERE type IN ('WITHDRAW', 'DEPOSIT') AND status = 'pending'
-          AND created_at < now() - ${PENDING_TOO_LONG})
-        + (SELECT count(*) FROM crypto_trade_transactions WHERE status IN ('PENDING', 'PROCESSING')
-          AND created_at < now() - ${PENDING_TOO_LONG})
-      )::int AS count`;
-    return count;
   }
 
   /** Closed accounts are not counted. One pass over the customers. */

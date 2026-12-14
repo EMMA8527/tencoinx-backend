@@ -1,5 +1,6 @@
 import { Transform } from 'class-transformer';
 import { IsIn, IsOptional, IsUUID, Matches } from 'class-validator';
+import { trimmed } from '../auth/admin-auth.dto';
 import { AdminPageDto, AdminReasonDto, emptyIsNone } from '../shared/list.dto';
 import {
   REVIEW_PROPOSALS,
@@ -36,6 +37,14 @@ export class AdminReviewsQueryDto extends AdminPageDto {
 export class ProposeForReviewDto extends AdminReasonDto {
   @IsIn(REVIEW_PROPOSALS)
   action: ReviewProposal;
+
+  /** CLOSE of an unmatched deposit: the provider's reference of the refund that sent the money back. */
+  @IsOptional()
+  @Transform(trimmed)
+  @Matches(/^[A-Za-z0-9][A-Za-z0-9 ._/-]{2,99}$/, {
+    message: 'refundReference must be 3 to 100 letters, digits, ., _, / or -',
+  })
+  refundReference?: string;
 
   /** CREDIT_DEPOSIT, when nobody is known to own the deposit. */
   @IsOptional()

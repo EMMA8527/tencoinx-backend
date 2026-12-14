@@ -88,6 +88,31 @@ export const PERMISSIONS = {
     'Approve changes',
     'Approve or refuse what another admin proposed.',
   ],
+  'support:view': [
+    'Support',
+    'See support tickets',
+    'What customers ask, what was answered, and the notes of staff.',
+  ],
+  'support:manage': [
+    'Support',
+    'Answer support tickets',
+    'Reply, write notes, assign and resolve tickets, and refer them to compliance.',
+  ],
+  'compliance:view': [
+    'Compliance',
+    'See compliance cases',
+    'Every case but those about suspicious activity.',
+  ],
+  'compliance:manage': [
+    'Compliance',
+    'Work compliance cases',
+    'Open, assign, change and close cases, and decide the closing of one that needs two people.',
+  ],
+  'compliance:reports': [
+    'Compliance',
+    'See suspicious-activity cases',
+    'Cases about suspicious activity and what was reported. Nobody without this may know that one exists.',
+  ],
   'integrations:view': [
     'System',
     'See integrations',

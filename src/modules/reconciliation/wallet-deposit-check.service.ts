@@ -28,7 +28,11 @@ import type {
   WalletTransaction,
 } from '../crypto/wallets/wallet-provider';
 import { WalletProviders } from '../crypto/wallets/wallet-providers.service';
-import { placeholderId } from './missing-deposit';
+import {
+  CLOSED_WITHOUT_ID,
+  CREDITED_AFTER_CLOSING,
+  placeholderId,
+} from './missing-deposit';
 import { reconcileBackoffMs } from './withdrawal-reconciler.service';
 
 const RUN_LOCK_KEY = 'wallet-deposits:check:lock';
@@ -219,7 +223,38 @@ export class WalletDepositCheckService {
       );
     }
     await this.lookAtDue(provider, now, keepAlive, summary);
+    await this.reportAfterClosing(provider);
     return summary;
+  }
+
+  /**
+   * B328: staff closed a deposit the company listed without an id. If it gets one later it is credited like any other, once,
+   * whether its webhook or this check brings it: right, since closing paid nothing out, but not to pass unseen. No record ties
+   * the two together, so this looks for a deposit made before the closing and credited after it, and says so once for each
+   * closed item. One query, over the few rows in that state.
+   */
+  private async reportAfterClosing({
+    id: provider,
+    name,
+  }: WalletProvider): Promise<void> {
+    const found = await this.prisma.$queryRaw<
+      { id: string; transactionId: string }[]
+    >`
+      UPDATE missing_wallet_deposits m SET last_result = ${CREDITED_AFTER_CLOSING}, updated_at = now()
+      FROM (
+        SELECT DISTINCT ON (closed.id) closed.id, t.id AS transaction_id
+        FROM missing_wallet_deposits closed JOIN crypto_transactions t ON t.provider = closed.provider
+          AND t.type = 'DEPOSIT' AND t.status = ${CRYPTO_TX_STATUS.SUCCESS}
+          AND t.created_at > closed.closed_at AND t.confirmed_at < closed.closed_at
+        WHERE closed.status = 'CLOSED_BY_STAFF' AND closed.provider = ${provider}::"WalletProviderId"
+          AND closed.last_result = ${CLOSED_WITHOUT_ID}
+        ORDER BY closed.id, t.created_at) late
+      WHERE m.id = late.id RETURNING m.id, late.transaction_id AS "transactionId"`;
+    for (const { id, transactionId } of found) {
+      this.logger.error(
+        `[${name} deposits] staff closed a deposit without an id (missing deposit=${id}), and one from before that was credited afterwards (crypto transaction=${transactionId}): it may be the same`,
+      );
+    }
   }
 
   /** Step 1. Throws when a page cannot be had; what was read before it is saved. */

@@ -28,6 +28,12 @@ export const PROPOSAL_KINDS = {
     propose: 'kyc:manage',
     decide: 'kyc:manage',
   },
+  /** Also compliance:reports, for a case about suspicious activity (compliance/case-visibility.ts). */
+  CLOSE_CASE: {
+    view: 'compliance:view',
+    propose: 'compliance:manage',
+    decide: 'compliance:manage',
+  },
 } as const satisfies Record<
   string,
   Record<'view' | 'propose' | 'decide', Permission>
@@ -88,6 +94,8 @@ export interface PreparedAction {
   readonly resourceId: string;
   /** Exactly what is stored, and what `prepare` will be given at approval. */
   readonly input: Prisma.JsonObject;
+  /** Whom it is about, for the list. Null: nobody is known. */
+  readonly customerId: string | null;
   /**
    * In the transaction: locks the record, reads it again and puts it beside the provider's answer. Writes nothing. Throws
    * `conflict` when the action is not possible: at approval that means something changed.

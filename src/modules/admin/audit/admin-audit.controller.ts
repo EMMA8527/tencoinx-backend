@@ -1,7 +1,11 @@
 import { Get, Query } from '@nestjs/common';
 import { Transform } from 'class-transformer';
 import { IsIn, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
-import { RequirePermission } from '../access/admin-access';
+import {
+  CurrentAdmin,
+  RequirePermission,
+  type SignedInContext,
+} from '../access/admin-access';
 import { AdminController } from '../access/admin-controller.decorator';
 import { AdminDatedPageDto, emptyIsNone } from '../shared/list.dto';
 import { AdminAuditReader } from './admin-audit.reader';
@@ -48,7 +52,10 @@ export class AdminAuditController {
 
   @Get()
   @RequirePermission('audit:view')
-  list(@Query() query: AdminAuditQueryDto) {
-    return this.reader.list(query);
+  list(
+    @Query() query: AdminAuditQueryDto,
+    @CurrentAdmin() { actor }: SignedInContext,
+  ) {
+    return this.reader.list(actor.permissions, query);
   }
 }

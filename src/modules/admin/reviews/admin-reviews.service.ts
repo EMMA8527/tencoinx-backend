@@ -16,7 +16,6 @@ import { holds } from '../access/permissions';
 import { hasProviderId } from '../../reconciliation/missing-deposit';
 import { AdminAudit } from '../audit/admin-audit.service';
 import { AdminProposals } from '../proposals/admin-proposals.service';
-import type { ProposalKind } from '../proposals/proposal-kinds';
 import { conflict } from '../shared/admin-errors';
 import { holdActor } from '../shared/admin-locks';
 import {
@@ -44,13 +43,16 @@ import type {
   AdminReviewsQueryDto,
   ProposeForReviewDto,
 } from './admin-reviews.dto';
+import { CLOSABLE_SOURCES } from './review-proposals';
 import {
   chargeMayBeLookedAtAgain,
+  depositMayBeClosed,
   depositMayBeCredited,
   fiatMayBeClosed,
   fiatMayBeLookedAtAgain,
   fiatMayBeReturned,
   MISSING_DEPOSIT_REASON,
+  missingDepositMayBeClosed,
   missingDepositMayBeLookedAtAgain,
   REVIEW_SOURCES,
   type ReviewAction,
@@ -196,7 +198,7 @@ export class AdminReviewsService {
   async propose(
     context: SignedInContext,
     item: Item,
-    { action, customerId, reason }: ProposeForReviewDto,
+    { action, customerId, refundReference, reason }: ProposeForReviewDto,
   ) {
     if (!(await this.load([item])).length) {
       throw new NotFoundException('This item is not in the queue');
@@ -207,16 +209,22 @@ export class AdminReviewsService {
       ]);
     }
     // What is possible here at all. Whether the provider and the row's state allow it is the handler's to say.
-    if (SOURCE_OF[action] !== item.source) {
+    if (!SOURCES_OF[action].includes(item.source)) {
       throw conflict('This cannot be done with this item.');
     }
-    const kind: ProposalKind = action;
+    const wasSentBack =
+      action === 'CLOSE' && item.source === 'UNMATCHED_DEPOSIT';
+    if (wasSentBack !== (refundReference !== undefined)) {
+      throw new BadRequestException([
+        wasSentBack
+          ? 'refundReference is needed: the reference of the refund that sent the money back'
+          : 'refundReference is only for closing a deposit that was sent back',
+      ]);
+    }
     return this.proposals.propose(
       context,
-      kind,
-      action === 'CREDIT_DEPOSIT'
-        ? { depositId: item.id, customerId: customerId ?? null }
-        : { transactionId: item.id },
+      action,
+      inputFor(action, item, { customerId, refundReference }),
       reason,
     );
   }
@@ -400,7 +408,10 @@ export class AdminReviewsService {
             ),
           ],
           transaction: null,
-          possible: allowed('CREDIT_DEPOSIT', depositMayBeCredited(row)),
+          possible: [
+            ...allowed('CREDIT_DEPOSIT', depositMayBeCredited(row)),
+            ...allowed('CLOSE', depositMayBeClosed(row)),
+          ],
         };
       }
       case 'CHARGE': {
@@ -438,21 +449,47 @@ export class AdminReviewsService {
             ),
           ],
           transaction: null,
-          possible: allowed(
-            'LOOK_AGAIN',
-            missingDepositMayBeLookedAtAgain(row, enabled),
-          ),
+          possible: [
+            ...allowed(
+              'LOOK_AGAIN',
+              missingDepositMayBeLookedAtAgain(row, enabled),
+            ),
+            ...allowed('CLOSE', missingDepositMayBeClosed(row)),
+          ],
         };
       }
     }
   }
 }
 
-const SOURCE_OF: Record<ReviewProposal, ReviewSource> = {
-  CREDIT_DEPOSIT: 'UNMATCHED_DEPOSIT',
-  RETURN_WITHDRAWAL: 'FIAT',
-  CLOSE: 'FIAT',
+const SOURCES_OF: Record<ReviewProposal, readonly ReviewSource[]> = {
+  CREDIT_DEPOSIT: ['UNMATCHED_DEPOSIT'],
+  RETURN_WITHDRAWAL: ['FIAT'],
+  CLOSE: CLOSABLE_SOURCES,
 };
+
+/** What each kind's handler reads (review-proposals.ts). */
+function inputFor(
+  action: ReviewProposal,
+  { source, id }: Item,
+  {
+    customerId,
+    refundReference,
+  }: Pick<ProposeForReviewDto, 'customerId' | 'refundReference'>,
+): Prisma.JsonObject {
+  switch (action) {
+    case 'CREDIT_DEPOSIT':
+      return { depositId: id, customerId: customerId ?? null };
+    case 'RETURN_WITHDRAWAL':
+      return { transactionId: id };
+    case 'CLOSE':
+      return {
+        source,
+        id,
+        ...(refundReference === undefined ? {} : { refundReference }),
+      };
+  }
+}
 
 const allowed = (action: ReviewAction, may: boolean): ReviewAction[] =>
   may ? [action] : [];

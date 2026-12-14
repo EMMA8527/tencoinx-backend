@@ -18,6 +18,10 @@ import { PAGE_DEFAULT, PAGE_MAX } from './cursor';
 export const emptyIsNone = ({ value }: { value: unknown }) =>
   typeof value === 'string' ? value.trim() || undefined : value;
 
+/** An id in a body, in the one spelling we store: see IdPipe. */
+export const lowerCaseId = ({ value }: { value: unknown }) =>
+  typeof value === 'string' ? value.toLowerCase() : value;
+
 export class AdminPageDto {
   @IsOptional()
   @IsString()
@@ -54,7 +58,7 @@ const BARE_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const ZONED = /T.*(Z|[+-]\d{2}:?\d{2})$/;
 
 /** A bare date or a time with its zone. A time without one would be read in this server's zone. */
-function readTime(text: string, name: string): Date {
+export function readTime(text: string, name: string): Date {
   const date = new Date(text);
   const year = date.getUTCFullYear();
   if (

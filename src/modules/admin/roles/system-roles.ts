@@ -24,7 +24,8 @@ export const SYSTEM_ROLES: readonly SystemRole[] = [
   {
     key: 'compliance',
     name: 'Compliance',
-    description: 'Identity checks, restricted accounts and the review queue.',
+    description:
+      'Identity checks, compliance cases, restricted accounts and the review queue.',
     permissions: [
       'customers:view',
       'customers:view_private',
@@ -34,6 +35,10 @@ export const SYSTEM_ROLES: readonly SystemRole[] = [
       'transactions:view',
       'reviews:view',
       'reviews:manage',
+      'support:view',
+      'compliance:view',
+      'compliance:manage',
+      'compliance:reports',
       'audit:view',
       'reports:view',
     ],
@@ -61,14 +66,20 @@ export const SYSTEM_ROLES: readonly SystemRole[] = [
     key: 'support',
     name: 'Support',
     description:
-      'Helps customers: sees accounts and transactions, with contact details masked.',
-    permissions: ['customers:view', 'kyc:view', 'transactions:view'],
+      'Answers support tickets: sees accounts and transactions, with contact details masked.',
+    permissions: [
+      'customers:view',
+      'kyc:view',
+      'transactions:view',
+      'support:view',
+      'support:manage',
+    ],
   },
   {
     key: 'auditor',
     name: 'Auditor',
     description:
-      'Sees everything but private contact details. Changes nothing.',
+      'Sees everything but private contact details and suspicious-activity cases. Changes nothing.',
     permissions: PERMISSION_KEYS.filter((key) => key.endsWith(':view')),
   },
 ];

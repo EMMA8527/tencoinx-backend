@@ -62,6 +62,16 @@ const PROVIDERS: Record<TransactionKind, Prisma.Sql | null> = {
   TRADE: null,
 };
 
+/** What "still open" means in each table. Indexes (status, created_at) and (type, status). */
+const STILL_OPEN: Record<TransactionKind, Prisma.Sql> = {
+  FIAT: Prisma.sql`t.status IN ('PENDING', 'PROCESSING')`,
+  CRYPTO: Prisma.sql`t.type IN ('WITHDRAW', 'DEPOSIT') AND t.status = 'pending'`,
+  TRADE: Prisma.sql`t.status IN ('PENDING', 'PROCESSING')`,
+};
+/** Open for longer than so many hours, set aside or not: the list's filter and the dashboard's count (B331). */
+const openFor = (kind: TransactionKind, hours: number): Prisma.Sql =>
+  Prisma.sql`(${STILL_OPEN[kind]} AND t.created_at < now() - make_interval(hours => ${hours}::int))`;
+
 type Found = Cursor & { kind: TransactionKind };
 type TimelineStep = { at: Date; label: string; detail: string | null };
 type Related = {
@@ -123,6 +133,17 @@ export class AdminTransactionsService {
       limit,
     );
     return { data: await this.load(rows), nextCursor };
+  }
+
+  /** How many the list shows for `openForHours`, over the three kinds. */
+  async countOpenFor(hours: number): Promise<number> {
+    const counts = TRANSACTION_KINDS.map(
+      (kind) =>
+        Prisma.sql`(SELECT count(*) FROM ${TABLES[kind]} t WHERE ${openFor(kind, hours)})`,
+    );
+    const [row] = await this.prisma.$queryRaw<{ count: number }[]>`
+      SELECT (${Prisma.join(counts, ' + ')})::int AS count`;
+    return row.count;
   }
 
   /** Per kind and currency, never added across them. The last 30 days unless told; at most a year and a day. */
@@ -194,7 +215,7 @@ export class AdminTransactionsService {
   }
 
   /** The rows in full, in the order given: one query per kind. */
-  private async load(
+  async load(
     found: readonly { kind: TransactionKind; id: string }[],
   ): Promise<TransactionRow[]> {
     const where = (kind: TransactionKind) => ({
@@ -454,6 +475,8 @@ function filtersFor(
         : Prisma.sql`NOT t.needs_review`,
     );
   }
+  if (query.openForHours !== undefined)
+    filters.push(openFor(kind, query.openForHours));
   if (query.search !== undefined) {
     const { search } = query;
     const providers = PROVIDERS[kind];
