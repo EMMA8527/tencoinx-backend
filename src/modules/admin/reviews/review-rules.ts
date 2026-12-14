@@ -75,25 +75,27 @@ const LOOK_AGAIN: Record<ReviewReason, 'again' | 'final' | 'crypto'> = {
 
 /**
  * Whether a parked bank deposit can be credited. The credit path's own rules decide (planChargeCredit): `maybe` means its
- * answer can have changed since the deposit was parked. `never`: it cannot, so it is not offered.
+ * answer can have changed since the deposit was parked. `return`: it cannot, and the money has to go back to the payer, after
+ * which the deposit can be closed (B329). `never`: no tool yet.
  */
-const CREDITABLE: Record<UnmatchedDepositReason, 'maybe' | 'never'> = {
-  UNKNOWN_CUSTOMER: 'maybe',
-  CURRENCY_MISMATCH: 'maybe',
-  SETTLED_AMOUNT_MISSING: 'maybe',
-  SETTLED_AMOUNT_INVALID: 'maybe',
-  AMOUNT_PRECISION: 'maybe',
-  // How the money came does not change, and a closed account has no wallet to credit. It has to go back to the payer.
-  UNSUPPORTED_PAYMENT_TYPE: 'never',
-  ACCOUNT_CLOSED: 'never',
-  // OpenXSwitch.
-  CHAIN_MISMATCH: 'never',
-  CHAIN_AMBIGUOUS: 'never',
-  CHAIN_UNRESOLVED: 'never',
-  RECORD_CONFLICT: 'never',
-  // In a wallet already.
-  SETTLED_CONFLICT: 'never',
-};
+const CREDITABLE: Record<UnmatchedDepositReason, 'maybe' | 'return' | 'never'> =
+  {
+    UNKNOWN_CUSTOMER: 'maybe',
+    CURRENCY_MISMATCH: 'maybe',
+    SETTLED_AMOUNT_MISSING: 'maybe',
+    SETTLED_AMOUNT_INVALID: 'maybe',
+    AMOUNT_PRECISION: 'maybe',
+    // How the money came does not change, and a closed account has no wallet to credit.
+    UNSUPPORTED_PAYMENT_TYPE: 'return',
+    ACCOUNT_CLOSED: 'return',
+    // OpenXSwitch.
+    CHAIN_MISMATCH: 'never',
+    CHAIN_AMBIGUOUS: 'never',
+    CHAIN_UNRESOLVED: 'never',
+    RECORD_CONFLICT: 'never',
+    // In a wallet already.
+    SETTLED_CONFLICT: 'never',
+  };
 
 export const OPEN_STATUSES: TransactionStatus[] = [
   TransactionStatus.PENDING,
@@ -155,13 +157,28 @@ export const missingDepositMayBeLookedAtAgain = (
   row.status === MissingDepositStatus.NEEDS_REVIEW &&
   hasProviderId(row);
 
-export const depositMayBeCredited = (
-  row: Pick<
-    UnmatchedDeposit,
-    'status' | 'provider' | 'reason' | 'providerTransactionId'
-  >,
+/**
+ * A listed crypto deposit without an id (B328): nothing can fetch it, so no look can ever settle it. One with an id may still
+ * be credited, and is never closed by hand.
+ */
+export const missingDepositMayBeClosed = (
+  row: Pick<MissingWalletDeposit, 'status' | 'providerTransactionId'>,
 ): boolean =>
+  row.status === MissingDepositStatus.NEEDS_REVIEW && !hasProviderId(row);
+
+type DepositState = Pick<
+  UnmatchedDeposit,
+  'status' | 'provider' | 'reason' | 'providerTransactionId'
+>;
+
+const isParkedCharge = (row: DepositState): boolean =>
   row.status === UnmatchedDepositStatus.NEEDS_REVIEW &&
   row.provider === FLUTTERWAVE &&
-  CREDITABLE[row.reason] === 'maybe' &&
   /^[1-9]\d{0,15}$/.test(row.providerTransactionId);
+
+/** A bank deposit that can only go back to its payer (B329). CloseReview checks under its lock that this is still so. */
+export const depositMayBeClosed = (row: DepositState): boolean =>
+  isParkedCharge(row) && CREDITABLE[row.reason] === 'return';
+
+export const depositMayBeCredited = (row: DepositState): boolean =>
+  isParkedCharge(row) && CREDITABLE[row.reason] === 'maybe';

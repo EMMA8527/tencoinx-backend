@@ -4,7 +4,8 @@
  *
  *   npx nest build && DATABASE_URL=postgresql://tcx@127.0.0.1:55432/tencoinx_admin node scripts/measure-admin-queries.js [--keep]
  *
- * It empties the database before it fills it and, without --keep, again at the end.
+ * It empties the database before it fills it and, without --keep, again at the end. The made-up staff and audit entries stay
+ * (that log cannot be emptied); the end-to-end checks remove them when they start.
  */
 const path = require('node:path');
 const { Client } = require('pg');
@@ -52,6 +53,21 @@ const FILL = [
    SELECT ${id('d', 'n')}, 'flutterWave', n, 'F' || n, 100, 'NGN', 'UNKNOWN_CUSTOMER', now() - n * interval '1 hour' FROM generate_series(1, 500) n`,
   `INSERT INTO pending_charges (id, provider, provider_transaction_id, status, last_provider_status, review_reason, created_at)
    SELECT ${id('g', 'n')}, 'flutterWave', n, (CASE WHEN n % 100 = 0 THEN 'NEEDS_REVIEW' ELSE 'CREDITED' END)::"PendingChargeStatus", 'pending', 'still-open-after-max-attempts', now() - n * interval '1 hour' FROM generate_series(1, 20000) n`,
+  // D-035. 300,000 tickets, one in a hundred open; 100,000 cases, one in ten not closed and one in twenty restricted; and an
+  // audit log in which one entry in three is about a case, so that what must be hidden is common.
+  `INSERT INTO admin_roles (id, name, permissions) VALUES (${id('r', '1')}, 'Measure', ARRAY['*']) ON CONFLICT DO NOTHING`,
+  `INSERT INTO admin_users (id, email, name, status, role_id) SELECT ${id('s', 'n')}, 'm' || n || '@staff.test', 'Staff ' || n, 'ACTIVE', ${id('r', '1')} FROM generate_series(1, 20) n ON CONFLICT DO NOTHING`,
+  `INSERT INTO support_tickets (id, number, subject, category, status, priority, customer_id, assignee_id, message_count, last_message_at, waiting_since, resolved_at, closed_at, created_at, request_key)
+   SELECT ${id('h', 'n')}, 'TKT-' || n, 'Question number ' || n, 'DEPOSIT', s::"SupportTicketStatus", (ARRAY['LOW', 'NORMAL', 'HIGH', 'URGENT'])[n % 4 + 1]::"SupportTicketPriority", ${id('u', `(n % ${USERS}) + 1`)}, CASE WHEN n % 3 = 0 THEN ${id('s', '(n % 20) + 1')} END, 0,
+     at, CASE s WHEN 'OPEN' THEN at END, CASE WHEN s IN ('RESOLVED', 'CLOSED') THEN at END, CASE s WHEN 'CLOSED' THEN at END, at, 'm' || n
+   FROM (SELECT n, now() - n * interval '2 minutes' AS at, CASE WHEN n % 100 = 0 THEN 'OPEN' WHEN n % 100 = 1 THEN 'WAITING_CUSTOMER' WHEN n % 100 = 2 THEN 'RESOLVED' ELSE 'CLOSED' END AS s FROM generate_series(1, 300000) n) t`,
+  `INSERT INTO compliance_cases (id, number, type, severity, status, source, title, details, restricted, two_person_close, customer_id, assignee_id, created_by_id, due_at, outcome, close_reason, closed_by_id, closed_at, created_at, request_key)
+   SELECT ${id('i', 'n')}, 'CASE-' || n, (CASE WHEN n % 20 = 0 THEN 'SUSPICIOUS_ACTIVITY' ELSE 'POLICY' END)::"ComplianceCaseType", 'LOW', (CASE WHEN o THEN 'OPEN' ELSE 'CLOSED' END)::"ComplianceCaseStatus", 'MANUAL', 'Matter number ' || n, 'x', n % 20 = 0, n % 20 = 0, ${id('u', `(n % ${USERS}) + 1`)},
+     CASE WHEN n % 3 = 0 THEN ${id('s', '(n % 20) + 1')} END, ${id('s', '1')}, at + interval '30 days', CASE WHEN NOT o THEN 'NO_ACTION'::"ComplianceCaseOutcome" END, CASE WHEN NOT o THEN 'x' END, CASE WHEN NOT o THEN ${id('s', '2')} END, CASE WHEN NOT o THEN at END, at, 'm' || n
+   FROM (SELECT n, now() - n * interval '5 minutes' AS at, n % 20 IN (0, 1) AS o FROM generate_series(1, 100000) n) t`,
+  `INSERT INTO compliance_case_links (id, case_id, kind, record_id, transaction_kind, added_by_id) SELECT ${id('l', 'n')}, ${id('i', 'n')}, 'TRANSACTION', ${id('f', 'n')}, 'FIAT', ${id('s', '1')} FROM generate_series(1, 100000) n`,
+  `INSERT INTO admin_audit_logs (id, admin_name, action, resource, resource_id, description, result, created_at)
+   SELECT ${id('j', 'n')}, 'Staff 1', 'measure', CASE WHEN n % 3 = 0 THEN 'compliance_case' ELSE 'customer' END, CASE WHEN n % 3 = 0 THEN ${id('i', '(n % 100000) + 1')} ELSE ${id('u', `(n % ${USERS}) + 1`)} END::text, 'Entry', 'success', now() - n * interval '1 minute' FROM generate_series(1, 500000) n ON CONFLICT DO NOTHING`,
 ];
 
 async function main() {
@@ -74,7 +90,15 @@ async function main() {
   const kyc = service('kyc/admin-kyc.service', 'AdminKycService', prisma, null, proposals, null);
   const wallets = service('wallets/admin-wallets.service', 'AdminWalletsService', prisma);
   const transactions = service('transactions/admin-transactions.service', 'AdminTransactionsService', prisma);
-  const dashboard = service('dashboard/admin-dashboard.service', 'AdminDashboardService', prisma, reviews, kyc, proposals, transactions);
+  const audit = service('audit/admin-audit.reader', 'AdminAuditReader', prisma);
+  const tickets = service('support/admin-support.service', 'AdminSupportService', prisma, null, audit, transactions, null);
+  const cases = service('compliance/admin-compliance.service', 'AdminComplianceService', prisma, null, audit, proposals, null);
+  const dashboard = service('dashboard/admin-dashboard.service', 'AdminDashboardService', prisma, reviews, kyc, proposals, transactions, tickets, cases);
+  const [{ id: staff }] = await prisma.$queryRawUnsafe(`SELECT ${id('s', '4')} AS id`);
+  const [{ id: customer }] = await prisma.$queryRawUnsafe(`SELECT ${id('u', '4242')} AS id`);
+  const [{ id: transaction }] = await prisma.$queryRawUnsafe(`SELECT ${id('f', '4242')} AS id`);
+  const me = { id: staff, permissions: ['*'] };
+  const blind = { id: staff, permissions: ['support:view', 'compliance:view', 'audit:view'] };
   const page = { limit: 25 };
   const second = (read) => async () => read((await read(undefined)).nextCursor);
   const calls = {
@@ -94,7 +118,29 @@ async function main() {
     'wallets, NGN, search': () => wallets.list({ ...page, type: 'FIAT', currency: 'NGN', search: 'person_4242' }),
     'wallets, USDT': () => wallets.list({ ...page, type: 'CRYPTO', currency: 'USDT' }),
     'dashboard': () => dashboard.read({ permissions: ['*'] }),
-    'dashboard: pending over an hour': () => dashboard.pendingTooLong(),
+    'dashboard: pending over an hour': () => transactions.countOpenFor(1),
+    'transactions, open for a day': () => transactions.list({ ...page, openForHours: 24 }),
+    'tickets, first page': () => tickets.list(me, page),
+    'tickets, second page': second((cursor) => tickets.list(me, { ...page, cursor })),
+    'tickets, past the open ones': () => tickets.list(me, { ...page, status: 'CLOSED' }),
+    'tickets, mine': () => tickets.list(me, { ...page, assignee: 'me' }),
+    'tickets, of nobody and open': () => tickets.list(me, { ...page, assignee: 'none', status: 'OPEN' }),
+    'tickets, one customer': () => tickets.list(me, { ...page, customerId: customer }),
+    'tickets, one transaction': () => tickets.list(me, { ...page, transactionKind: 'FIAT', transactionId: transaction }),
+    'tickets, search': () => tickets.list(me, { ...page, search: 'number 4242' }),
+    'tickets, search for nothing': () => tickets.list(me, { ...page, search: 'nothing has this' }),
+    'tickets summary': () => tickets.summary(me),
+    ...Object.fromEntries([['may see all', me], ['may not', blind]].flatMap(([who, actor]) => [
+      [`cases, ${who}`, () => cases.list(actor, page)],
+      [`cases, ${who}, second page`, second((cursor) => cases.list(actor, { ...page, cursor }))],
+      [`cases, ${who}, suspicious`, () => cases.list(actor, { ...page, type: 'SUSPICIOUS_ACTIVITY' })],
+      [`cases, ${who}, overdue`, () => cases.list(actor, { ...page, overdue: 'true' })],
+      [`cases, ${who}, one transaction`, () => cases.list(actor, { ...page, transactionKind: 'FIAT', transactionId: transaction })],
+      [`cases, ${who}, search`, () => cases.list(actor, { ...page, search: 'number 4242' })],
+      [`cases summary, ${who}`, () => cases.summary(actor)],
+      [`audit log, ${who}`, () => audit.list(actor.permissions, page)],
+      [`audit log of cases, ${who}`, () => audit.list(actor.permissions, { ...page, resource: 'compliance_case' })],
+    ])),
     'dashboard: customers': () => dashboard.customers(),
     'dashboard: 14 days': () => dashboard.days(),
   };

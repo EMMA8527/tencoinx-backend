@@ -273,6 +273,9 @@ model User {
   cryptoTradeTransactions  CryptoTradeTransaction[]
   quidaxRampQuotes         QuidaxRampQuote[]
   unmatchedDeposits        UnmatchedDeposit[]
+  supportTickets           SupportTicket[]
+  complianceCases          ComplianceCase[]
+  adminProposals           AdminProposal[]
 
   usernameHolds UsernameHold[]
 
@@ -1066,6 +1069,8 @@ enum UnmatchedDepositReason {
 enum UnmatchedDepositStatus {
   NEEDS_REVIEW
   RESOLVED
+  /// B329: it went back to whoever paid it, two admins say. Nothing was credited, and no later delivery credits it.
+  CLOSED_BY_STAFF
 }
 
 /// Suspense for deposits that reached us but cannot be credited (B37). One row per provider transaction, written from the
@@ -1170,6 +1175,9 @@ enum MissingDepositStatus {
   NOT_OURS
   /// The check could not finish it: a person must look. It is still looked at, slowly, and closes itself if that works.
   NEEDS_REVIEW
+  /// B328: listed without an id, so nothing could ever settle it, and two admins took it out of the queue. The row stays:
+  /// its unique placeholder keeps the same item from coming back.
+  CLOSED_BY_STAFF
 }
 
 /// B302: how far the check for missed crypto deposits has read a wallet company's list. One row per company account, because
@@ -1435,6 +1443,15 @@ model AdminUser {
   linkTokens               AdminLinkToken[]
   loginChallenges          AdminLoginChallenge[]
   recoveryCodes            AdminRecoveryCode[]
+  ticketsAssigned          SupportTicket[]
+  ticketMessages           SupportMessage[]
+  ticketNotes              SupportNote[]
+  casesAssigned            ComplianceCase[]      @relation("CaseAssignee")
+  casesOpened              ComplianceCase[]      @relation("CaseOpener")
+  casesClosed              ComplianceCase[]      @relation("CaseCloser")
+  casesReported            ComplianceCase[]      @relation("CaseReporter")
+  caseNotes                ComplianceCaseNote[]
+  caseLinks                ComplianceCaseLink[]
 
   @@index([roleId])
   @@index([invitedById])
@@ -1508,10 +1525,15 @@ model AdminProposal {
   decidedAt    DateTime?  @map("decided_at") @db.Timestamptz
   decisionNote String?    @map("decision_note")
 
+  // B330: whom it is about, for the list. Null: nobody, or proposed before this was kept.
+  customerId String? @map("customer_id") @db.Uuid
+  customer   User?   @relation(fields: [customerId], references: [id], onDelete: Restrict)
+
   @@index([proposedAt, id])
   @@index([resource, resourceId])
   @@index([proposedById])
   @@index([decidedById])
+  @@index([customerId])
   @@map("admin_proposals")
 }
 
@@ -2012,4 +2034,278 @@ model QuidaxRampQuote {
 
   @@index([userId, action, token, network, currency, amount, createdAt])
   @@map("quidax_ramp_quotes")
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// D-035: support tickets and compliance cases (docs-admin-design.md, section 8)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// Which table a linked transaction is in.
+enum TransactionKind {
+  FIAT
+  CRYPTO
+  TRADE
+}
+
+enum SupportTicketStatus {
+  /// Waits for us.
+  OPEN
+  /// Waits for the customer.
+  WAITING_CUSTOMER
+  /// A message from the customer within 7 days opens it again.
+  RESOLVED
+  /// For good. By the customer, or by itself 7 days after RESOLVED.
+  CLOSED
+}
+
+enum SupportTicketPriority {
+  LOW
+  NORMAL
+  HIGH
+  URGENT
+}
+
+enum SupportTicketCategory {
+  DEPOSIT
+  WITHDRAWAL
+  CRYPTO
+  TRADE
+  IDENTITY
+  ACCOUNT
+  FEES
+  OTHER
+}
+
+/// One conversation between one customer and staff. Priority, assignee, referral and notes are for staff alone: what a
+/// customer is sent is built field by field in modules/support/customer-ticket.ts. Every write locks this row first.
+/// Hand-written CHECKs keep the times in step with the status, and partial indexes serve the staff's queue.
+model SupportTicket {
+  id       String                @id @default(uuid(7)) @db.Uuid
+  // "TKT-" and 8 random characters; people read it out, so it has no 0, O, 1 or I.
+  number   String                @unique
+  subject  String
+  category SupportTicketCategory
+  status   SupportTicketStatus   @default(OPEN)
+  priority SupportTicketPriority @default(NORMAL)
+
+  customerId String     @map("customer_id") @db.Uuid
+  customer   User       @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  assigneeId String?    @map("assignee_id") @db.Uuid
+  assignee   AdminUser? @relation(fields: [assigneeId], references: [id], onDelete: Restrict)
+
+  // One of the customer's own transactions. No foreign key: it is in one of three tables, whose rows are never deleted.
+  transactionKind TransactionKind? @map("transaction_kind")
+  transactionId   String?          @map("transaction_id") @db.Uuid
+
+  // The number of the last message, and how a page knows that the ticket changed since it was opened.
+  messageCount       Int       @default(0) @map("message_count")
+  lastMessageAt      DateTime  @map("last_message_at") @db.Timestamptz
+  // Since when the customer waits: their first message we have not answered. Exactly while OPEN.
+  waitingSince       DateTime? @map("waiting_since") @db.Timestamptz
+  lastStaffMessageAt DateTime? @map("last_staff_message_at") @db.Timestamptz
+  // The staff message the customer has read up to.
+  customerReadAt     DateTime? @map("customer_read_at") @db.Timestamptz
+  firstReplyAt       DateTime? @map("first_reply_at") @db.Timestamptz
+  resolvedAt         DateTime? @map("resolved_at") @db.Timestamptz
+  closedAt           DateTime? @map("closed_at") @db.Timestamptz
+  closedByCustomer   Boolean   @default(false) @map("closed_by_customer")
+  // When staff made a compliance case of it. All that support is ever told about that.
+  referredAt         DateTime? @map("referred_at") @db.Timestamptz
+
+  // "<customer id>:<Idempotency-Key>"
+  requestKey String    @unique @map("request_key")
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt  DateTime? @updatedAt @map("updated_at") @db.Timestamptz
+
+  messages SupportMessage[]
+  notes    SupportNote[]
+
+  @@index([customerId, lastMessageAt, id])
+  @@index([status, lastMessageAt, id])
+  @@index([assigneeId, lastMessageAt, id])
+  @@index([transactionId])
+  @@index([subject(ops: raw("gin_trgm_ops"))], type: Gin)
+  @@map("support_tickets")
+}
+
+/// What was said, card numbers masked before it was stored. `adminId` null: the customer wrote it. Never changed.
+model SupportMessage {
+  id       String        @id @default(uuid(7)) @db.Uuid
+  ticketId String        @map("ticket_id") @db.Uuid
+  ticket   SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Restrict)
+  // 1, 2, 3 … within the ticket, given out under its lock: the order of the conversation.
+  sequence Int
+  adminId  String?       @map("admin_id") @db.Uuid
+  admin    AdminUser?    @relation(fields: [adminId], references: [id], onDelete: Restrict)
+  body     String
+
+  // "<customer or admin id>:<Idempotency-Key>"
+  requestKey String   @unique @map("request_key")
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@unique([ticketId, sequence])
+  @@index([adminId])
+  @@map("support_messages")
+}
+
+/// What staff write to each other about a ticket. A table of its own, which nothing a customer can call reads.
+model SupportNote {
+  id       String        @id @default(uuid(7)) @db.Uuid
+  ticketId String        @map("ticket_id") @db.Uuid
+  ticket   SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Restrict)
+  adminId  String        @map("admin_id") @db.Uuid
+  admin    AdminUser     @relation(fields: [adminId], references: [id], onDelete: Restrict)
+  body     String
+
+  requestKey String   @unique @map("request_key")
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([ticketId, createdAt, id])
+  @@index([adminId])
+  @@map("support_notes")
+}
+
+enum ComplianceCaseType {
+  SUSPICIOUS_ACTIVITY
+  SANCTIONS
+  POLICY
+  COMPLAINT
+  REGULATORY
+  OTHER
+}
+
+enum ComplianceCaseSeverity {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum ComplianceCaseStatus {
+  OPEN
+  IN_REVIEW
+  AWAITING_INFO
+  CLOSED
+}
+
+enum ComplianceCaseSource {
+  MANUAL
+  SUPPORT
+  REGULATOR
+  IDENTITY_CHECK
+}
+
+enum ComplianceCaseOutcome {
+  NO_ACTION
+  REPORTED
+  ACCOUNT_RESTRICTED
+  RESOLVED_WITH_CUSTOMER
+  OTHER
+}
+
+enum ComplianceLinkKind {
+  TRANSACTION
+  IDENTITY_CHECK
+  TICKET
+  CASE
+}
+
+/// Work for the compliance team. It moves no money and changes no account. Never deleted, and once closed never open again.
+///
+/// Read it only through modules/admin/compliance/case-visibility.ts: a `restricted` case does not exist for anybody without
+/// compliance:reports.
+model ComplianceCase {
+  id       String                 @id @default(uuid(7)) @db.Uuid
+  // "CASE-" and 8 characters, made like a ticket's.
+  number   String                 @unique
+  type     ComplianceCaseType
+  severity ComplianceCaseSeverity
+  status   ComplianceCaseStatus   @default(OPEN)
+  source   ComplianceCaseSource
+  title    String
+  details  String
+
+  // It is, or once was, about suspicious activity. Set with that type and never taken back (trigger): what was written in
+  // confidence stays so when the type changes.
+  restricted     Boolean @default(false)
+  // It is, or once was, about suspicious activity or sanctions: two people close it, whatever its type is by then.
+  twoPersonClose Boolean @default(false) @map("two_person_close")
+
+  customerId  String?    @map("customer_id") @db.Uuid
+  customer    User?      @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  assigneeId  String?    @map("assignee_id") @db.Uuid
+  assignee    AdminUser? @relation("CaseAssignee", fields: [assigneeId], references: [id], onDelete: Restrict)
+  createdById String     @map("created_by_id") @db.Uuid
+  createdBy   AdminUser  @relation("CaseOpener", fields: [createdById], references: [id], onDelete: Restrict)
+  dueAt       DateTime?  @map("due_at") @db.Timestamptz
+
+  // The report to an authority, when one was made.
+  reportAuthority String?    @map("report_authority")
+  reportReference String?    @map("report_reference")
+  reportedAt      DateTime?  @map("reported_at") @db.Timestamptz
+  // Who wrote that down here, and when.
+  recordedById    String?    @map("recorded_by_id") @db.Uuid
+  recordedBy      AdminUser? @relation("CaseReporter", fields: [recordedById], references: [id], onDelete: Restrict)
+  recordedAt      DateTime?  @map("recorded_at") @db.Timestamptz
+
+  outcome     ComplianceCaseOutcome?
+  closeReason String?                @map("close_reason")
+  closedById  String?                @map("closed_by_id") @db.Uuid
+  closedBy    AdminUser?             @relation("CaseCloser", fields: [closedById], references: [id], onDelete: Restrict)
+  closedAt    DateTime?              @map("closed_at") @db.Timestamptz
+
+  // "<admin id>:<Idempotency-Key>"
+  requestKey String    @unique @map("request_key")
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt  DateTime? @updatedAt @map("updated_at") @db.Timestamptz
+
+  notes ComplianceCaseNote[]
+  links ComplianceCaseLink[]
+
+  @@index([createdAt, id])
+  @@index([status, createdAt, id])
+  @@index([customerId, createdAt, id])
+  @@index([assigneeId, createdAt, id])
+  @@index([createdById])
+  @@index([closedById])
+  @@index([recordedById])
+  @@index([title(ops: raw("gin_trgm_ops"))], type: Gin)
+  @@map("compliance_cases")
+}
+
+model ComplianceCaseNote {
+  id      String         @id @default(uuid(7)) @db.Uuid
+  caseId  String         @map("case_id") @db.Uuid
+  case    ComplianceCase @relation(fields: [caseId], references: [id], onDelete: Restrict)
+  adminId String         @map("admin_id") @db.Uuid
+  admin   AdminUser      @relation(fields: [adminId], references: [id], onDelete: Restrict)
+  body    String
+
+  requestKey String   @unique @map("request_key")
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([caseId, createdAt, id])
+  @@index([adminId])
+  @@map("compliance_case_notes")
+}
+
+/// What a case is about. Only the compliance API reads it: the page of the record it points at must not show that a case
+/// exists.
+model ComplianceCaseLink {
+  id              String             @id @default(uuid(7)) @db.Uuid
+  caseId          String             @map("case_id") @db.Uuid
+  case            ComplianceCase     @relation(fields: [caseId], references: [id], onDelete: Restrict)
+  kind            ComplianceLinkKind
+  // A transaction, a ticket, a case, or the customer whose identity check it is.
+  recordId        String             @map("record_id") @db.Uuid
+  // Exactly when `kind` is TRANSACTION.
+  transactionKind TransactionKind?   @map("transaction_kind")
+  addedById       String             @map("added_by_id") @db.Uuid
+  addedBy         AdminUser          @relation(fields: [addedById], references: [id], onDelete: Restrict)
+  createdAt       DateTime           @default(now()) @map("created_at") @db.Timestamptz
+
+  @@unique([caseId, kind, recordId])
+  @@index([recordId, kind])
+  @@index([addedById])
+  @@map("compliance_case_links")
 }

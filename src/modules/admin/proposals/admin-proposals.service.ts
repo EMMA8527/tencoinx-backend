@@ -15,6 +15,7 @@ import { maskPersonalText } from '../../../utils/text.util';
 import type { AdminActor, SignedInContext } from '../access/admin-access';
 import { holds } from '../access/permissions';
 import { AdminAudit, type AuditChange } from '../audit/admin-audit.service';
+import { visibleProposals } from '../compliance/case-visibility';
 import { conflict, forbidden } from '../shared/admin-errors';
 import { holdActor, holdAdmins } from '../shared/admin-locks';
 import {
@@ -46,6 +47,7 @@ const TIME = Prisma.sql`p.proposed_at`;
 const ROW = {
   proposedBy: { select: { id: true, name: true } },
   decidedBy: { select: { id: true, name: true } },
+  customer: { select: { id: true, fullName: true, username: true } },
 } satisfies Prisma.AdminProposalInclude;
 type Row = Prisma.AdminProposalGetPayload<{ include: typeof ROW }>;
 /** A row whose kind this build knows. */
@@ -95,6 +97,7 @@ export class AdminProposals {
     const where = allOf([
       afterCursor(decodeCursor(query.cursor), TIME, Prisma.sql`p.id`),
       Prisma.sql`p.kind = ANY(${kinds}::text[])`,
+      visibleProposals(actor.permissions),
       ...(query.status ? [hasStatus(query.status, now)] : []),
       ...(query.mine === 'true'
         ? [Prisma.sql`p.proposed_by_id = ${actor.id}::uuid`]
@@ -124,16 +127,17 @@ export class AdminProposals {
 
   /** How many wait for a decision, among the kinds this admin can see. */
   async countOpen(permissions: readonly string[]): Promise<number> {
-    return this.prisma.adminProposal.count({
-      where: {
-        status: OPEN,
-        expiresAt: { gt: new Date() },
-        kind: { in: visibleKinds(permissions) },
-      },
-    });
+    const [row] = await this.prisma.$queryRaw<{ count: number }[]>`
+      SELECT count(*)::int AS count FROM admin_proposals p
+      WHERE p.status = 'OPEN' AND p.expires_at > ${new Date()}
+        AND p.kind = ANY(${visibleKinds(permissions)}::text[]) AND ${visibleProposals(permissions)}`;
+    return row.count;
   }
 
-  /** The open proposal of each record that has one; the oldest when several kinds are open on it. One query. */
+  /**
+   * The open proposal of each record that has one; the oldest when several kinds are open on it. One query. Only for records
+   * the caller may see.
+   */
   async openFor(
     resourceIds: readonly string[],
   ): Promise<ReadonlyMap<string, { id: string; kinds: ProposalKind[] }>> {
@@ -171,7 +175,7 @@ export class AdminProposals {
     const { resource, resourceId } = action;
     const { id } = await this.prisma
       .$transaction(async (tx) => {
-        await holdActor(tx, context.actor, propose);
+        const permissions = await holdActor(tx, context.actor, propose);
         await lockProposals(tx, resourceId);
         const inspection = await action.inspect(tx);
         const now = new Date();
@@ -194,6 +198,7 @@ export class AdminProposals {
             kind,
             resource,
             resourceId,
+            customerId: action.customerId,
             input: action.input,
             snapshot: inspection.snapshot,
             summary: inspection.summary,
@@ -208,6 +213,7 @@ export class AdminProposals {
           },
           select: { id: true },
         });
+        await assertVisible(tx, permissions, proposal.id);
         await this.audit.record(tx, context, {
           action: 'proposal.created',
           resource: 'proposal',
@@ -288,8 +294,8 @@ export class AdminProposals {
     await this.assertMayDecide(context, proposal, 'refuse');
     const ended = await this.prisma.$transaction(async (tx) => {
       const { decide } = PROPOSAL_KINDS[proposal.kind];
-      await holdActor(tx, context.actor, decide);
-      const current = await lockOpen(tx, proposal);
+      const permissions = await holdActor(tx, context.actor, decide);
+      const current = await lockOpen(tx, proposal, permissions);
       const now = new Date();
       if (current.expiresAt <= now) {
         await this.end(tx, context, current, expired, now);
@@ -317,8 +323,12 @@ export class AdminProposals {
       throw forbidden('Only the person who proposed this can withdraw it.');
     }
     await this.prisma.$transaction(async (tx) => {
-      await holdActor(tx, context.actor, PROPOSAL_KINDS[proposal.kind].propose);
-      const current = await lockOpen(tx, proposal);
+      const permissions = await holdActor(
+        tx,
+        context.actor,
+        PROPOSAL_KINDS[proposal.kind].propose,
+      );
+      const current = await lockOpen(tx, proposal, permissions);
       await tx.adminProposal.update({
         where: { id },
         data: { status: WITHDRAWN, decidedAt: new Date() },
@@ -332,6 +342,11 @@ export class AdminProposals {
       });
     });
     return this.get(context.actor, id);
+  }
+
+  /** For a change that a proposal on the record must not run beside. After holdActor, before the record's own locks. */
+  lockFor(tx: Prisma.TransactionClient, resourceId: string): Promise<void> {
+    return lockProposals(tx, resourceId);
   }
 
   /**
@@ -373,9 +388,10 @@ export class AdminProposals {
     if (
       !row ||
       !isKnown(row) ||
-      !visibleKinds(actor.permissions).includes(row.kind)
+      !visibleKinds(actor.permissions).includes(row.kind) ||
+      !(await isVisible(this.prisma, actor.permissions, id))
     ) {
-      throw new NotFoundException('Proposal not found');
+      throw notFound();
     }
     return row;
   }
@@ -423,9 +439,9 @@ export class AdminProposals {
       context.actor.id,
       proposal.proposedById,
     ]);
-    await holdActor(tx, context.actor, decide);
+    const permissions = await holdActor(tx, context.actor, decide);
     await lockProposals(tx, proposal.resourceId);
-    const current = await lockOpen(tx, proposal);
+    const current = await lockOpen(tx, proposal, permissions);
     if (isSamePerson(current, context.actor)) throw forbidden(SAME_PERSON);
     const proposer = admins.get(current.proposedById);
     return {
@@ -433,7 +449,8 @@ export class AdminProposals {
       proposerStands:
         proposer?.status === AdminStatus.ACTIVE &&
         proposer.roleId === current.proposedRoleId &&
-        holds(proposer.permissions, propose),
+        holds(proposer.permissions, propose) &&
+        (await isVisible(tx, proposer.permissions, proposal.id)),
     };
   }
 
@@ -506,6 +523,27 @@ export class AdminProposals {
   }
 }
 
+const notFound = () => new NotFoundException('Proposal not found');
+
+/** Beyond its kind: whether what it is about may be known to somebody with these permissions. */
+async function isVisible(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  permissions: readonly string[],
+  id: string,
+): Promise<boolean> {
+  const rows = await db.$queryRaw<{ id: string }[]>`
+    SELECT p.id FROM admin_proposals p WHERE p.id = ${id}::uuid AND ${visibleProposals(permissions)}`;
+  return rows.length === 1;
+}
+
+async function assertVisible(
+  tx: Prisma.TransactionClient,
+  permissions: readonly string[],
+  id: string,
+): Promise<void> {
+  if (!(await isVisible(tx, permissions, id))) throw notFound();
+}
+
 const SAME_PERSON =
   'You proposed this. Somebody else has to decide it, or you can withdraw it.';
 const isSamePerson = (
@@ -532,12 +570,14 @@ async function lockProposals(
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`admin-proposal:${resourceId}`}, 0))`;
 }
 
-/** The proposal's row, locked and read again: still open, or a conflict. */
+/** The proposal's row, locked and read again: still there for these permissions, and still open, or a conflict. */
 async function lockOpen<T extends AdminProposal>(
   tx: Prisma.TransactionClient,
   { id, kind }: Known<T>,
+  permissions: readonly string[],
 ): Promise<Known<AdminProposal>> {
   await tx.$queryRaw`SELECT id FROM admin_proposals WHERE id = ${id}::uuid FOR UPDATE`;
+  await assertVisible(tx, permissions, id);
   const row = await tx.adminProposal.findUniqueOrThrow({ where: { id } });
   if (row.status !== OPEN) throw conflict(DECIDED);
   return { ...row, kind };
@@ -573,6 +613,7 @@ function shown(row: Known<Row>, actor: AdminActor, now: Date) {
     reason: row.reason,
     resource: row.resource,
     resourceId: row.resourceId,
+    customer: holds(actor.permissions, 'customers:view') ? row.customer : null,
     changes: row.changes as unknown as AuditChange[],
     proposedBy: row.proposedBy,
     proposedAt: row.proposedAt.toISOString(),

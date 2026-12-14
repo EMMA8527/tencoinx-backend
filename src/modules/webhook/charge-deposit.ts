@@ -90,13 +90,22 @@ export async function creditVerifiedCharge(
 
   // After the commit only: a rolled-back decision is never logged or announced.
   switch (result.outcome) {
-    case 'parked':
-      if (!result.alreadyProcessed) {
+    case 'parked': {
+      const { closedByStaff, ...answer } = result;
+      if (closedByStaff) {
+        // B329: staff said this money went back to its payer. It is never credited now, but somebody should know that
+        // Flutterwave still calls the charge successful.
         logger.error(
-          `[FlutterWave] charge ${verified.id} held for review: reason=${result.reason} unmatchedDeposit=${result.unmatchedDepositId}`,
+          `[FlutterWave] charge ${verified.id} came again after staff closed it as sent back to its payer; nothing credited: unmatchedDeposit=${answer.unmatchedDepositId}`,
         );
       }
-      return result;
+      if (!answer.alreadyProcessed) {
+        logger.error(
+          `[FlutterWave] charge ${verified.id} held for review: reason=${answer.reason} unmatchedDeposit=${answer.unmatchedDepositId}`,
+        );
+      }
+      return answer;
+    }
     case 'credited': {
       const { transactionId, reference } = result;
       await bestEffort(logger, `Deposit notification for ${reference}`, () =>
@@ -144,7 +153,10 @@ export async function lockCharge(
 
 /** What one locked decision did; `credited` carries the owner for the notification sent after the commit. */
 type ChargeDecision =
-  | Exclude<ChargeCreditResult, { outcome: 'credited' }>
+  | Extract<ChargeCreditResult, { outcome: 'already-credited' }>
+  | (Extract<ChargeCreditResult, { outcome: 'parked' }> & {
+      closedByStaff?: boolean;
+    })
   | {
       outcome: 'credited';
       reference: string;
@@ -414,6 +426,10 @@ export async function findDeposit(
   );
 }
 
+/** Whether money paid this way can be credited at all. A charge parked as UNSUPPORTED_PAYMENT_TYPE was not, then. */
+export const isSupportedPaymentType = (paymentType: string | null): boolean =>
+  depositMethod(paymentType ?? undefined) !== null;
+
 function depositMethod(
   paymentType: string | undefined,
 ): DepositMethodKey | null {
@@ -425,7 +441,7 @@ function depositMethod(
 async function findParkedDeposit(
   db: ParkedReader,
   chargeId: number,
-): Promise<Extract<ChargeCreditResult, { outcome: 'parked' }> | null> {
+): Promise<Extract<ChargeDecision, { closedByStaff?: boolean }> | null> {
   const parked = await db.unmatchedDeposit.findUnique({
     where: {
       provider_providerTransactionId: {
@@ -433,7 +449,7 @@ async function findParkedDeposit(
         providerTransactionId: String(chargeId),
       },
     },
-    select: { id: true, reason: true },
+    select: { id: true, reason: true, status: true },
   });
   return (
     parked && {
@@ -442,6 +458,7 @@ async function findParkedDeposit(
       unmatchedDepositId: parked.id,
       reason: parked.reason,
       alreadyProcessed: true,
+      closedByStaff: parked.status === UnmatchedDepositStatus.CLOSED_BY_STAFF,
     }
   );
 }

@@ -3,11 +3,14 @@ import { Transform } from 'class-transformer';
 import {
   IsEnum,
   IsIn,
+  IsInt,
   IsOptional,
   IsString,
   IsUUID,
   Matches,
+  Max,
   MaxLength,
+  Min,
 } from 'class-validator';
 import { AdminDatedPageDto, emptyIsNone } from '../shared/list.dto';
 
@@ -49,6 +52,16 @@ export class AdminTransactionsQueryDto extends AdminDatedPageDto {
   @IsIn(['true', 'false'])
   @Transform(emptyIsNone)
   needsReview?: 'true' | 'false';
+
+  /** Only those still open this many hours after they were made (B331). */
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(720)
+  @Transform(({ value }: { value: unknown }) =>
+    value === '' ? undefined : Number(value),
+  )
+  openForHours?: number;
 
   @IsOptional()
   @IsString()

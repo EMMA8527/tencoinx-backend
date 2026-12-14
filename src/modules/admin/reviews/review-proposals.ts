@@ -4,14 +4,21 @@ import {
   Logger,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import type { FiatTransaction, Prisma } from '@prisma/client';
+import {
+  type FiatTransaction,
+  MissingDepositStatus,
+  type MissingWalletDeposit,
+  type Prisma,
+  type UnmatchedDeposit,
+  UnmatchedDepositStatus,
+} from '@prisma/client';
 import { reconcileConfig } from '../../../config/env.config';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { FlutterWaveService } from '../../../services/flutterwave/flutterwave.service';
 import type { FlutterWaveVerifiedTransaction } from '../../../services/flutterwave/flutterwave.types';
 import { NotificationService } from '../../../services/notification/notification.service';
 import { bestEffort } from '../../../utils/best-effort.util';
-import { fiatString } from '../../../utils/decimal.util';
+import { decimalString, fiatString } from '../../../utils/decimal.util';
 import { redactForLog } from '../../../utils/text.util';
 import {
   announceFiatWithdrawal,
@@ -26,9 +33,11 @@ import {
   doubtFromRow,
   lookupPayout,
 } from '../../reconciliation/payout-lookup';
+import { CLOSED_WITHOUT_ID } from '../../reconciliation/missing-deposit';
 import {
   creditParkedCharge,
   findDeposit,
+  isSupportedPaymentType,
   lockCharge,
   planChargeCredit,
 } from '../../webhook/charge-deposit';
@@ -42,10 +51,14 @@ import {
   type ProposalHandler,
 } from '../proposals/proposal-kinds';
 import { conflict } from '../shared/admin-errors';
+import { providerName } from '../transactions/transaction-rows';
 import {
+  depositMayBeClosed,
   depositMayBeCredited,
   fiatMayBeClosed,
   fiatMayBeReturned,
+  missingDepositMayBeClosed,
+  type ReviewSource,
 } from './review-rules';
 
 const NOT_WAITING = 'This item is not waiting for this any more.';
@@ -89,6 +102,7 @@ export class CreditDeposit implements ProposalHandler {
       resource: 'UNMATCHED_DEPOSIT',
       resourceId: depositId,
       input: { depositId, customerId },
+      customerId,
       inspect: (tx) => this.inspect(tx, depositId, customerId, verified),
       run: (tx, decision) =>
         this.run(tx, depositId, customerId, verified, decision),
@@ -242,6 +256,7 @@ export class ReturnWithdrawal implements ProposalHandler {
       resource: 'FIAT',
       resourceId: transactionId,
       input: { transactionId },
+      customerId: row.userId,
       inspect: (tx) => this.inspect(tx, transactionId, proof),
       run: (tx) => this.run(tx, transactionId, outcome),
     };
@@ -361,59 +376,240 @@ const NOT_PROOF = {
     'This was sent with other Flutterwave keys than today’s, so "no record" proves nothing.',
 } as const;
 
+/** What CLOSE can take out of the queue. */
+export const CLOSABLE_SOURCES = [
+  'FIAT',
+  'UNMATCHED_DEPOSIT',
+  'MISSING_DEPOSIT',
+] as const satisfies readonly ReviewSource[];
+
 /**
- * Takes an ended transaction out of the queue. Moves no money and changes no status. Bank transactions only: an open one
- * still holds money, a parked deposit is somebody's money, a charge that is not final may become a deposit, and no tool
- * acts on crypto yet (D-037).
+ * Takes an item out of the queue. Moves no money and credits nothing. Three kinds of item, each only when nothing more can
+ * come of it:
+ * - FIAT: a bank transaction that has ended. An open one still holds money.
+ * - UNMATCHED_DEPOSIT (B329): a bank deposit that can only go back to its payer, once it has: the refund's reference is asked
+ *   for. The row stays as CLOSED_BY_STAFF, and the charge is credited by no later delivery: every one finds the row first
+ *   (charge-deposit.ts, findParkedDeposit), and is logged.
+ * - MISSING_DEPOSIT (B328): a listed crypto deposit without an id. The row stays, so the same item does not come back. Should
+ *   the company give the deposit an id later, it is another item, and is credited then as any deposit is: nothing was paid
+ *   out for this one. The deposit check says so in the log (WalletDepositCheckService.reportAfterClosing).
  */
 @Injectable()
 export class CloseReview implements ProposalHandler {
-  prepare(input: Prisma.JsonObject): Promise<PreparedAction> {
-    const transactionId = idIn(input, 'transactionId');
-    return Promise.resolve({
-      resource: 'FIAT',
-      resourceId: transactionId,
-      input: { transactionId },
-      inspect: (tx) => this.inspect(tx, transactionId),
-      run: (tx) => this.run(tx, transactionId),
-    });
+  constructor(private readonly prisma: PrismaService) {}
+
+  async prepare(input: Prisma.JsonObject): Promise<PreparedAction> {
+    const target = closingIn(input);
+    return {
+      resource: target.source,
+      resourceId: target.id,
+      input: { ...target },
+      customerId: await this.customerOf(target),
+      inspect: (tx) => this.inspect(tx, target),
+      run: (tx, decision) => this.run(tx, target, decision),
+    };
+  }
+
+  private async customerOf({ source, id }: Closing): Promise<string | null> {
+    const query = { where: { id }, select: { userId: true } } as const;
+    switch (source) {
+      case 'FIAT':
+        return (
+          (await this.prisma.fiatTransaction.findUnique(query))?.userId ?? null
+        );
+      case 'UNMATCHED_DEPOSIT':
+        return (
+          (await this.prisma.unmatchedDeposit.findUnique(query))?.userId ?? null
+        );
+      case 'MISSING_DEPOSIT':
+        return null;
+    }
   }
 
   private async inspect(
     tx: Prisma.TransactionClient,
-    transactionId: string,
+    target: Closing,
   ): Promise<Inspection> {
-    const row = await lockFiatRow(tx, transactionId);
-    if (!fiatMayBeClosed(row)) throw conflict(NOT_WAITING);
-    return {
-      summary: `Close the review of ${row.reference} without moving money`,
-      changes: [{ field: 'review', before: row.reviewReason, after: 'closed' }],
-      snapshot: {
-        status: row.status,
-        reason: row.reviewReason,
-        total: row.totalAmount.toFixed(),
-        currency: row.currency,
-      },
-    };
+    switch (target.source) {
+      case 'FIAT': {
+        const row = await lockFiatRow(tx, target.id);
+        if (!fiatMayBeClosed(row)) throw conflict(NOT_WAITING);
+        return {
+          summary: `Close the review of ${row.reference} without moving money`,
+          changes: [
+            { field: 'review', before: row.reviewReason, after: 'closed' },
+          ],
+          snapshot: {
+            status: row.status,
+            reason: row.reviewReason,
+            total: row.totalAmount.toFixed(),
+            currency: row.currency,
+          },
+        };
+      }
+      case 'UNMATCHED_DEPOSIT': {
+        const row = await lockReturnedDeposit(tx, target.id);
+        const paid = `${decimalString(row.amount)} ${row.currency}`;
+        return {
+          summary: `Close the deposit ${row.providerReference} of ${paid}: it was sent back to its payer`,
+          changes: [
+            { field: 'status', before: row.status, after: 'CLOSED_BY_STAFF' },
+            {
+              field: 'refundReference',
+              before: null,
+              after: target.refundReference,
+            },
+          ],
+          snapshot: {
+            status: row.status,
+            reason: row.reason,
+            amount: row.amount.toFixed(),
+            currency: row.currency,
+            customerId: row.userId,
+          },
+        };
+      }
+      case 'MISSING_DEPOSIT': {
+        const row = await lockMissingDeposit(tx, target.id);
+        return {
+          summary: `Close a listed ${providerName(row.provider)} deposit that has no id. Nothing is credited`,
+          changes: [
+            { field: 'status', before: row.status, after: 'CLOSED_BY_STAFF' },
+          ],
+          snapshot: { status: row.status, item: row.providerTransactionId },
+        };
+      }
+    }
   }
 
+  /** `inspect` has just locked the row and seen that it may be closed. */
   private async run(
     tx: Prisma.TransactionClient,
-    transactionId: string,
+    target: Closing,
+    decision: Decision,
   ): Promise<Executed> {
-    const row = await tx.fiatTransaction.update({
-      where: { id: transactionId },
-      data: { needsReview: false, reviewReason: null },
-    });
-    return {
+    const { id } = target;
+    const closed = (
+      description: string,
+      customerId: string | null,
+    ): Executed => ({
       audit: {
         action: 'review.closed',
-        resource: 'customer',
-        resourceId: row.userId,
-        description: `Closed the review of ${row.reference}. No money moved`,
+        resource: customerId === null ? 'review' : 'customer',
+        resourceId: customerId ?? id,
+        description,
       },
-    };
+    });
+    const now = new Date();
+    switch (target.source) {
+      case 'FIAT': {
+        const row = await tx.fiatTransaction.update({
+          where: { id },
+          data: { needsReview: false, reviewReason: null },
+        });
+        return closed(
+          `Closed the review of ${row.reference}. No money moved`,
+          row.userId,
+        );
+      }
+      case 'UNMATCHED_DEPOSIT': {
+        const row = await tx.unmatchedDeposit.update({
+          where: { id, status: UnmatchedDepositStatus.NEEDS_REVIEW },
+          data: {
+            status: UnmatchedDepositStatus.CLOSED_BY_STAFF,
+            resolvedAt: now,
+            resolvedBy: resolvedBy(decision),
+            resolutionNote: `Sent back to the payer, refund ${target.refundReference}. Proposal ${decision.proposalId}: ${decision.reason}`,
+          },
+        });
+        return closed(
+          `Closed the deposit ${row.providerReference}, sent back to its payer (refund ${target.refundReference}). Nothing was credited`,
+          row.userId,
+        );
+      }
+      case 'MISSING_DEPOSIT':
+        await tx.missingWalletDeposit.update({
+          where: { id, status: MissingDepositStatus.NEEDS_REVIEW },
+          data: {
+            status: MissingDepositStatus.CLOSED_BY_STAFF,
+            closedAt: now,
+            nextLookAt: null,
+            lastResult: CLOSED_WITHOUT_ID,
+          },
+        });
+        return closed(
+          'Closed a listed crypto deposit that has no id. Nothing was credited',
+          null,
+        );
+    }
   }
+}
+
+type Closing =
+  | { readonly source: 'FIAT' | 'MISSING_DEPOSIT'; readonly id: string }
+  | {
+      readonly source: 'UNMATCHED_DEPOSIT';
+      readonly id: string;
+      readonly refundReference: string;
+    };
+
+function closingIn(input: Prisma.JsonObject): Closing {
+  // Proposed before there were three sources: bank transactions alone, under another name.
+  if (input.source === undefined) {
+    return { source: 'FIAT', id: idIn(input, 'transactionId') };
+  }
+  const id = idIn(input, 'id');
+  const source = CLOSABLE_SOURCES.find((one) => one === input.source);
+  switch (source) {
+    case 'FIAT':
+    case 'MISSING_DEPOSIT':
+      return { source, id };
+    case 'UNMATCHED_DEPOSIT':
+      if (typeof input.refundReference !== 'string') {
+        throw new Error("the proposal's input has no refundReference");
+      }
+      return { source, id, refundReference: input.refundReference };
+    case undefined:
+      throw new Error("the proposal's input has no usable source");
+  }
+}
+
+/**
+ * A deposit that can only go back to its payer, locked as the resolver contract on UnmatchedDeposit asks. Why it was parked is
+ * checked again on what is so today: the account must still be closed, or the way it was paid still be one we do not take.
+ * Were it not, the deposit might yet be credited, and closing it would lose somebody's money.
+ */
+async function lockReturnedDeposit(
+  tx: Prisma.TransactionClient,
+  id: string,
+): Promise<UnmatchedDeposit> {
+  const seen = await tx.unmatchedDeposit.findUnique({ where: { id } });
+  if (!seen || !depositMayBeClosed(seen)) throw conflict(NOT_WAITING);
+  await lockCharge(tx, Number(seen.providerTransactionId));
+  const row = await tx.unmatchedDeposit.findUniqueOrThrow({
+    where: { id },
+    include: { user: { select: { deletedAt: true } } },
+  });
+  if (!depositMayBeClosed(row)) throw conflict(NOT_WAITING);
+  if (await findDeposit(tx, row.providerReference)) {
+    throw conflict('This payment is in a wallet already.');
+  }
+  const isStillSo =
+    row.reason === 'ACCOUNT_CLOSED'
+      ? row.user !== null && row.user.deletedAt !== null
+      : !isSupportedPaymentType(row.paymentType);
+  if (!isStillSo) throw conflict('This deposit may still be credited.');
+  return row;
+}
+
+async function lockMissingDeposit(
+  tx: Prisma.TransactionClient,
+  id: string,
+): Promise<MissingWalletDeposit> {
+  await tx.$queryRaw`SELECT id FROM missing_wallet_deposits WHERE id = ${id}::uuid FOR UPDATE`;
+  const row = await tx.missingWalletDeposit.findUnique({ where: { id } });
+  if (!row || !missingDepositMayBeClosed(row)) throw conflict(NOT_WAITING);
+  return row;
 }
 
 /** The row, locked and then read. Before any wallet lock, as settleFiatWithdrawalIn takes them. */

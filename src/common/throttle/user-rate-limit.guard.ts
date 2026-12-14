@@ -18,7 +18,8 @@ import type { Response } from 'express';
 import type { AuthRequest } from '../types/guards.types';
 import { TOO_MANY_REQUESTS_MESSAGE } from './app-throttler.guard';
 
-const HOUR = 3_600_000;
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
 
 /**
  * B196 (B28.3): budgets keyed on the signed-in USER, for routes whose session budget (AuthThrottle) is not enough because
@@ -31,6 +32,12 @@ export const USER_RATE_LIMIT_PRESETS = {
    * per-session 30 per 15 minutes (recipientLookup). A send needs one or two lookups.
    */
   recipientLookup: { limit: 60, ttl: HOUR, blockDuration: HOUR },
+  /** New support requests and messages in them together: a person typing does not get there. */
+  supportMessage: {
+    limit: 20,
+    ttl: 10 * MINUTE,
+    blockDuration: 10 * MINUTE,
+  },
 } as const satisfies Record<
   string,
   { limit: number; ttl: number; blockDuration: number }

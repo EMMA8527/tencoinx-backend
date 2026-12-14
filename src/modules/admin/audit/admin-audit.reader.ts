@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { type AdminAuditLog, Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
+import { visibleAudit } from '../compliance/case-visibility';
 import {
   afterCursor,
   type Cursor,
@@ -11,6 +12,9 @@ import {
 } from '../shared/cursor';
 import { allOf, anywhere, readPeriod, within } from '../shared/list.dto';
 import type { AdminAuditQueryDto } from './admin-audit.controller';
+
+export type HistoryStep = { at: string; label: string; detail: string | null };
+const MAX_HISTORY = 200;
 
 const COLUMNS = {
   time: Prisma.sql`l.created_at`,
@@ -25,12 +29,14 @@ const COLUMNS = {
 export class AdminAuditReader {
   constructor(private readonly prisma: PrismaService) {}
 
-  async list(query: AdminAuditQueryDto) {
+  /** `permissions`: the reader's. What is about a case they may not know of is left out, whatever they filter by. */
+  async list(permissions: readonly string[], query: AdminAuditQueryDto) {
     const { limit } = query;
     const equal = (column: Prisma.Sql, value: string | undefined) =>
       value === undefined ? [] : [Prisma.sql`${column} = ${value}`];
     const text = query.search === undefined ? null : anywhere(query.search);
     const where = allOf([
+      visibleAudit(permissions),
       afterCursor(decodeCursor(query.cursor), COLUMNS.time, COLUMNS.id),
       ...within(COLUMNS.time, readPeriod(query)),
       ...(query.adminId
@@ -57,6 +63,33 @@ export class AdminAuditReader {
     });
     return { data: inOrderOf(rows, records).map(auditRow), nextCursor };
   }
+
+  /** What staff did to one record, oldest first; the last 200 steps. The caller has checked that it may be read. */
+  async historyOf(
+    resource: string,
+    resourceId: string,
+  ): Promise<HistoryStep[]> {
+    const rows = await this.prisma.adminAuditLog.findMany({
+      where: { resource, resourceId, result: 'success' },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: MAX_HISTORY,
+    });
+    return rows.reverse().map(historyRow);
+  }
+}
+
+/**
+ * A record's own history as its page shows it: what happened, who did it and why. Ours, as AdminAudit wrote it: the reason
+ * follows what was done.
+ */
+function historyRow(row: AdminAuditLog): HistoryStep {
+  const [label, ...reason] = (row.description ?? '').split('. Reason: ');
+  const by = row.adminName;
+  return {
+    at: row.createdAt.toISOString(),
+    label,
+    detail: [by, reason.join('. Reason: ')].filter(Boolean).join(': ') || null,
+  };
 }
 
 function auditRow(row: AdminAuditLog) {

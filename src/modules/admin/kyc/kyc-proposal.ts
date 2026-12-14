@@ -29,6 +29,7 @@ export class ApproveKyc implements ProposalHandler {
       resource: KYC_RESOURCE,
       resourceId: customerId,
       input: { customerId },
+      customerId,
       inspect: (tx) => this.inspect(tx, customerId, record),
       run: (tx) => this.run(tx, customerId, record),
     };

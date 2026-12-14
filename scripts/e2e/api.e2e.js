@@ -346,6 +346,7 @@ const { walletLogicChecks, walletChecks } = require('./wallet-checks');
 const { walletProviderLogicChecks, walletProviderChecks } = require('./wallet-provider-checks');
 const { depositListChecks, depositCheckChecks, walletFaultChecks } = require('./wallet-deposit-checks');
 const { limitLogicChecks, sendLimitChecks, accountPrivacyChecks } = require('./crypto-limit-checks');
+const { nothingDoneChecks } = require('./nothing-done-checks');
 const { yellowCardChecks } = require('./yellowcard-checks');
 const { yellowCardCatalogChecks } = require('./yellowcard-catalog-checks');
 const { yellowCardReplayChecks } = require('./yellowcard-replay-checks');
@@ -353,6 +354,7 @@ const { yellowCardCustomerChecks } = require('./yellowcard-customer-checks');
 const { quidaxGhanaChecks } = require('./quidax-ghana-checks');
 const { adminLogicChecks, adminChecks } = require('./admin-checks');
 const { adminOperationsLogicChecks, adminOperationsChecks } = require('./admin-operations-checks');
+const { supportLogicChecks, supportChecks, complianceChecks } = require('./admin-support-checks');
 const { identityChecks, holdChecks, pushChecks, pushReachChecks, pinAlertChecks } = require('./identity-hold-push-checks');
 const { unlockChecks, replacedSessionChecks } = require('./unlock-checks');
 
@@ -8180,6 +8182,7 @@ async function main() {
     const other = {
       id: 'YELLOW_CARD', name: 'Other',
       resolveNetwork: (chain) => chain.toUpperCase(),
+      assertReady: async () => undefined,
       quoteBuy: async (input) => { asked.push('quoteBuy'); return { kind: 'indicative', fiatAmount: input.fiatAmount, cryptoAmount: new Prisma.Decimal('3') }; },
       quoteSell: async (input) => { asked.push('quoteSell'); return { kind: 'indicative', fiatAmount: new Prisma.Decimal('20000'), cryptoAmount: input.cryptoAmount }; },
       placeBuy: async (input) => {
@@ -8243,6 +8246,7 @@ async function main() {
   await section('W4 faults: wallet creation, networks, explorers, fee estimates', () => walletFaultChecks({ check, prisma, api, app, dist, signUpAndIn, withPatched }));
 
   await section('Limits logic: the age of a price, exact products, references (B325, B250, B301)', () => limitLogicChecks({ check, dist }));
+  await section('Refusals that did nothing say so; a coin without a price says so (B332, B326)', () => nothingDoneChecks({ check, prisma, api, app, dist, PIN, oxs, quidax, withPatched, resetLimits, signUpAndIn, addPayoutAccount, deposit }));
   await section('Limits: crypto sends in USD, what can be sent, locked funds, withdrawals not ours (B250, B253, B287, B300)', () => sendLimitChecks({ check, prisma, api, app, dist, PIN, oxs, withPatched, resetLimits, signUpAndIn, addPayoutAccount, openxswitchWebhook, notifyEvents, deposit }));
   await section('Limits privacy: signing in and recovering say nothing about an account (B258)', () => accountPrivacyChecks({ check, prisma, api, app, dist, PIN, PASSWORD, withPatched, resetLimits, signUpAndIn, signInCodes, waitFor, hashing }));
 
@@ -8276,16 +8280,21 @@ async function main() {
     for (const { name, answer } of baseline.steps) {
       const lines = /^portfolio/.test(name) ? answer.body.data.assets : name === 'withdrawable assets' ? answer.body.data.flatMap((token) => token.blockchains) : [];
       for (const line of lines) line.available = line.balance;
+      // B326: and whether the coin has a price. JST never has one here; USDT is pegged.
+      if (/^portfolio/.test(name)) for (const line of lines) line.hasPrice = line.tokenSymbol === 'USDT';
     }
     for (const was of baseline.steps) {
       const now = INTENDED[was.name];
       if (now) Object.assign(was.answer, { status: now.status, body: { ...was.answer.body, statusCode: now.status, message: now.message } });
     }
+    // B332: refused before anything was held or sent, and now says so.
+    const nothingDone = ['withdrawal with no key set', 'sale: the fee times out', 'sale: the fee moves'];
+    for (const was of baseline.steps.filter(({ name }) => nothingDone.includes(name))) was.answer.body.code = 'NOTHING_DONE';
     const differing = (part) => baseline.steps.flatMap((was, i) => (util.isDeepStrictEqual(was[part], recording.steps[i]?.[part]) ? [] : [{ name: was.name, was: was[part], is: recording.steps[i]?.[part] }]));
     const requests = baseline.steps.flatMap((s) => s.requests).length;
     check(`W2: the same ${requests} OpenXSwitch requests (method, path, body, parameters, headers, key, timeout) in the same order as ca62210, and a price before each new withdrawal`,
       requests > 60 && util.isDeepStrictEqual(baseline.steps.map((s) => s.name), recording.steps.map((s) => s.name)) && differing('requests').length === 0, differing('requests').slice(0, 2));
-    check(`W2: the same API answers (status, fields, messages), reconciler and job outcomes for all ${baseline.steps.length} steps as ca62210, but for the ${Object.keys(INTENDED).length} errors reworded since and the added \`available\``, differing('answer').length === 0, differing('answer').slice(0, 2));
+    check(`W2: the same API answers (status, fields, messages), reconciler and job outcomes for all ${baseline.steps.length} steps as ca62210, but for the ${Object.keys(INTENDED).length} errors reworded since, the added \`available\` and \`hasPrice\`, and the code on ${nothingDone.length} refusals`, differing('answer').length === 0, differing('answer').slice(0, 2));
     check('W2: the same notifications as ca62210', differing('notified').length === 0, differing('notified').slice(0, 2));
     // Every column ca62210 had; a column added since is not one of them.
     const rows = Object.keys(baseline.stored).flatMap((part) => baseline.stored[part].flatMap((was, i) => {
@@ -8362,6 +8371,11 @@ async function main() {
 
   await section('D-034 operations logic: what may be proposed, looked at again, closed and approved', () => adminOperationsLogicChecks({ check, dist }));
   await section('D-034 operations: proposals, the review queue, identity checks, wallets, the dashboard', () => adminOperationsChecks({ ...d030, SECRETS, baseUrl, originalFetch, Prisma, flw, stubCharge, deliverCharge, balanceOf, barrier, kycRecord, kycWebhook, kycProfile, setDojahEntity: (entity) => { dojahEntity = entity; }, reconciler: app.get(WithdrawalReconcilerService, { strict: false }) }));
+
+  await section('D-035 logic: card numbers, ticket numbers, roles', () => supportLogicChecks({ check, dist }));
+  const d035 = { ...d030, SECRETS, baseUrl, originalFetch, Prisma, flw, stubCharge, deliverCharge, balanceOf, barrier };
+  await section('D-035 support: tickets between a customer and staff', () => supportChecks(d035));
+  await section('D-035 compliance: cases, who may never learn of one, and closing what went back', () => complianceChecks(d035));
 
   await section('Database errors never reach the client', async () => {
     const original = prisma.beneficiary.findMany;

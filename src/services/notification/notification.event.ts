@@ -57,6 +57,12 @@ export const TRADE_NOTIFICATION_KINDS = [
  */
 export const SECURITY_NOTIFICATION_KINDS = ['security.pin_reset'] as const;
 
+/**
+ * About a support request: staff answered (D-035). Built from the SupportMessage row, whose text is in neither the notice nor
+ * the push. The customer's switch for transaction notices does not apply; the one for pushes does.
+ */
+export const SUPPORT_NOTIFICATION_KINDS = ['support.replied'] as const;
+
 export type FiatNotificationKind = (typeof FIAT_NOTIFICATION_KINDS)[number];
 export type CryptoNotificationKind = (typeof CRYPTO_NOTIFICATION_KINDS)[number];
 export type TradeNotificationKind = (typeof TRADE_NOTIFICATION_KINDS)[number];
@@ -70,7 +76,14 @@ export type SecurityNotificationEvent = {
   auditLogId: string;
 };
 
+export type SupportNotificationEvent = {
+  kind: (typeof SUPPORT_NOTIFICATION_KINDS)[number];
+  userId: string;
+  supportMessageId: string;
+};
+
 export type UserNotificationEvent =
+  | SupportNotificationEvent
   | SecurityNotificationEvent
   | { kind: FiatNotificationKind; userId: string; fiatTransactionId: string }
   | {
@@ -86,6 +99,12 @@ export function isSecurityEvent(
   return 'auditLogId' in event;
 }
 
+export function isSupportEvent(
+  event: UserNotificationEvent,
+): event is SupportNotificationEvent {
+  return 'supportMessageId' in event;
+}
+
 export type NotificationKind = UserNotificationEvent['kind'];
 
 /** The id of the record the event is about. */
@@ -93,6 +112,7 @@ export function notificationSubjectId(event: UserNotificationEvent): string {
   if ('fiatTransactionId' in event) return event.fiatTransactionId;
   if ('cryptoTransactionId' in event) return event.cryptoTransactionId;
   if (isSecurityEvent(event)) return event.auditLogId;
+  if (isSupportEvent(event)) return event.supportMessageId;
   return event.tradeId;
 }
 
@@ -110,6 +130,7 @@ const ALL_KINDS: ReadonlySet<string> = new Set<string>([
   ...CRYPTO_NOTIFICATION_KINDS,
   ...TRADE_NOTIFICATION_KINDS,
   ...SECURITY_NOTIFICATION_KINDS,
+  ...SUPPORT_NOTIFICATION_KINDS,
 ]);
 
 function isKindOf<K extends string>(
@@ -156,6 +177,9 @@ export function parseUserNotificationEvent(
   }
   if (isKindOf(SECURITY_NOTIFICATION_KINDS, kind)) {
     return { kind, userId, auditLogId: id('auditLogId') };
+  }
+  if (isKindOf(SUPPORT_NOTIFICATION_KINDS, kind)) {
+    return { kind, userId, supportMessageId: id('supportMessageId') };
   }
   throw new Error(`Unhandled notification kind: ${kind}`);
 }

@@ -56,7 +56,7 @@ async function adminLogicChecks({ check, dist, prisma, app }) {
   const random = () => PERMISSION_KEYS.filter(() => Math.random() < 0.4);
   const subset = Array.from({ length: 2000 }, () => [random(), random()]).every(([held, wanted]) => holdsAll(held, wanted) === wanted.every((p) => held.includes(p)));
   check('granting: exactly when every permission is held; "*" holds all; all the named ones do not make "*"',
-    subset && holdsAll([EVERYTHING], PERMISSION_KEYS) && holdsAll([EVERYTHING], [EVERYTHING]) && !holdsAll(PERMISSION_KEYS, [EVERYTHING]) && holdsAll([], []) && !holds(PERMISSION_KEYS, 'made:up') && PERMISSION_KEYS.length === 24);
+    subset && holdsAll([EVERYTHING], PERMISSION_KEYS) && holdsAll([EVERYTHING], [EVERYTHING]) && !holdsAll(PERMISSION_KEYS, [EVERYTHING]) && holdsAll([], []) && !holds(PERMISSION_KEYS, 'made:up') && PERMISSION_KEYS.length === 29);
   const { SYSTEM_ROLES } = admin('roles/system-roles');
   check('only Super Admin has "*", and the Auditor role can change nothing', SYSTEM_ROLES.filter((r) => r.permissions.includes(EVERYTHING)).length === 1 && SYSTEM_ROLES.find((r) => r.key === 'auditor').permissions.every((p) => p.endsWith(':view')));
 
@@ -204,7 +204,7 @@ async function adminChecks(h) {
     const onEvery = (which, options) => Promise.all(routes.filter(which).map(async (route) => ({ route, r: await call(route.method, pathOf(route), { body: bodyFor(route), ...(await options(route)) }) })));
     const misses = (answers, status, code) => answers.filter(({ r }) => !is(r, status, code)).map(({ route, r }) => [route.handler, r.status, r.body.code]);
     const guarded = (route) => route.access.kind !== 'public';
-    check(`the app declares its ${routes.length} admin routes, 6 of them before a session`, routes.length === 53 && routes.filter((r) => !guarded(r)).length === 6, routes.map((r) => `${r.method} ${r.path} ${r.access.permissions?.join('|') ?? r.access.kind}`));
+    check(`the app declares its ${routes.length} admin routes, 6 of them before a session`, routes.length === 75 && routes.filter((r) => !guarded(r)).length === 6, routes.map((r) => `${r.method} ${r.path} ${r.access.permissions?.join('|') ?? r.access.kind}`));
     const noKey = await onEvery(() => true, async () => ({ key: null }));
     check('every admin route is a 404 without the server key', misses(noKey, 404).length === 0, misses(noKey, 404));
     const noSession = await onEvery(guarded, async () => ({}));
@@ -224,8 +224,10 @@ async function adminChecks(h) {
     const root = await makeAdmin(null, { roleId: superRole.id });
     const notSteppedUp = await tokenOf(root, { steppedUp: false });
     const steps = await onEvery((route) => route.stepUp, async () => ({ token: notSteppedUp }));
-    check(`every sensitive route (${steps.length}) is STEP_UP_REQUIRED without a fresh code`, steps.length === 20 && misses(steps, 403, 'STEP_UP_REQUIRED').length === 0, misses(steps, 403, 'STEP_UP_REQUIRED'));
-    const unknownFields = await onEvery((route) => guarded(route) && route.method !== 'DELETE' && route.method !== 'GET' && !/logout|recovery|enable|resend|reset-auth|withdraw$/.test(route.path), async () => ({ token: await tokenOf(root), body: { surprise: 1 } }));
+    const free = routes.filter((r) => r.access.kind === 'permission' && r.method !== 'GET' && !r.stepUp).map((r) => r.handler).sort();
+    check('the only writes without a fresh code are the daily work on tickets and cases', same(free, ['AdminComplianceController.assign', 'AdminComplianceController.link', 'AdminComplianceController.note', 'AdminComplianceController.open', 'AdminComplianceController.update', 'AdminSupportController.assign', 'AdminSupportController.note', 'AdminSupportController.refer', 'AdminSupportController.reply', 'AdminSupportController.resolve', 'AdminSupportController.update']), free);
+    check(`every sensitive route (${steps.length}) is STEP_UP_REQUIRED without a fresh code`, steps.length === 22 && misses(steps, 403, 'STEP_UP_REQUIRED').length === 0, misses(steps, 403, 'STEP_UP_REQUIRED'));
+    const unknownFields = await onEvery((route) => guarded(route) && route.method !== 'DELETE' && route.method !== 'GET' && !/logout|recovery|enable|resend|reset-auth|withdraw$/.test(route.path), async () => ({ token: await tokenOf(root), body: { surprise: 1 }, headers: { 'idempotency-key': randomUUID() } }));
     check('a body with an unknown field is refused', misses(unknownFields, 422).length === 0 && unknownFields.every(({ r }) => r.body.message.some((m) => /surprise should not exist/.test(m))), misses(unknownFields, 422));
     const rootToken = await tokenOf(root);
     const customerRoutes = ['/user/me', '/user/overview', '/pay/beneficiaries', '/crypto/assets', '/profile/settings'];
@@ -509,7 +511,7 @@ async function adminChecks(h) {
     await prisma.adminUser.update({ where: { id: helper.id }, data: { roleId: smaller.id } });
     check('an unused role can be deleted', (await role('DELETE', helpers.id)).status === 200);
     const list = (await role('GET', '')).body.data;
-    check('GET /roles and /permissions answer whole, the system roles marked', list.filter((r) => r.system).length === 5 && list.every((r) => typeof r.memberCount === 'number' && r.updatedAt) && (await call('GET', '/permissions', { token: leadToken })).body.data.length === 24);
+    check('GET /roles and /permissions answer whole, the system roles marked', list.filter((r) => r.system).length === 5 && list.every((r) => typeof r.memberCount === 'number' && r.updatedAt) && (await call('GET', '/permissions', { token: leadToken })).body.data.length === 29);
     const legacy = await prisma.adminRole.create({ data: { name: 'Tmp', permissions: ['team:view'] } });
     await prisma.adminRole.update({ where: { systemKey: 'finance' }, data: { name: 'Fin', permissions: ['*'] } });
     await prisma.adminRole.update({ where: { id: legacy.id }, data: { name: 'Finance' } });

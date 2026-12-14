@@ -68,6 +68,7 @@ import {
 } from 'src/services/flutterwave/flutterwave.types';
 import { formatUserName } from '../../utils/user-name.util';
 import { ProviderRejectedException } from '../../common/errors/provider-rejected.exception';
+import { nothingDoneOn503 } from '../../common/errors/nothing-done';
 import {
   withdrawalReplayFailed,
   withdrawalReplayGone,
@@ -930,7 +931,9 @@ export class PayService {
     }
 
     // Before the debit: with no keys configured this refuses (503) and nothing is held.
-    const providerAccount = await this.flutterWave.accountFingerprint();
+    const providerAccount = await nothingDoneOn503(() =>
+      this.flutterWave.accountFingerprint(),
+    );
     let withdrawal: FiatTransaction;
     try {
       withdrawal = await this.recordWithdrawal(
